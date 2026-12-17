@@ -58,7 +58,7 @@ This VNC configuration uses password authentication without transport encryption
 
 ## Connect from the Mac
 
-1. Open TidalDrift's menu bar panel and choose **Discover Devices**.
+1. Choose **Settings → Network → Rescan Nearby Devices**.
 2. Find the Linux hostname under **Nearby Devices** and hover over its row.
 3. Choose the display icon, **Screen Share (VNC)**. Enter the VNC password in macOS Screen Sharing.
 4. For a terminal session, choose **SSH**.

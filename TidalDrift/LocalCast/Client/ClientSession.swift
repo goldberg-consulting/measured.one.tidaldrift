@@ -335,7 +335,11 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// collapse.
     private var recentFetchTokens: [(token: Data, at: Date)] = []
 
-    init(device: DiscoveredDevice, transport: UDPTransport = UDPTransport()) {
+    private let eligibleAddresses: ([String]) -> [String]
+
+    init(device: DiscoveredDevice, transport: UDPTransport = UDPTransport(),
+         eligibleAddresses: @escaping ([String]) -> [String] = LocalLink.candidates) {
+        self.eligibleAddresses = eligibleAddresses
         self.device = device
         self.transport = transport
         transport.delegate = self
@@ -377,7 +381,10 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         let initialCandidates = await ConnectionResolver.shared.connectionCandidates(for: device)
         try Task.checkCancellation()
         guard candidateRefreshState.generation == generation else { throw CancellationError() }
-        connectionCandidates = initialCandidates
+        connectionCandidates = eligibleAddresses(initialCandidates)
+        if !initialCandidates.isEmpty && connectionCandidates.isEmpty {
+            throw LocalCastError.connectionFailed("No eligible Metal address. Check Wi-Fi or Ethernet and the network scope in Security settings.")
+        }
         guard let resolvedAddress = connectionCandidates.first else {
             throw ConnectionResolver.ResolutionError.invalidDevice
         }
@@ -562,7 +569,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
                     hasHostResponse: !self.isAwaitingInitialHostResponse
                   ) else { return }
             let candidates = Self.mergingConnectionCandidates(
-                existing: self.connectionCandidates, refreshed: refreshed,
+                existing: self.connectionCandidates, refreshed: self.eligibleAddresses(refreshed),
                 currentAddress: self.resolvedHostAddress
             )
             guard candidates != self.connectionCandidates else { return }

@@ -107,6 +107,18 @@ class LocalCastService: ObservableObject {
     /// Strong references to active viewer window controllers so they (and their
     /// input-capture event monitors) survive for the lifetime of the window.
     private var activeViewerControllers: [LocalCastViewerWindowController] = []
+    var hasMetalActivity: Bool {
+        isHosting || isStartingHosting || !activeViewerControllers.isEmpty || !openingViewers.isEmpty
+    }
+
+    func trustChanged() {
+        guard hasMetalActivity else { return }
+        stopHosting()
+        openingViewers.values.forEach { $0.cancel() }
+        activeViewerControllers.forEach { $0.close() }
+        hostingError = "Metal stopped because the trusted network changed."
+    }
+
     private var openingViewers: [String: Task<LocalCastViewerWindowController, Error>] = [:]
 
     
@@ -245,9 +257,11 @@ class LocalCastService: ObservableObject {
         let generation = hostingGeneration
         defer { isStartingHosting = false }
         hostingError = nil
+        try await TrustedNetworks.shared.requireTrust()
+        guard generation == hostingGeneration else { throw CancellationError() }
         reloadConfigurationFromDefaults()
         if configuration.requireAuthentication, try LocalCastPasswordStore.host.load() == nil {
-            let message = "Set a host password in Metal Streaming settings before starting authenticated hosting."
+            let message = "Set a Metal Streaming password in Security settings before starting authenticated hosting."
             hostingError = message
             throw LocalCastError.connectionFailed(message)
         }
@@ -275,22 +289,11 @@ class LocalCastService: ObservableObject {
         
         reloadConfigurationFromDefaults()
 
-        // Read the host password for auth (Keychain first, legacy UserDefaults fallback)
-        let hostPassword: String?
-        if configuration.requireAuthentication {
-            let stored = try LocalCastPasswordStore.host.load() ?? ""
-            hostPassword = stored.isEmpty ? nil : stored
-            self.isAuthEnabled = hostPassword != nil
-            if hostPassword == nil {
-                throw LocalCastError.connectionFailed("Set a host password before starting authenticated hosting.")
-            } else {
-                logger.info("🔐 Auth enabled with host password")
-            }
-        } else {
-            hostPassword = nil
-            self.isAuthEnabled = false
+        guard let hostPassword = try LocalCastPasswordStore.host.load(), !hostPassword.isEmpty else {
+            throw LocalCastError.connectionFailed("Set a Metal Streaming password in Security settings.")
         }
-        
+        self.isAuthEnabled = true
+
         // Use saved live tuning if the user has tuned it; otherwise initialize
         // from the quality preset. This keeps restart-to-apply from resetting
         // the slider/overrides back to "auto".
@@ -329,7 +332,7 @@ class LocalCastService: ObservableObject {
             throw CancellationError()
         }
         session.updateStreamingQuality(streamingTuning)
-        advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: hostPassword != nil)
+        advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: true)
 
         self.hostSession = session
         self.isHosting = true
@@ -353,7 +356,7 @@ class LocalCastService: ObservableObject {
             configuration.codec = codec
         }
 
-        configuration.requireAuthentication = defaults.object(forKey: "localCastRequireAuth") as? Bool ?? true
+        configuration.requireAuthentication = true
         configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 120
         configuration.adaptiveQuality = defaults.object(forKey: "localCastAdaptive") as? Bool ?? true
         configuration.maxDimensionOverride = defaults.object(forKey: "localCastMaxDimension") as? Int ?? 0
@@ -455,7 +458,7 @@ class LocalCastService: ObservableObject {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
         let codec = configuration.codec == .hevc ? "hevc" : "h264"
-        let ip = NetworkUtils.getLocalIPAddress() ?? ""
+        let ip = MetalTrust.shared.current?.source ?? ""
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         process.arguments = [
             "-R", displayName, serviceType, "local.", "\(port)",
@@ -525,7 +528,7 @@ class LocalCastService: ObservableObject {
             advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: advertisedAuthEnabled)
             return
         }
-        if let current = NetworkUtils.getLocalIPAddress(), current != advertisedIP {
+        if let current = MetalTrust.shared.current?.source, current != advertisedIP {
             logger.info("Local IP changed (\(self.advertisedIP ?? "nil") → \(current)) — re-advertising LocalCast")
             advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: advertisedAuthEnabled)
         }
@@ -555,6 +558,8 @@ class LocalCastService: ObservableObject {
 
     private func createViewer(for device: DiscoveredDevice) async throws -> LocalCastViewerWindowController {
         logger.info("Connecting to \(device.name)")
+        try await TrustedNetworks.shared.requireTrust()
+        try Task.checkCancellation()
         WakeOnLANService.shared.knock(device: device)
         
         let authentication = LocalCastViewerAuthentication(device: device)

@@ -6,7 +6,6 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastAdaptive") var adaptiveQuality = true
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
-    @AppStorage("localCastRequireAuth") var requireAuth = true
     @AppStorage("localCastInputRateLimit") var inputRateLimit = 120
     @AppStorage("localCastMaxDimension") var maxDimension = 0
     @AppStorage("localCastDropToNewest") var dropToNewest = true
@@ -18,7 +17,6 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastTransportProfile") var transportProfile: LocalCastConfiguration.TransportProfile = .auto
     @AppStorage("localCastThermalThrottle") var thermalThrottle = true
     
-    @State private var passwordSaved = false
     
     @StateObject private var permissions = LocalCastPermissions()
     @ObservedObject private var service = LocalCastService.shared
@@ -63,6 +61,8 @@ struct LocalCastSettingsView: View {
                 }
                 .padding(.vertical, 4)
                 
+                MetalPasswordControls()
+
                 if let error = service.hostingError {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
@@ -192,45 +192,7 @@ struct LocalCastSettingsView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Security")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    
-                    Toggle("Require authentication", isOn: $requireAuth)
-                        .disabled(service.isHosting || service.isStartingHosting)
-                        .help("Stop hosting to change authentication or set a new password.")
-
-                    if requireAuth {
-                        HStack {
-                            Button("Set Host Password…") {
-                                do {
-                                    try service.setHostPassword()
-                                    passwordSaved = true
-                                } catch is CancellationError {
-                                    return
-                                } catch {
-                                    passwordSaved = false
-                                    service.hostingError = error.localizedDescription
-                                }
-                            }
-                            .disabled(service.isHosting || service.isStartingHosting)
-                            if passwordSaved {
-                                Label("Saved in Keychain", systemImage: "checkmark.circle.fill")
-                                    .foregroundColor(.green)
-                                    .font(.caption)
-                            }
-                        }
-                        Text(service.isHosting
-                             ? "Stop hosting before changing the password."
-                             : "Use a separate password for Metal Streaming. Viewers can save it in their own Keychain.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text("Anyone on this network can view this Mac without encryption. Input, clipboard, app controls and remote quality changes are disabled.")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    }
-
+                    Text("Remote input").font(.subheadline)
                     Picker("Input rate limit", selection: $inputRateLimit) {
                         Text("60 / sec").tag(60)
                         Text("120 / sec (default)").tag(120)
@@ -239,11 +201,7 @@ struct LocalCastSettingsView: View {
                         Text("Unlimited").tag(0)
                     }
                     .help("Maximum input events per second from the client. Applies after stopping and starting hosting.")
-                    .disabled(!requireAuth)
 
-                    Text("Authenticated sessions encrypt Metal Streaming traffic with AES-256-GCM.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
                 .padding(.leading, 8)
                 
@@ -326,3 +284,100 @@ struct LocalCastSettingsView_Previews: PreviewProvider {
 
 
 
+
+struct MetalPasswordControls: View {
+    @ObservedObject private var service = LocalCastService.shared
+    @State private var saved = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Password required · AES-256-GCM", systemImage: "lock.fill")
+            Button("Set Host Password…") {
+                saved = false
+                failure = nil
+                do {
+                    try service.setHostPassword()
+                    saved = true
+                } catch is CancellationError {
+                } catch {
+                    failure = error.localizedDescription
+                }
+            }
+            if let failure { Text(failure).foregroundStyle(.red) }
+            if saved { Text("Saved in this Mac’s Keychain.").foregroundStyle(.green) }
+            Text(service.isHosting ? "Stop hosting to change the password or network." :
+                 "Choose a separate password on this Mac. On the viewer, enter it once and select Remember in Keychain.")
+                .font(.caption).foregroundStyle(.secondary)
+            TrustedNetworkControls()
+        }
+        .disabled(service.isHosting || service.isStartingHosting)
+    }
+}
+
+struct TrustedNetworkControls: View {
+    @ObservedObject private var trust = TrustedNetworks.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Trusted Networks").font(.headline)
+                Button("Refresh") { Task { await trust.refresh() } }
+            }
+            Text(trust.active.map { $0.tunnel ? "UniFi VPN · \($0.source)" : "Trusted LAN · \($0.source)" }
+                 ?? "Metal blocked · No trusted connection")
+                .foregroundStyle(trust.active == nil ? Color.orange : Color.green)
+            ForEach(trust.saved, id: \.self) { network in
+                TrustedNetworkRow(network: network)
+            }
+            ForEach(trust.inventory.home, id: \.interface) { link in
+                if !trust.saved.contains(where: { $0.matches(link.network) }),
+                   trust.inventory.home.first(where: { $0.network == link.network }) == link {
+                    Button("Trust this LAN · \(link.network.gateway) · \(link.network.mac)") {
+                        trust.save(link.network)
+                    }
+                }
+            }
+            if trust.inventory.home.isEmpty && trust.active == nil {
+                Text("Connect to your home network and refresh to detect its gateway.").font(.caption)
+            }
+        }
+        .task { await trust.refresh() }
+    }
+}
+
+private struct TrustedNetworkRow: View {
+    let network: TrustedNetwork
+    @ObservedObject private var trust = TrustedNetworks.shared
+    @State private var range = ""
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text("\(network.displayName) · \(network.mac)").monospacedDigit()
+                    .help(network.gateway)
+                Button("Forget", role: .destructive) { trust.save(network, remove: true) }
+            }
+            HStack {
+                TextField("UniFi VPN client subnet (CIDR)", text: $range)
+                    .textFieldStyle(.roundedBorder)
+                Button("Save VPN") {
+                    var edited = network
+                    edited.vpn = range
+                    trust.save(edited)
+                }.disabled(!network.acceptsVPN(range) || range == network.vpn)
+                if network.vpn != nil {
+                    Button("Remove VPN") {
+                        var edited = network
+                        edited.vpn = nil
+                        trust.save(edited)
+                    }
+                }
+            }
+            if !range.isEmpty && !network.acceptsVPN(range) {
+                Text("Use a private IPv4 network outside this LAN, /16 to /32.").foregroundStyle(.orange)
+            }
+            Text("Use the UniFi client pool on both Macs. A remote Mac also needs a tunnel route to this gateway.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.onAppear { range = network.vpn ?? "" }
+    }
+}

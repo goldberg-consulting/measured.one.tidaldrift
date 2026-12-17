@@ -11,12 +11,12 @@ This is expected. Click the menu-bar icon for **Nearby Devices**, hosting contro
 ## A device is missing
 
 1. Confirm the target is awake and connected to the same local network.
-2. Leave **Peer Discovery** enabled and choose **Discover Devices**.
+2. Leave **Peer Discovery** enabled and choose **Settings → Network → Rescan Nearby Devices**.
 3. Allow TidalDrift local network access on macOS versions that request it.
 4. Check that the target advertises or runs the service you want: TidalDrift, VNC, SMB, or SSH.
 5. Check whether guest Wi-Fi, network isolation, or a VPN prevents the two computers from reaching each other.
 
-Bonjour discovery usually stays on the local network segment. **Discover Devices** also probes the local IPv4 /24 subnet, which does not cover every address on larger networks. See [Discovery and networking](BONJOUR_DISCOVERY.md) for service details and diagnostics.
+Bonjour discovery usually stays on the local network segment. **Settings → Network → Rescan Nearby Devices** also probes the local IPv4 /24 subnet, which does not cover every address on larger networks. See [Discovery and networking](BONJOUR_DISCOVERY.md) for service details and diagnostics.
 
 ## “Metal Stream Unavailable”
 
@@ -33,7 +33,7 @@ A working VNC connection does not establish that LocalCast is enabled. LocalCast
 
 ## The picture works, but mouse or keyboard control does not
 
-A host with authentication disabled is view-only. Stop hosting, enable **Require authentication**, set a password, then restart hosting. On the host, grant TidalDrift **Accessibility** permission. In the viewer, enable remote input and make the viewer window active. **Command–Shift–I** toggles remote input capture.
+Stop hosting, set a password in Security, then restart hosting. On the host, grant TidalDrift **Accessibility** permission. In the viewer, enable remote input and make the viewer window active. **Command–Shift–I** toggles remote input capture.
 
 If ordinary keys work but system shortcuts stay local, check Accessibility on the viewer too. Some shortcuts are intentionally kept local, including **Command–Tab** and **Command–Option–Escape**.
 

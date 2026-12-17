@@ -12,8 +12,8 @@ This guide covers everyday use first, then settings and implementation details. 
 
 On the **host Mac**, the Mac you want to view:
 
-1. Open **Settings → Metal Streaming**.
-2. Leave **Require authentication** enabled. Click **Set Host Password…**, choose a separate password for Metal Streaming, then click **Save Password**. Starting hosting for the first time also offers to set this password.
+1. Open **Settings → Metal Streaming** on both Macs while at home. Verify the gateway and click **Trust this LAN**.
+2. Click **Set Host Password…**, enter a unique password of at least 12 characters twice, then click **Save Password**. Starting hosting for the first time also offers to set this password.
 3. Grant **Screen Recording** for capture and **Accessibility (for input)** for remote control. Allow Local Network access when macOS requests it.
 4. Turn on **Host this Mac**. The menu-bar **Metal Streaming Host** toggle controls the same service.
 
@@ -105,7 +105,7 @@ Thermal throttling starts at **fair** pressure with a 45 fps ceiling and 75% of 
 
 **Latency mode**, **Drop to newest frame**, and **Loss-triggered recovery** apply to the next viewer connection.
 
-Stop hosting before changing **Require authentication** or using **Set Host Password…**. Changes to **Input rate limit** also take effect with the next host session. The menu bar shows whether the running host is password protected or sharing an unencrypted, view-only stream.
+Stop hosting before changing the password in **Settings → Security**. Input rate changes apply to the next session.
 
 ## LocalCast + App Control
 
@@ -119,7 +119,15 @@ To use the separate macOS Screen Sharing app, choose **Quick Connect → Screen 
 
 LocalCast advertises `_tidaldrift-cast._udp` and listens on **UDP 5904**. Bulk clipboard transfer uses **TCP 5906**, with connections initiated by the viewer. [Bonjour discovery](BONJOUR_DISCOVERY.md) describes discovery and address resolution; [Troubleshooting](TROUBLESHOOTING.md) covers connection failures and permissions.
 
-Authentication is enabled by default and hosting refuses to start without a password when it is required. The host password is stored in the macOS Keychain. Password-protected sessions encrypt video and control traffic with AES-256-GCM. Turning authentication off exposes an unencrypted, view-only stream to anyone who can reach the host. The host blocks remote input, clipboard, app controls and viewer quality changes in this mode.
+Metal requires a separate Keychain password and encrypts media and control traffic with AES-256-GCM. On the viewer, choose **Remember in Keychain** to save the password after successful authentication.
+
+### Trusted Networks
+
+Metal starts blocked. In the menu bar dropdown, choose **Trust…**, give the network a name such as Home, and click **Trust**. The dropdown checks the gateway each time it opens and shows the saved name when trusted. Choose **Manage → Forget** to remove it. You can also use **Settings → Security → Trust this LAN** on each Mac at home. TidalDrift remembers the IPv4 gateway, its hardware address and subnet mask. Wi-Fi and Ethernet can share a profile. The app selects the first matching physical default route. Reconnect after switching interfaces. Forgetting a profile or losing trust stops active Metal sessions when detected. Path changes trigger checks and active sessions recheck every ten seconds.
+
+For UniFi, save the same VPN client pool on both Macs before traveling. Use the network address and prefix from UniFi, for example `192.168.55.0/24`, or a single static client address with `/32`. The pool must be private IPv4, /16 through /32, and separate from the home LAN. A remote Mac needs a utun address in that pool and a route to the saved gateway through that tunnel. Use the home Mac’s LAN IP when Bonjour does not cross the VPN. The home Mac accepts the saved LAN and VPN pool. The remote Mac accepts only the home LAN over the tunnel.
+
+These checks identify network settings. Gateway identifiers can be spoofed and another VPN can use the same pool and route. Keep the separate Metal password. The policy covers Metal and its bulk clipboard channel. It does not disable Bonjour, SSH, macOS Screen Sharing or file sharing.
 
 Bonjour names are discovery hints and do not prove host identity. Password pairing requires v2 on both Macs. Upgrade any v1-only peer before connecting. Clipboard bulk transfers derive their own key from the authenticated session. See [clipboard protocol and security](CLIPBOARD_SYNC.md#protocol-and-security) for its exact guarantees and remaining protocol limits.
 

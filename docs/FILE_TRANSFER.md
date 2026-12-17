@@ -70,7 +70,7 @@ This is separate from the TidalDrop receiving folder. Read [Clipboard sync](CLIP
 
 ## If a transfer fails
 
-- **No receiving device:** choose **Discover Devices**, then confirm the target’s app is running.
+- **No receiving device:** choose **Settings → Network → Rescan Nearby Devices**, then confirm the target’s app is running.
 - **Direct transfer cannot connect:** check the receiver’s **Drop** status indicator and firewall access for TidalDrift. Direct transfers use TCP 5902.
 - **Files are not in the expected folder:** check the receiver’s TidalDrop destination or the mounted folder selected by the sender.
 - **Cannot write to the destination:** choose a writable folder on the receiver; for mounted shares, check the remote account’s write access.

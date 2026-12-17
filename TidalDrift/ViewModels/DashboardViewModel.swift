@@ -155,7 +155,7 @@ class DashboardViewModel: ObservableObject {
         NetworkDiscoveryService.shared.clearStaleDevices()
         NetworkDiscoveryService.shared.refreshScan()
 
-        let baseIP = NetworkUtils.getLocalIPAddress() ?? "192.168.1.1"
+        guard let baseIP = NetworkUtils.getLocalIPAddress() else { return }
         await NetworkDiscoveryService.shared.scanSubnet(baseIP: baseIP)
     }
 

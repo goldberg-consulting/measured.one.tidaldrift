@@ -14,7 +14,7 @@ final class LocalCastDisplaySafetyTests: XCTestCase {
     func test_pausedViewerStopsAutomaticTrafficAndCanExplicitlyDisconnect() async throws {
         let transport = RecordingTransport()
         let device = DiscoveredDevice(name: "Test host", hostname: "", ipAddress: "192.0.2.17")
-        let client = ClientSession(device: device, transport: transport)
+        let client = ClientSession(device: device, transport: transport, eligibleAddresses: { $0 })
         try await client.connect()
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         XCTAssertTrue(transport.sent.contains(.heartbeat))

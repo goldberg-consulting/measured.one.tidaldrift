@@ -92,20 +92,6 @@ struct DashboardView: View {
                 Spacer()
                 
                 Button {
-                    Task { await viewModel.discoverDevices() }
-                } label: {
-                    HStack(spacing: 6) {
-                        ScanButtonIcon(isScanning: discoveryService.isScanningSubnet)
-                            .frame(width: 18, height: 18)
-                        
-                        Text(discoveryService.isScanningSubnet ? "Scanning..." : "Discover Devices")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(discoveryService.isScanningSubnet)
-                .keyboardShortcut("r", modifiers: .command)
-                
-                Button {
                     viewModel.showAddDeviceSheet = true
                 } label: {
                     Label("Add Device", systemImage: "plus")
@@ -133,8 +119,7 @@ struct DashboardView: View {
             }
             .padding()
             
-            // Fixed height progress area - always reserves space
-            HStack(spacing: 8) {
+            HStack {
                 if discoveryService.isScanningSubnet {
                     ProgressView(value: discoveryService.scanProgress)
                         .progressViewStyle(.linear)
@@ -147,11 +132,7 @@ struct DashboardView: View {
                         .frame(width: 35, alignment: .trailing)
                 }
                 
-                Spacer()
             }
-            .frame(height: 20)
-            .padding(.horizontal)
-            .opacity(discoveryService.isScanningSubnet ? 1 : 0)
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -166,17 +147,12 @@ struct DashboardView: View {
                 .font(.title2)
                 .fontWeight(.semibold)
             
-            Text("Make sure other Macs have Screen Sharing or File Sharing enabled")
+            Text("Nearby Macs appear automatically. Enable sharing on the other Mac or add it by address.")
                 .font(.body)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
             
             HStack(spacing: 16) {
-                Button("Discover Devices") {
-                    Task { await viewModel.discoverDevices() }
-                }
-                .buttonStyle(.borderedProminent)
-                
                 Button("Add Manually") {
                     viewModel.showAddDeviceSheet = true
                 }
@@ -227,73 +203,6 @@ struct RecentConnectionRow: View {
                 .fill(record.wasSuccessful ? Color.green : Color.red)
                 .frame(width: 8, height: 8)
         }
-    }
-}
-
-// Animated scan button icon - pulses and rotates when scanning
-struct ScanButtonIcon: View {
-    let isScanning: Bool
-    @State private var rotation: Double = 0
-    @State private var pulse: CGFloat = 1.0
-    @State private var ringScale: CGFloat = 0.5
-    
-    var body: some View {
-        ZStack {
-            // Pulsing rings when scanning
-            if isScanning {
-                // Outer expanding ring
-                Circle()
-                    .stroke(Color.white.opacity(0.4), lineWidth: 1.5)
-                    .scaleEffect(ringScale)
-                    .opacity(2 - Double(ringScale))
-                
-                // Inner ring
-                Circle()
-                    .stroke(Color.white.opacity(0.6), lineWidth: 1)
-                    .scaleEffect(pulse)
-            }
-            
-            // Main icon - radar/wifi style
-            Image(systemName: isScanning ? "dot.radiowaves.left.and.right" : "network")
-                .font(.system(size: 12, weight: .semibold))
-                .rotationEffect(.degrees(isScanning ? rotation : 0))
-                .scaleEffect(isScanning ? pulse : 1.0)
-        }
-        .onChange(of: isScanning) { scanning in
-            if scanning {
-                startAnimations()
-            } else {
-                stopAnimations()
-            }
-        }
-        .onAppear {
-            if isScanning {
-                startAnimations()
-            }
-        }
-    }
-    
-    private func startAnimations() {
-        // Continuous rotation
-        withAnimation(.linear(duration: 2).repeatForever(autoreverses: false)) {
-            rotation = 360
-        }
-        
-        // Pulse animation
-        withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-            pulse = 1.15
-        }
-        
-        // Ring expansion
-        withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) {
-            ringScale = 1.8
-        }
-    }
-    
-    private func stopAnimations() {
-        rotation = 0
-        pulse = 1.0
-        ringScale = 0.5
     }
 }
 

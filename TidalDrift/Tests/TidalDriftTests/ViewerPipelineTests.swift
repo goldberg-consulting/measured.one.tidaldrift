@@ -90,7 +90,7 @@ final class ViewerPipelineTests: XCTestCase {
     @MainActor
     func testPlaintextPacketsDoNotEnableControlOrProduceAConnectedViewer() async throws {
         let wire = RecordingTransport()
-        let session = ClientSession(device: device, transport: wire)
+        let session = ClientSession(device: device, transport: wire, eligibleAddresses: { $0 })
         try await session.connect()
         defer { session.disconnect() }
         for (type, payload) in [(LocalCastPacket.PacketType.heartbeat, Data([0, 15])),
@@ -112,7 +112,7 @@ final class ViewerPipelineTests: XCTestCase {
     @MainActor
     func testPasswordRequiredPongAndWrongPasswordCanRetryInPlace() async throws {
         let wire = RecordingTransport()
-        let session = ClientSession(device: device, transport: wire)
+        let session = ClientSession(device: device, transport: wire, eligibleAddresses: { $0 })
         try await session.connect()
         defer { session.disconnect() }
         let needed = expectation(description: "password requested")

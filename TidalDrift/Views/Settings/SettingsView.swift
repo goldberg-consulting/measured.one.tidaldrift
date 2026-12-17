@@ -360,11 +360,20 @@ struct GeneralSettingsView: View {
 }
 
 struct NetworkSettingsView: View {
+    @ObservedObject private var discovery = NetworkDiscoveryService.shared
     @EnvironmentObject var appState: AppState
     
     var body: some View {
         Form {
             Section("Discovery") {
+                Button(discovery.isScanningSubnet ? "Scanning…" : "Rescan Nearby Devices") {
+                    discovery.refreshScan()
+                    Task {
+                        guard let ip = NetworkUtils.getLocalIPAddress() else { return }
+                        await discovery.scanSubnet(baseIP: ip)
+                    }
+                }
+                .disabled(discovery.isScanningSubnet)
                 Toggle("Enable Peer Discovery", isOn: $appState.settings.peerDiscoveryEnabled)
                     .help("Allows other TidalDrift instances to find this Mac and vice versa.")
                 
@@ -490,6 +499,9 @@ struct SecuritySettingsView: View {
 
     var body: some View {
         Form {
+            Section("Metal Streaming") {
+                MetalPasswordControls()
+            }
             Section("Authentication") {
                 Toggle("Use Touch ID when available", isOn: biometricsBinding)
                     .disabled(isMigrating)

@@ -6,6 +6,12 @@ import AppKit
 private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
     private let alert = NSAlert()
     private let password = NSSecureTextField()
+    private let confirmation = NSSecureTextField()
+    private var creating = false
+    private var valid: Bool {
+        !password.stringValue.isEmpty && (!creating ||
+            (password.stringValue.count >= 12 && password.stringValue == confirmation.stringValue))
+    }
     private let remember = NSButton(checkboxWithTitle: "Remember in Keychain", target: nil, action: nil)
 
     func ask(title: String, message: String, action: String, rememberChoice: Bool? = nil) throws -> (password: String, remember: Bool) {
@@ -25,31 +31,40 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
         if let rememberChoice {
             remember.state = rememberChoice ? .on : .off
             stack.addArrangedSubview(remember)
+        } else {
+            creating = true
+            confirmation.placeholderString = "Confirm password"
+            confirmation.setAccessibilityLabel("Confirm password")
+            confirmation.delegate = self
+            stack.addArrangedSubview(confirmation)
+            confirmation.widthAnchor.constraint(equalTo: password.widthAnchor).isActive = true
         }
         stack.frame.size = stack.fittingSize
         alert.accessoryView = stack
         alert.window.level = .modalPanel
         alert.window.initialFirstResponder = password
         defer {
+            confirmation.delegate = nil
+            confirmation.stringValue = ""
             password.delegate = nil
             password.stringValue = ""
         }
         let response = withExtendedLifetime(self) { alert.runModal() }
-        guard response == .alertFirstButtonReturn, !password.stringValue.isEmpty else {
+        guard response == .alertFirstButtonReturn, valid else {
             throw CancellationError()
         }
         return (password.stringValue, remember.state == .on)
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        alert.buttons.first?.isEnabled = !password.stringValue.isEmpty
+        alert.buttons.first?.isEnabled = valid
     }
 
     static func setHostPassword(action: String) throws {
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(
             title: "Set a Metal Streaming password",
-            message: "Choose a separate password for this Mac. Viewers will use it to connect. TidalDrift saves it in this Mac’s Keychain.",
+            message: "Choose a unique password of at least 12 characters and enter it twice. TidalDrift saves it in this Mac’s Keychain.",
             action: action
         )
         try LocalCastPasswordStore.host.save(entry.password)
@@ -69,15 +84,7 @@ final class LocalCastViewerAuthentication {
 
     func initialPassword() async throws -> String? {
         if device.localCastAuthRequired == false {
-            NSApp.activate(ignoringOtherApps: true)
-            let warning = NSAlert()
-            warning.messageText = "View \(device.displayName) without encryption?"
-            warning.informativeText = "This host has authentication turned off. Anyone on the network may see the stream. Only continue on a trusted network."
-            warning.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            warning.addButton(withTitle: "View Only")
-            warning.window.level = .modalPanel
-            guard warning.runModal() == .alertSecondButtonReturn else { throw CancellationError() }
-            return nil
+            throw LocalCastError.connectionFailed("This Mac offers unencrypted viewing. Set a Metal Streaming password on the host first.")
         }
 
         let account = login.account
@@ -94,9 +101,6 @@ final class LocalCastViewerAuthentication {
         } catch KeychainError.authenticationFailed {
             throw CancellationError()
         }
-        // Sleeping hosts may not have advertised an auth mode. A password
-        // request in the host's heartbeat also enters this same login flow.
-        guard device.localCastAuthRequired == true else { return nil }
         return try prompt(retrying: false)
     }
 
@@ -160,8 +164,7 @@ extension LocalCastService {
 
     /// A background auto-host or wake must never block on an interactive prompt.
     func startHostingInteractively() async throws {
-        let requiresAuth = UserDefaults.standard.object(forKey: "localCastRequireAuth") as? Bool ?? true
-        if requiresAuth, try LocalCastPasswordStore.host.load() == nil {
+        if try LocalCastPasswordStore.host.load() == nil {
             try setHostPassword(action: "Save and Start Hosting")
         }
         try await startHosting()

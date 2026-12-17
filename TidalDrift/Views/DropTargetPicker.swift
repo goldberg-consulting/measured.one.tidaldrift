@@ -89,7 +89,7 @@ struct DropTargetPicker: View {
                     Text("No devices found")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
-                    Text("Run Discover Devices from the menu bar")
+                    Text("Check that both Macs are on the same network")
                         .font(.caption)
                         .foregroundColor(.secondary.opacity(0.7))
                     Spacer()

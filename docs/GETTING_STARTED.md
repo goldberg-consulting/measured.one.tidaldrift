@@ -40,7 +40,7 @@ If macOS asks you to quit and reopen after granting permission, do so before rec
 
 1. Put the computers on the same local network and make sure the target is awake.
 2. Leave **Peer Discovery** enabled in the menu bar.
-3. Look under **Nearby Devices**. If the target is missing, choose **Discover Devices** to refresh discovery and scan the local subnet.
+3. Look under **Nearby Devices**. If the target is missing, choose **Settings → Network → Rescan Nearby Devices** to refresh discovery and scan the local subnet.
 4. Hover over the device row to see its actions. **Details**, the information icon, opens its services, credentials, connection history, and network tools.
 
 A device appearing in the list means TidalDrift found it; the target still needs to enable each service you want to use. See [Discovery and networking](BONJOUR_DISCOVERY.md) if the list is empty or an address looks wrong.
@@ -65,12 +65,12 @@ Linux VNC servers can use a separate VNC password. Follow the [Raspberry Pi guid
 
 LocalCast opens TidalDrift’s own streaming viewer. The **host** shares its display or app; the **viewer** connects to it.
 
-1. On the host, open **Settings → Metal Streaming**. Keep **Require authentication** enabled and click **Set Host Password…**.
+1. On both Macs, open **Settings → Security** at home and choose **Trust this LAN**. On the host, click **Set Host Password…**.
 2. Grant Screen Recording, then enable **Host this Mac**. You can also control hosting with **Metal Streaming Host** in the menu bar.
 3. On the viewer, click **Start Cast**, the purple lightning bolt on the host’s device row.
 4. Enter the Metal Streaming password. Select **Remember in Keychain** if desired and click **Connect**.
 
-Metal Streaming stores its own password separately from other services. Both Macs need a build that supports v2 authentication. With authentication off, the stream is unencrypted and view-only.
+Metal Streaming stores its own password separately from other services. Both Macs need a build that supports v2 authentication. Unencrypted hosts are rejected.
 
 Once connected, use the viewer’s **Stream Controls** for quality, app selection, and session information. See [LocalCast](LOCALCAST.md) for the complete workflow and [Clipboard sync](CLIPBOARD_SYNC.md) for copying between Macs.
 

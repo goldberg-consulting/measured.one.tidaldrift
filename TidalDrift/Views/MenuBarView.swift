@@ -3,7 +3,7 @@ import SwiftUI
 struct MenuBarView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var localCast = LocalCastService.shared
-    @ObservedObject private var discoveryService = NetworkDiscoveryService.shared
+    @ObservedObject private var trust = TrustedNetworks.shared
     @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
     @State private var isTogglingLocalCast = false
     @State private var isEditingName = false
@@ -29,6 +29,8 @@ struct MenuBarView: View {
 
             Divider().padding(.vertical, 6)
 
+            MetalNetworkStatus()
+                .padding(.bottom, 8)
             localCastSection
 
             Divider().padding(.vertical, 6)
@@ -152,6 +154,7 @@ struct MenuBarView: View {
                     .toggleStyle(.switch)
                     .scaleEffect(0.65)
                     .labelsHidden()
+                    .disabled(!localCast.isHosting && (trust.checking || trust.active == nil))
                 }
             }
             if localCast.isHosting {
@@ -366,19 +369,6 @@ struct MenuBarView: View {
                 .padding(.bottom, 2)
             
             HStack {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .frame(width: 16)
-                    .font(.system(size: 10))
-                Text("Peer Discovery")
-                    .font(.system(size: 12))
-                Spacer()
-                Toggle("", isOn: $appState.settings.peerDiscoveryEnabled)
-                    .toggleStyle(.switch)
-                    .scaleEffect(0.6)
-                    .labelsHidden()
-            }
-            
-            HStack {
                 Image(systemName: "doc.on.clipboard")
                     .frame(width: 16)
                     .font(.system(size: 10))
@@ -402,15 +392,6 @@ struct MenuBarView: View {
                     TidalTransferWindow.shared.show()
                 }
             }
-            MenuBarActionButton(icon: "arrow.clockwise", label: discoveryService.isScanningSubnet ? "Scanning..." : "Discover Devices") {
-                Task {
-                    NetworkDiscoveryService.shared.refreshScan()
-                    let baseIP = NetworkUtils.getLocalIPAddress() ?? "192.168.1.1"
-                    await NetworkDiscoveryService.shared.scanSubnet(baseIP: baseIP)
-                }
-            }
-            .disabled(discoveryService.isScanningSubnet)
-            
             MenuBarActionButton(icon: "gearshape", label: "Settings...") {
                 (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                     // Route directly to the AppDelegate instead of walking the
@@ -497,6 +478,7 @@ struct MenuBarDeviceRow: View {
     let isPinned: Bool
     let togglePin: () -> Void
     @ObservedObject private var localCast = LocalCastService.shared
+    @ObservedObject private var trust = TrustedNetworks.shared
     @State private var isHovering = false
     
     private var showLocalCast: Bool {
@@ -695,5 +677,74 @@ struct MenuBarView_Previews: PreviewProvider {
     static var previews: some View {
         MenuBarView()
             .environmentObject(AppState.shared)
+    }
+}
+
+private struct MetalNetworkStatus: View {
+    @ObservedObject private var trust = TrustedNetworks.shared
+    @State private var editing: TrustedNetwork?
+    @State private var name = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if trust.checking {
+                Label("Checking network…", systemImage: "shield")
+                    .foregroundStyle(.secondary)
+            } else if let route = trust.active {
+                HStack {
+                    Label("Trusted · \(route.network.displayName)", systemImage: "checkmark.shield.fill")
+                        .foregroundStyle(.green).lineLimit(1)
+                    Spacer()
+                    Button("Manage") {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
+                            (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                        }
+                    }
+                }
+                Text("Metal allowed · \(route.source)").foregroundStyle(.secondary)
+            } else if let link = trust.inventory.home.first {
+                HStack {
+                    Label("Untrusted · Metal blocked", systemImage: "exclamationmark.shield.fill")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    if editing != link.network {
+                        Button("Trust…") {
+                            name = ""
+                            editing = link.network
+                        }
+                    }
+                }
+                Text("\(link.network.gateway) · \(link.network.mac)")
+                    .monospacedDigit().foregroundStyle(.secondary)
+                if editing == link.network {
+                    HStack {
+                        TextField("Network name, e.g. Home", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Cancel") { editing = nil }
+                        Button("Trust") {
+                            var network = link.network
+                            network.name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+                            trust.save(network)
+                            editing = nil
+                        }
+                    }
+                    Text("Remember this gateway on this Mac until you forget it.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack {
+                    Label("Network unverified · Metal blocked", systemImage: "shield.slash")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Retry") { trust.refreshForMenu() }
+                }
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .controlSize(.small)
+        .onChange(of: trust.checking) { checking in
+            if checking { editing = nil }
+        }
     }
 }
