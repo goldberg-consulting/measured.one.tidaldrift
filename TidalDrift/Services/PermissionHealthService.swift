@@ -10,7 +10,7 @@ import Foundation
 @MainActor
 class PermissionHealthService: ObservableObject {
     static let shared = PermissionHealthService()
-    private static let bundleIdentifier = "com.goldbergconsulting.tidaldrift"
+    private static let bundleIdentifier = AppIdentity.bundleID
 
     @Published var isResetting: Bool = false
     @Published var lastResetResult: ResetResult?

@@ -1,9 +1,8 @@
 import XCTest
 @testable import TidalDrift
 
-/// The username decision drives whether Screen Sharing gets credentials in
-/// the vnc:// URL; a wrong answer either re-breaks Raspberry Pi connects
-/// ("incompatible software") or strips credentials from Mac connects.
+/// Screen Sharing accepts a username hint on Macs, but some Raspberry Pi
+/// servers report "incompatible software" when a username is supplied.
 /// Type sets below were measured from live servers where noted.
 final class RFBSecurityProbeTests: XCTestCase {
 

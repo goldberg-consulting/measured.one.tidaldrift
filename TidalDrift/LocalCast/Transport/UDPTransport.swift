@@ -84,6 +84,12 @@ private struct FragmentHeader {
 }
 
 class UDPTransport {
+    private let plaintextMode: LocalCastPlaintextMode
+
+    init(plaintextMode: LocalCastPlaintextMode = .viewer) {
+        self.plaintextMode = plaintextMode
+    }
+
     private let logger = Logger(subsystem: "com.tidaldrift", category: "UDPTransport")
     weak var delegate: UDPTransportDelegate?
 
@@ -531,6 +537,7 @@ class UDPTransport {
         // handshake packet the peer cannot decrypt yet, or send a post-auth
         // packet in plaintext, which the peer rightly drops.
         let keyAtEnqueue = forcePlaintext ? nil : sessionKey
+        guard keyAtEnqueue != nil || plaintextMode.allows(packet.type) else { return }
         sendQueue.async { [weak self] in
             self?.performSend(packet: packet, on: connection, key: keyAtEnqueue, isKeyFrame: isKeyFrame)
         }

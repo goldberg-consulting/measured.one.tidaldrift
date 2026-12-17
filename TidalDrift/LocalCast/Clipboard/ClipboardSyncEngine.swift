@@ -48,7 +48,7 @@ final class ClipboardSyncEngine {
     var actionStatusChanged: ((String) -> Void)?
 
     private let logger = Logger(subsystem: "com.tidaldrift", category: "ClipboardSyncEngine")
-    private let pasteboard: NSPasteboard
+    private let pasteboard: ClipboardBoard
     private let isSyncEnabled: @MainActor () -> Bool
     private var pendingRemoteUpdateID: UUID?
     private var pendingRemoteAction: ClipboardUpdatePayload?
@@ -82,7 +82,14 @@ final class ClipboardSyncEngine {
         lastAppliedDigest != nil && pasteboard.changeCount == lastChangeCount
     }
 
-    init(pasteboard: NSPasteboard = .general, isSyncEnabled: (@MainActor () -> Bool)? = nil) {
+    // AppKit can return nil despite its non-optional declaration when the
+    // pasteboard server is inaccessible. Check before protocol dispatch.
+    convenience init?(systemPasteboard: NSPasteboard? = NSPasteboard.general) {
+        guard let systemPasteboard else { return nil }
+        self.init(pasteboard: systemPasteboard)
+    }
+
+    init(pasteboard: ClipboardBoard, isSyncEnabled: (@MainActor () -> Bool)? = nil) {
         self.pasteboard = pasteboard
         self.isSyncEnabled = isSyncEnabled ?? { ClipboardSyncPreferences.shared.isEnabled }
     }
@@ -158,11 +165,11 @@ final class ClipboardSyncEngine {
     }
 
     /// Explicit user gesture; does not replace or expose the sender's clipboard.
-    func receiveDrop(from source: NSPasteboard, at point: ClipboardDropPoint? = nil) -> Bool {
+    func receiveDrop(from source: ClipboardBoard, at point: ClipboardDropPoint? = nil) -> Bool {
         // Reject a mixed file/folder drop as a whole rather than silently
         // transferring only some items (or sending a folder's name as text).
-        if let urls = source.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty,
+        let urls = source.clipboardFileURLs
+        if !urls.isEmpty,
            !urls.allSatisfy({ (try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map {
                $0.isRegularFile == true && $0.isSymbolicLink != true
            } == true }) { return false }

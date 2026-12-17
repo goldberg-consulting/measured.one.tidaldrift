@@ -8,7 +8,7 @@ TidalDrift lives in the menu bar. This guide takes you from first launch to a co
 
 Install TidalDrift using the [download or Homebrew instructions](../README.md#install). Run the app from **Applications** on macOS 13 Ventura or later.
 
-Click the TidalDrift icon in the menu bar to see your Mac’s sharing status and **Nearby Devices**. Hover over a device to reveal its connection buttons. Clicking the Dock icon activates the app; it does not open a dashboard.
+Click the TidalDrift icon in the menu bar to see your Mac’s sharing status and **Nearby Devices**. Search for a name, IP or service such as SSH. Hover over a device to reveal its connection buttons. Click the pin at the left of the row to prioritize it, or right-click for **Copy IP Address**. Clicking the Dock icon activates the app; it does not open a dashboard.
 
 For LocalCast, install TidalDrift on both Macs. For VNC, shared folders, or SSH, the target can run a compatible server without TidalDrift.
 
@@ -55,7 +55,9 @@ On the connecting Mac:
 2. Click **Screen Share (VNC)**, the display icon.
 3. Authenticate in macOS Screen Sharing using an account allowed on the target.
 
-The **Details → Saved Credentials** fields can supply credentials to the **Screen Share** button inside Details. With **Save credentials in Keychain** selected and a nonempty username, TidalDrift saves those fields after it successfully launches a connection. Typing into the fields or clicking **Done** alone does not save them.
+In **Details → Saved Credentials**, enter a username and choose **Save Username** to remember it in Keychain for connections from Details. You can also type a username for one connection without saving it. Screen Sharing, Finder and Terminal handle their own authentication. Enter passwords in those apps when prompted.
+
+**Forget Saved Login** removes the remembered username and any device password stored by older versions of TidalDrift. The separate Metal Streaming password stays in Keychain.
 
 Linux VNC servers can use a separate VNC password. Follow the [Raspberry Pi guide](RASPBERRY_PI.md) for that setup.
 
@@ -63,12 +65,12 @@ Linux VNC servers can use a separate VNC password. Follow the [Raspberry Pi guid
 
 LocalCast opens TidalDrift’s own streaming viewer. The **host** shares its display or app; the **viewer** connects to it.
 
-1. On the host, open **Settings → Metal Streaming**. Configure its host password with authentication enabled.
+1. On the host, open **Settings → Metal Streaming**. Keep **Require authentication** enabled and click **Set Host Password…**.
 2. Grant Screen Recording, then enable **Host this Mac**. You can also control hosting with **Metal Streaming Host** in the menu bar.
-3. On the viewer, prepare a matching saved device password using the [LocalCast connection instructions](LOCALCAST.md#start-a-session).
-4. Use **Start Cast**, the purple lightning bolt on the host’s device row.
+3. On the viewer, click **Start Cast**, the purple lightning bolt on the host’s device row.
+4. Enter the Metal Streaming password. Select **Remember in Keychain** if desired and click **Connect**.
 
-The menu-bar action uses the password already saved for that device and does not display a password-entry sheet. The LocalCast host password is configured separately from a Mac login password.
+Metal Streaming stores its own password separately from other services. Both Macs need a build that supports v2 authentication. With authentication off, the stream is unencrypted and view-only.
 
 Once connected, use the viewer’s **Stream Controls** for quality, app selection, and session information. See [LocalCast](LOCALCAST.md) for the complete workflow and [Clipboard sync](CLIPBOARD_SYNC.md) for copying between Macs.
 
@@ -88,7 +90,7 @@ Replace the username and hostname with the target’s values. Remote Login or an
 
 Keep TidalDrift in the Dock by dragging the app from **Applications** to the apps area of the Dock. It normally runs as a menu-bar app, so the Dock icon may not appear automatically.
 
-Drag files from Finder onto that icon, select destination devices, and click **Send**. Direct TidalDrop transfers require TidalDrift running on the receiving Mac; an existing mounted share can also be used.
+Drag files from Finder onto that icon, select destination devices, and click **Send**. Open Tidal Transfer on the receiving Mac, enable incoming batches and verify all eight digits on both Macs. For a mounted share, choose **Choose a Folder or Mounted Share…** in the Dock picker.
 
 The default receiving folder is `~/Public/Drop Box`. Change it in **Settings → General → TidalDrop**. See [File transfer](FILE_TRANSFER.md) for destination behavior and the differences between TidalDrop, shared folders, and clipboard files.
 

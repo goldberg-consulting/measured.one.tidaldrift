@@ -95,8 +95,8 @@ final class TidalTransferQueueTests: XCTestCase {
         withExtendedLifetime(observer) {}
     }
 
-    func testFinderDropReadsFileAndFolderURLsAndRejectsText() {
-        let pasteboard = NSPasteboard.withUniqueName()
+    func testFinderDropReadsFileAndFolderURLsAndRejectsText() throws {
+        let pasteboard = try systemTestPasteboard()
         defer { pasteboard.releaseGlobally() }
         let files = [URL(fileURLWithPath: "/tmp/Finder file"), URL(fileURLWithPath: "/tmp/A Folder", isDirectory: true)]
         XCTAssertTrue(pasteboard.writeObjects(files.map { $0 as NSURL }))

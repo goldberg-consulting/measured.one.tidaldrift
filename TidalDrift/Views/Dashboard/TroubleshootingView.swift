@@ -285,7 +285,7 @@ struct TroubleshootingView: View {
                 InfoCard(
                     icon: "rectangle.on.rectangle",
                     title: "Screen Sharing",
-                    description: "TidalDrift uses macOS's built-in Screen Sharing app (VNC) to connect. This is the same as connecting through Finder → Go → Connect to Server.",
+                    description: "TidalDrift opens macOS Screen Sharing and can suggest a username. Enter your password in Screen Sharing if prompted.",
                     status: .info
                 )
 

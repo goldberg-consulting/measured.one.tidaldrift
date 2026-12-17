@@ -114,12 +114,12 @@ extension HostSession {
         guard encoder.setup(
             width: width,
             height: height,
-            codec: configuration.codec,
+            codec: effectiveCodec,
             bitrateMbps: effectiveBitrateMbps,
             fps: configuration.targetFrameRate,
             quality: configuration.encoderQuality
         ) else { throw LocalCastError.encoderInitializationFailed }
-        logger.info("✅ Video encoder configured: \(self.configuration.codec.rawValue), \(self.effectiveBitrateMbps)Mbps, \(self.configuration.targetFrameRate)fps, quality=\(self.configuration.encoderQuality)")
+        logger.info("✅ Video encoder configured: \(self.effectiveCodec.rawValue), \(self.effectiveBitrateMbps)Mbps, \(self.configuration.targetFrameRate)fps, quality=\(self.configuration.encoderQuality)")
 
         try await captureManager.startCapture(
             displayID: displayID,
@@ -145,7 +145,7 @@ extension HostSession {
         guard encoder.setup(
             width: 1920,
             height: 1080,
-            codec: configuration.codec,
+            codec: effectiveCodec,
             bitrateMbps: effectiveBitrateMbps,
             fps: configuration.targetFrameRate,
             quality: configuration.encoderQuality
@@ -168,7 +168,7 @@ extension HostSession {
         guard encoder.setup(
             width: 1920,
             height: 1080,
-            codec: configuration.codec,
+            codec: effectiveCodec,
             bitrateMbps: effectiveBitrateMbps,
             fps: configuration.targetFrameRate,
             quality: configuration.encoderQuality

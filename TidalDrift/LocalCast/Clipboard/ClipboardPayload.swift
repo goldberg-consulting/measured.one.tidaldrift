@@ -95,6 +95,26 @@ struct ClipboardSnapshot {
     }
 }
 
+/// Operations the sync engine needs from its local clipboard. A private
+/// NSPasteboard still requires a running system pasteboard service.
+protocol ClipboardBoard: AnyObject {
+    var types: [NSPasteboard.PasteboardType]? { get }
+    var changeCount: Int { get }
+    var clipboardFileURLs: [URL] { get }
+    func string(forType type: NSPasteboard.PasteboardType) -> String?
+    func data(forType type: NSPasteboard.PasteboardType) -> Data?
+    @discardableResult func clearContents() -> Int
+    @discardableResult func setData(_ data: Data?, forType type: NSPasteboard.PasteboardType) -> Bool
+    @discardableResult func setString(_ string: String, forType type: NSPasteboard.PasteboardType) -> Bool
+    @discardableResult func writeObjects(_ objects: [NSPasteboardWriting]) -> Bool
+}
+
+extension NSPasteboard: ClipboardBoard {
+    var clipboardFileURLs: [URL] {
+        readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+}
+
 /// Pasteboard capture and apply. All entry points must run on the main thread;
 /// NSPasteboard is not safe from arbitrary queues.
 enum ClipboardPasteboard {
@@ -111,14 +131,12 @@ enum ClipboardPasteboard {
     /// marked confidential, or holds nothing we sync. Priority is files, then
     /// image, then text: Finder puts both file URLs and a name string on the
     /// pasteboard, and the files must win.
-    static func capture(from pasteboard: NSPasteboard) -> ClipboardSnapshot? {
+    static func capture(from pasteboard: ClipboardBoard) -> ClipboardSnapshot? {
         let types = pasteboard.types ?? []
         guard !types.contains(where: excludedTypes.contains) else { return nil }
 
-        if let urls = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty {
+        let urls = pasteboard.clipboardFileURLs
+        if !urls.isEmpty {
             // Treat a file selection as a unit. Sending only its regular files,
             // or falling through to Finder's filename text for a folder, makes
             // an explicit Paste silently insert the wrong content.
@@ -156,7 +174,7 @@ enum ClipboardPasteboard {
     /// suppression; a read-back after the writes would race a concurrent user
     /// copy and could swallow it.
     @discardableResult
-    static func applyInline(kind: ClipboardContentKind, text: String?, rtf: Data?, html: Data? = nil, png: Data?, to pasteboard: NSPasteboard) -> Int {
+    static func applyInline(kind: ClipboardContentKind, text: String?, rtf: Data?, html: Data? = nil, png: Data?, to pasteboard: ClipboardBoard) -> Int {
         // Validate before clearing so a malformed remote update cannot erase
         // a valid local clipboard. Image metadata inspection does not decode pixels.
         guard isValidInline(kind: kind, text: text, rtf: rtf, html: html, png: png) else {
@@ -189,7 +207,7 @@ enum ClipboardPasteboard {
     /// Put file promise providers on the pasteboard. Returns the change count
     /// from `clearContents()`.
     @discardableResult
-    static func applyPromises(_ providers: [NSFilePromiseProvider], to pasteboard: NSPasteboard) -> Int {
+    static func applyPromises(_ providers: [NSFilePromiseProvider], to pasteboard: ClipboardBoard) -> Int {
         let changeCount = pasteboard.clearContents()
         pasteboard.writeObjects(providers)
         return changeCount

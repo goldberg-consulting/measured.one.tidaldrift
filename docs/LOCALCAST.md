@@ -13,19 +13,18 @@ This guide covers everyday use first, then settings and implementation details. 
 On the **host Mac**, the Mac you want to view:
 
 1. Open **Settings → Metal Streaming**.
-2. Leave **Require authentication** enabled and set a **Host password**. This is the TidalDrift hosting password; it does not have to match the Mac’s login password.
+2. Leave **Require authentication** enabled. Click **Set Host Password…**, choose a separate password for Metal Streaming, then click **Save Password**. Starting hosting for the first time also offers to set this password.
 3. Grant **Screen Recording** for capture and **Accessibility (for input)** for remote control. Allow Local Network access when macOS requests it.
 4. Turn on **Host this Mac**. The menu-bar **Metal Streaming Host** toggle controls the same service.
 
-Before connecting from the **viewer Mac**, prepare its saved password. **Authenticated connections currently require a matching saved device password.** Start Cast uses saved device credentials; it does not open a password-entry sheet. The dashboard password sheet present in the source is not exposed by the current menu-bar app.
-
-To populate saved credentials through the current interface, open the device’s **Details**, enter a username and the required password under **Saved Credentials**, leave **Save credentials in Keychain** enabled, and launch **Screen Share** or **File Share** from that details window. The app saves after the service launch returns successfully. Entering the fields and clicking **Done** alone does not save them. This uses one shared credential record for the device, so a LocalCast password that differs from its other service password needs care when switching services.
-
-Then connect from the viewer:
+On the **viewer Mac**:
 
 1. Open the TidalDrift menu and find the host under **Nearby Devices**.
-2. Hover over its row and click the lightning-bolt **Start Cast** action.
-3. Click in the viewer to control the host. If the viewer reports **View only: enable TidalDrift in Accessibility settings on the host Mac**, grant that permission on the host.
+2. Click the lightning-bolt **Start Cast** action. Enter the Metal Streaming password when prompted.
+3. Optionally select **Remember in Keychain**, then click **Connect**. TidalDrift saves the password only after the host authenticates. If the password fails, enter the corrected password and click **Try Again** in the same session.
+4. Click in the viewer to control the host. If control is unavailable, check host authentication and Accessibility permission.
+
+**LocalCast + App Control** uses the same login. To remove a remembered password, open **Details → Saved Credentials → Forget Metal Streaming Password**. This leaves the Mac’s other logins unchanged.
 
 Both Macs need a reachable network path and compatible TidalDrift builds. A host serves one active viewer at a time. To end sharing, turn off **Host this Mac** or **Metal Streaming Host**. **Auto-host on launch** starts hosting whenever TidalDrift launches.
 
@@ -78,7 +77,7 @@ If the remote app, window, or focused field changes during transfer, the host ca
 
 Drop regular files onto an **open Finder folder in the streamed image** to save them in that folder. The host captures the destination before downloading, preserves existing files by choosing numbered names on collision, and reports delivery only after saving. A shared app/window must be uncovered at the drop point on the host. The Desktop and arbitrary app targets are unsupported. Text/image drops continue to offer content to the host clipboard for a later paste. An offer message does not confirm completed delivery.
 
-Install the updated build on **both Macs** for synchronized viewer Paste and file drops at a remote destination; older hosts require an upgrade. The host needs Accessibility permission. Password-protected sessions support files and large content, and all viewer drops require a password. Passwordless sessions support only small inline clipboard content.
+Install the updated build on **both Macs** for synchronized viewer Paste and file drops at a remote destination; older hosts require an upgrade. The host needs Accessibility permission. All clipboard content and viewer drops require an authenticated session.
 
 The limit is **100 MiB total and 64 regular files**. Folders and app bundles are unsupported. [Clipboard sync](CLIPBOARD_SYNC.md) explains privacy, supported formats, file promises, and retry behavior. TidalDrop is a separate file-transfer feature; it does not use this clipboard channel.
 
@@ -106,11 +105,11 @@ Thermal throttling starts at **fair** pressure with a 45 fps ceiling and 75% of 
 
 **Latency mode**, **Drop to newest frame**, and **Loss-triggered recovery** apply to the next viewer connection.
 
-Changes to **Require authentication**, **Host password**, and **Input rate limit** in Settings apply after stopping and starting hosting. The menu-bar **Require password** switch restarts hosting automatically; editing its password field still needs a host restart.
+Stop hosting before changing **Require authentication** or using **Set Host Password…**. Changes to **Input rate limit** also take effect with the next host session. The menu bar shows whether the running host is password protected or sharing an unencrypted, view-only stream.
 
 ## LocalCast + App Control
 
-In device details, choose **Available Services → LocalCast + App Control** to open a LocalCast viewer with a floating app panel. The picture and app commands use the same connection. If a viewer is already open for that Mac, the panel uses it. The host needs LocalCast hosting enabled.
+In device details, choose **Available Services → LocalCast + App Control** to open a LocalCast viewer with a floating app panel. The picture and app commands use the same connection. If a viewer is already open for that Mac, the panel uses it. The host needs password-protected LocalCast hosting enabled.
 
 **Focus** brings an app forward. **Isolate** hides other apps on the shared desktop; it does not restrict access to one app. Closing the panel restores hidden apps and leaves the viewer open. Closing the viewer closes the panel and disconnects. You can also select a desktop, app, or window in **Stream Controls → Apps**.
 
@@ -120,9 +119,9 @@ To use the separate macOS Screen Sharing app, choose **Quick Connect → Screen 
 
 LocalCast advertises `_tidaldrift-cast._udp` and listens on **UDP 5904**. Bulk clipboard transfer uses **TCP 5906**, with connections initiated by the viewer. [Bonjour discovery](BONJOUR_DISCOVERY.md) describes discovery and address resolution; [Troubleshooting](TROUBLESHOOTING.md) covers connection failures and permissions.
 
-Authentication is enabled by default and hosting refuses to start without a password when it is required. The host password is stored in the macOS Keychain. Password-protected sessions encrypt video and control traffic with AES-256-GCM. Turning authentication off allows reachable peers to view and control the host without a password and sends session traffic without that encryption.
+Authentication is enabled by default and hosting refuses to start without a password when it is required. The host password is stored in the macOS Keychain. Password-protected sessions encrypt video and control traffic with AES-256-GCM. Turning authentication off exposes an unencrypted, view-only stream to anyone who can reach the host. The host blocks remote input, clipboard, app controls and viewer quality changes in this mode.
 
-Bonjour advertisements identify connection candidates, not cryptographically verified hosts. Pairing currently supports a password-stretched v2 handshake and legacy v1 compatibility. Clipboard bulk transfers derive their own key from the authenticated session; see [clipboard protocol and security](CLIPBOARD_SYNC.md#protocol-and-security) for its exact guarantees and remaining protocol limits.
+Bonjour names are discovery hints and do not prove host identity. Password pairing requires v2 on both Macs. Upgrade any v1-only peer before connecting. Clipboard bulk transfers derive their own key from the authenticated session. See [clipboard protocol and security](CLIPBOARD_SYNC.md#protocol-and-security) for its exact guarantees and remaining protocol limits.
 
 ## How the stream works
 
@@ -142,7 +141,17 @@ Capture transitions are serialized, including settings changes, target changes, 
 
 Video loss can trigger a keyframe request. FEC can reconstruct up to two missing full-size data fragments per block, but not the short final fragment without its length. The protocol does not selectively retransmit video or acknowledge every control operation.
 
-**Info** shows connection statistics. Its latency value is heartbeat **network round-trip time**, not capture-to-display or input-to-photon latency. FPS counts received media activity, not guaranteed displayed frames. Those statistics alone do not establish performance relative to macOS Screen Sharing.
+### Diagnosing a stalled picture
+
+Open **Stream Controls → Info**. **Received** counts complete media updates, including region tiles. **Decoded** counts full pictures that VideoToolbox produced. **Displayed** counts distinct pictures after Metal completes the command and confirms presentation. Multiple tiles can appear together in one picture. A static desktop can have very low counts. Network RTT measures the heartbeat round trip and excludes capture, decoding and presentation.
+
+| During visible motion | What to check |
+| --- | --- |
+| Received stays at zero | Check the host’s capture permission, selected display and network route. |
+| Received advances, Decoded stays at zero in full-frame mode | The viewer requests a fresh keyframe and can restart the decoder. An authenticated viewer can request H.264 for this session if HEVC keeps failing. |
+| Decoded advances, Displayed stays at zero in a visible window | The viewer retries the retained picture and can rebuild its Metal queue and texture cache. |
+
+The viewer waits up to 30 ms for out-of-order media and discards late duplicates. If a frame is missing, it waits for an independently decodable picture. Minimized windows do not trigger display recovery. A successful login alone never enables input. When automatic recovery runs out, choose **Retry Video**. **Open macOS Screen Sharing** starts a separate connection if that service is enabled on the host.
 
 ## Developer validation
 
@@ -153,13 +162,13 @@ cd TidalDrift
 swift test
 ```
 
-Hardware validation runs on a Mac with the required codecs and Metal support:
+For release validation, run the following from `TidalDrift/` in an unlocked Mac login session. Keep the small Metal test window visible.
 
 ```sh
-LOCALCAST_REQUIRE_HARDWARE_TESTS=1 swift test -c release
+./Scripts/verify-localcast.sh
 ```
 
-This enables real H.264/HEVC round trips, codec/resolution recovery, and a synthetic IOSurface NV12 4K benchmark. The benchmark excludes capture, network, and presentation latency and uses a static image with at most three outstanding pictures. Add `LOCALCAST_MIN_4K_FPS=60` only when intentionally enforcing a 60-fps capacity threshold on controlled hardware.
+The script records the build and hardware model and runs the release test suite with `LOCALCAST_REQUIRE_HARDWARE_TESTS=1`. A missing Metal device, unavailable required codec, or unavailable system pasteboard fails the run. The window test waits for NV12 and BGRA pictures and region updates to appear, rebuilding the renderer between formats. The suite also exercises H.264/HEVC round trips, codec and resolution changes, and a synthetic IOSurface NV12 4K benchmark. The benchmark excludes capture, network, and presentation latency and uses a static image with at most three outstanding pictures. Add `LOCALCAST_MIN_4K_FPS=60` only when intentionally enforcing a 60-fps capacity threshold on controlled hardware.
 
 Before shipping streaming changes, test on **two Macs running the same revision**. Record chips, macOS versions, display resolution/scaling/refresh, codec and tuning overrides, network interfaces/MTU, and power/thermal state.
 
@@ -168,6 +177,7 @@ Before shipping streaming changes, test on **two Macs running the same revision*
 3. **Exercise recovery:** test Wi-Fi and standard-MTU Ethernet, packet loss/bursts, interface changes, sleep/wake, and listener failure. Record recovery time and failures, including any needed reconnect. Confirm pending Paste requests cannot fire after reauthentication.
 4. **Check clipboard:** use the [clipboard verification cases](CLIPBOARD_SYNC.md#developer-verification), including newer copies during transfers and sync disabled mid-transfer.
 5. **Measure performance:** test small text, gradients, photos, and motion over a sustained session. Measure actual displayed frame intervals, input-to-photon latency, wire bitrate, memory, and thermal load. For comparisons with macOS Screen Sharing, match resolution/frame rate, warm up, repeat runs, and report raw results plus median, p95, worst case, and failures.
+6. **Verify display recovery.** Connect to an idle desktop. Confirm the first picture appears before the viewer reports streaming. Minimize for 30 seconds, change the desktop while hidden, and restore. Confirm the viewer shows the new picture and the hidden interval triggered no reconnect. Repeat during motion with region updates enabled. Record any instance of a healthy connection indicator over a frozen picture.
 
 For the wake regressions, enable auto-wake in TidalDrift and network wake on the host, then test these cases:
 

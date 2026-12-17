@@ -8,7 +8,6 @@ struct DeviceCardView: View {
     @State private var isPressed = false
     @State private var isTargetedForDrop = false
     @State private var showNetworkAddresses = false
-    @State private var showPINEntry = false
     @State private var showLocalCastError = false
     
     @ObservedObject private var dropService = TidalDropService.shared
@@ -44,19 +43,6 @@ struct DeviceCardView: View {
         .onTapGesture { handleTap() }
         .onDrop(of: [.fileURL], isTargeted: $isTargetedForDrop) { providers in
             handleDrop(providers: providers)
-        }
-        .sheet(isPresented: $showPINEntry) {
-            LocalCastPINEntryView(
-                deviceName: device.name,
-                savedPassword: savedDevicePassword,
-                onConnect: { password in
-                    showPINEntry = false
-                    connectLocalCast(password: password)
-                },
-                onCancel: {
-                    showPINEntry = false
-                }
-            )
         }
         .alert("Metal Stream Unavailable", isPresented: $showLocalCastError) {
             Button("OK", role: .cancel) { }
@@ -103,36 +89,16 @@ struct DeviceCardView: View {
         }
     }
     
-    /// Look up saved password for this device from Keychain without ever
-    /// triggering a biometric prompt. SwiftUI re-evaluates computed
-    /// properties on every render, so the prompted `getCredential` would
-    /// park the main thread on Touch ID.
-    private var savedDevicePassword: String? {
-        guard let creds = KeychainService.shared.peekCredential(for: device) else {
-            return nil
-        }
-        return creds.password.isEmpty ? nil : creds.password
-    }
-    
     private func startLocalCast() {
-        // If saved credentials exist, auto-connect without showing the sheet
-        if device.localCastAuthRequired == true, let password = savedDevicePassword {
-            connectLocalCast(password: password)
-        } else if device.localCastAuthRequired == true {
-            showPINEntry = true
-        } else {
-            connectLocalCast(password: nil)
-        }
-    }
-    
-    private func connectLocalCast(password: String?) {
         Task {
             do {
                 await WakeOnLANService.shared.prepareForConnection(to: device, service: .localCast)
-                let viewer = try await LocalCastService.shared.connect(to: device, password: password)
+                let viewer = try await LocalCastService.shared.connect(to: device)
                 await MainActor.run {
                     viewer.showWindow(nil)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 print("❌ LocalCast: Connection failed: \(error.localizedDescription)")
                 await MainActor.run { showLocalCastError = true }
@@ -152,58 +118,15 @@ struct DeviceCardView: View {
                 }
                 
                 let url: URL? = item as? URL ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-                guard let fileURL = url else { return }
-                
-                let didStartAccess = fileURL.startAccessingSecurityScopedResource()
-                defer { if didStartAccess { fileURL.stopAccessingSecurityScopedResource() } }
-                
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory) else { return }
-                
-                if isDirectory.boolValue {
-                    self.sendFolderContents(at: fileURL, to: targetDevice)
-                } else {
-                    self.readAndSendFile(at: fileURL, to: targetDevice)
+                guard let fileURL = url, fileURL.isFileURL else { return }
+                DispatchQueue.main.async {
+                    TidalTransferWindow.shared.send([fileURL], to: [.peer(targetDevice)])
                 }
             }
         }
         return true
     }
-    
-    /// Read file data while security-scoped access is still active, then send.
-    private func readAndSendFile(at fileURL: URL, to device: DiscoveredDevice) {
-        guard let fileData = try? Data(contentsOf: fileURL) else {
-            print("TidalDrop: Cannot read file \(fileURL.lastPathComponent)")
-            return
-        }
-        let fileName = fileURL.lastPathComponent
-        DispatchQueue.main.async {
-            TidalDropService.shared.smartSendFileData(
-                fileName: fileName, fileData: fileData, to: device
-            )
-        }
-    }
-    
-    /// Read all files in a folder while security-scoped access is active, then send each.
-    private func sendFolderContents(at folderURL: URL, to device: DiscoveredDevice) {
-        guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: folderURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        
-        let files = contents.filter { url in
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            return !isDir.boolValue
-        }
-        
-        for file in files {
-            readAndSendFile(at: file, to: device)
-        }
-    }
-    
-    
+
     private var deviceIconSection: some View {
         ZStack(alignment: .bottomTrailing) {
             ZStack {

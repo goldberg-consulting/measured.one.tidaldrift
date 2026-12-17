@@ -14,7 +14,7 @@ struct LocalCastPacket {
         case streamAppRequest = 9    // Client requests to stream a specific app/window
         case streamAppResponse = 10  // Host confirms streaming started
         case windowResize = 11       // Client requests host to resize the streamed window
-        case authRequest = 12        // Client sends 32-byte clientNonce
+        case authRequest = 12        // Client sends 32-byte clientNonce and pairing version
         case authChallenge = 13      // Host sends 32-byte hostNonce + encrypted session key
         case authComplete = 14       // Client sends proof encrypted with session key
         case authSuccess = 15        // Host confirms auth, encrypted with session key
@@ -26,6 +26,7 @@ struct LocalCastPacket {
         case disconnect = 21          // Client notifies host it is leaving so the host can re-arm auth
         case clipboardUpdate = 22     // Either side announces a clipboard change (inline content or bulk offer)
         case clipboardFetchRequest = 23 // Host asks the client to connect and push offered clipboard content (payload: offer token)
+        case requestH264 = 25        // Authenticated viewer requests session-only HEVC fallback
         case clipboardActionResult = 24 // Completion/failure of an explicit paste or targeted file drop
     }
     

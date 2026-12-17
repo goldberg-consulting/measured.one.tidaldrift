@@ -31,15 +31,18 @@ final class MediaSendScheduler {
     private let queue = DispatchQueue(label: "com.tidaldrift.localcast.shared-pacing", qos: .userInteractive)
     private var streams: [ObjectIdentifier: Stream] = [:]
     private let settings: NetworkTuning
+    private let isReady: (NWConnection) -> Bool
     private let send: ([Data], NWConnection) -> Void
     private let dropped: () -> Void
     private let recover: () -> Void
     private var stopped = false
     static let maximumQueuedBytes = 8_000_000
 
-    init(settings: NetworkTuning, send: @escaping ([Data], NWConnection) -> Void,
+    init(settings: NetworkTuning, isReady: @escaping (NWConnection) -> Bool = { $0.state == .ready },
+         send: @escaping ([Data], NWConnection) -> Void,
          dropped: @escaping () -> Void, recover: @escaping () -> Void) {
         self.settings = settings.validated
+        self.isReady = isReady
         self.send = send
         self.dropped = dropped
         self.recover = recover
@@ -48,7 +51,7 @@ final class MediaSendScheduler {
     func enqueue(_ fragments: [Data], on connection: NWConnection, kind: FrameKind = .dependent) {
         queue.async { [self] in
             guard !stopped, !fragments.isEmpty else { return }
-            streams = streams.filter { $0.value.connection.state == .ready }
+            streams = streams.filter { isReady($0.value.connection) }
             let key = ObjectIdentifier(connection)
             let stream = streams[key] ?? Stream(connection: connection, settings: settings)
             streams[key] = stream
@@ -98,7 +101,7 @@ final class MediaSendScheduler {
 
     private func drain(_ key: ObjectIdentifier, generation: UUID) {
         guard !stopped, let stream = streams[key], stream.generation == generation else { return }
-        guard stream.connection.state == .ready else { streams.removeValue(forKey: key); return }
+        guard isReady(stream.connection) else { streams.removeValue(forKey: key); return }
         let now = ProcessInfo.processInfo.systemUptime
         let delay = stream.budget.delay(at: now)
         if delay > 0 {

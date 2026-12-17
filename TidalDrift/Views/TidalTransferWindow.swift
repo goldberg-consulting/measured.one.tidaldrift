@@ -7,13 +7,26 @@ import SwiftUI
 final class TidalTransferWindow: NSObject, NSWindowDelegate {
     static let shared = TidalTransferWindow()
     private var window: NSWindow?
+    private var queue: TidalTransferQueue?
+
+    /// Finder and Dock drops use the same verified channel and receipt as
+    /// the transfer window. Each selected peer confirms a separate batch.
+    func send(_ urls: [URL], to targets: [TidalTransferDestination]) {
+        guard !urls.isEmpty, !targets.isEmpty else { return }
+        show()
+        for target in targets { queue?.enqueue(urls, to: target) }
+    }
 
     func show() {
         if window == nil {
+            let verification = TidalTransferVerification()
             let queue = TidalTransferQueue { sources, destination, progress in
-                try await TidalTransferService.copy(sources, to: destination, progress: progress)
+                try await TidalTransferService.copy(sources, to: destination, verify: { address, code in
+                    await verification.compare(address: address, code: code)
+                }, progress: progress)
             }
-            let view = TidalTransferView(queue: queue).environmentObject(AppState.shared)
+            self.queue = queue
+            let view = TidalTransferView(queue: queue, verification: verification).environmentObject(AppState.shared)
             let newWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 590, height: 630),
                                      styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                      backing: .buffered, defer: false)
@@ -39,6 +52,7 @@ final class TidalTransferWindow: NSObject, NSWindowDelegate {
 @MainActor
 private struct TidalTransferView: View {
     @ObservedObject var queue: TidalTransferQueue
+    @ObservedObject var verification: TidalTransferVerification
     @ObservedObject private var inbox = TidalTransferInbox.shared
     @EnvironmentObject private var appState: AppState
     @State private var destination: TidalTransferDestination?
@@ -151,6 +165,11 @@ private struct TidalTransferView: View {
                         .accessibilityLabel("Clear finished transfers")
                 }
             }
+            if let request = verification.request {
+                TransferComparison(title: "Send to \(request.address)", code: request.code) { matches in
+                    verification.respond(id: request.id, matches: matches)
+                }
+            }
             if queue.batches.isEmpty {
                 Text("Your copies will appear here.").foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -158,7 +177,8 @@ private struct TidalTransferView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(queue.activity) { batch in
-                            TransferBatchRow(batch: batch, cancel: { queue.cancel(batch.id) })
+                            TransferBatchRow(batch: batch, cancel: { queue.cancel(batch.id) },
+                                             retry: { queue.retry(batch.id) })
                         }
                     }
                 }
@@ -176,18 +196,13 @@ private struct TidalTransferView: View {
                     .lineLimit(1).truncationMode(.middle).help(appState.settings.tidalDropFolder.path)
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text("Use a trusted local network. Transfers between Macs are unencrypted.")
+            Label("Direct batches are encrypted. Compare the code on both Macs before approving.", systemImage: "lock.fill")
                 .font(.caption).foregroundStyle(.secondary)
             if let offer = inbox.offer {
-                HStack {
-                    Text("\(offer.peer) would like to send \(offer.count) items (\(ByteCountFormatter.string(fromByteCount: offer.bytes, countStyle: .file))).")
-                        .font(.callout)
-                    Spacer()
-                    Button("Decline") { if inbox.offer?.id == offer.id { inbox.respond(accept: false) } }
-                    Button("Accept") { if inbox.offer?.id == offer.id { inbox.respond(accept: true) } }
-                        .buttonStyle(.borderedProminent)
+                let bytes = ByteCountFormatter.string(fromByteCount: offer.bytes, countStyle: .file)
+                TransferComparison(title: "Receive from \(offer.peer) · \(offer.count) items (\(bytes))", code: offer.code) { matches in
+                    if inbox.offer?.id == offer.id { inbox.respond(accept: matches) }
                 }
-                .padding(.vertical, 2)
             }
             if let status = inbox.status { Text(status).font(.callout).textSelection(.enabled) }
         }
@@ -240,6 +255,7 @@ private struct TidalTransferView: View {
 private struct TransferBatchRow: View {
     let batch: TidalTransferQueue.Batch
     let cancel: () -> Void
+    let retry: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -263,9 +279,37 @@ private struct TransferBatchRow: View {
             Spacer()
             if batch.state.canCancel {
                 Button("Cancel", action: cancel).accessibilityLabel("Cancel copying \(batch.title)")
+            } else if batch.canRetry {
+                Button("Retry Batch", action: retry)
+                    .help("Copy the current contents of the original files to the same destination.")
+                    .accessibilityLabel("Retry copying \(batch.title)")
+            } else if let folder = batch.completedFolder {
+                Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                    .help("Reveal the destination folder in Finder.")
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct TransferComparison: View {
+    let title: String
+    let code: String
+    let decide: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.callout.weight(.medium))
+            HStack {
+                Text(code).font(.title2.monospacedDigit().weight(.semibold))
+                    .accessibilityLabel("Verification code " + code.map(String.init).joined(separator: " "))
+                Spacer()
+                Button("Decline") { decide(false) }
+                Button("Codes Match") { decide(true) }.buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 

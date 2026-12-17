@@ -210,7 +210,7 @@ struct StatusCardView: View {
             Task.detached {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-                process.arguments = ["reset", "Accessibility", "com.goldbergconsulting.tidaldrift"]
+                process.arguments = ["reset", "Accessibility", AppIdentity.bundleID]
                 process.standardOutput = FileHandle.nullDevice
                 process.standardError = FileHandle.nullDevice
                 try? process.run()

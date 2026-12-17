@@ -233,6 +233,7 @@ struct MaintenanceSettingsView: View {
 }
 
 struct GeneralSettingsView: View {
+    @AppStorage(TidalDropService.legacyPreference) private var allowLegacyDrops = false
     @EnvironmentObject var appState: AppState
     @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
     @State private var launchAtLoginError: String?
@@ -270,12 +271,15 @@ struct GeneralSettingsView: View {
             Section("Clipboard") {
                 Toggle("Sync clipboard during LocalCast sessions", isOn: $clipboardPreferences.isEnabled)
 
-                Text("While you are connected to another Mac with LocalCast, anything you copy on either machine can be pasted on the other, including files. Content marked confidential by password managers is never synced.")
+                Text("During a password-protected LocalCast session, anything you copy on either machine can be pasted on the other, including files. Content marked confidential by password managers is never synced.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
             
             Section("TidalDrop") {
+                Toggle("Receive legacy TidalDrop files", isOn: $allowLegacyDrops)
+                Text("Older versions send unencrypted files without asking for approval. Leave this off unless you need to receive a file from an older Mac on a trusted network.")
+                    .font(.caption).foregroundColor(.secondary)
                 TidalDropFolderPicker()
             }
             
@@ -876,7 +880,7 @@ struct TidalDropFolderPicker: View {
                 .buttonStyle(.bordered)
             }
             
-            Text("Files received via TidalDrop will be saved to this folder.")
+            Text("Incoming Tidal Transfer batches and legacy TidalDrop files are saved here.")
                 .font(.caption)
                 .foregroundColor(.secondary)
             

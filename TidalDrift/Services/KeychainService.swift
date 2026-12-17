@@ -5,7 +5,7 @@ import LocalAuthentication
 class KeychainService {
     static let shared = KeychainService()
 
-    private let serviceName = "com.tidaldrift.credentials"
+    private let serviceName = AppIdentity.keychainService("com.tidaldrift.credentials")
 
     /// Whether to require biometric authentication for credential access
     var requireBiometricAuth: Bool {
@@ -162,6 +162,23 @@ class KeychainService {
         guard addStatus == errSecSuccess else {
             throw KeychainError.saveFailed(addStatus)
         }
+    }
+
+    /// Change the value while preserving the existing item's protection class.
+    /// Explicit biometric policy migrations use saveCredential separately.
+    func updateCredentialValue(for account: String, username: String, password: String) throws {
+        let data = try JSONEncoder().encode(StoredCredential(username: username, password: password))
+        let query = baseQuery(account: account)
+        let changes = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw KeychainError.updateFailed(status) }
+
+        var attributes = query
+        attributes[kSecValueData as String] = data
+        applyProtection(to: &attributes)
+        let added = SecItemAdd(attributes as CFDictionary, nil)
+        guard added == errSecSuccess else { throw KeychainError.saveFailed(added) }
     }
 
     func saveCredential(for device: DiscoveredDevice, username: String, password: String) throws {

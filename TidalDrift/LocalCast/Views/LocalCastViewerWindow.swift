@@ -95,7 +95,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         super.init(window: window)
 
         hostingView.acceptsDrop = { [weak self] sender in
-            guard let self, self.clientSession.isConnected,
+            guard let self, self.clientSession.canControl,
                   self.clientSession.inputCaptureEnabled,
                   !self.clientSession.isOverlayActive,
                   self.clientSession.remoteSupportsDrops,
@@ -227,7 +227,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 }
                 return event
             }
-            guard self.clientSession.inputCaptureEnabled else { return event }
+            guard self.clientSession.canControl, self.clientSession.inputCaptureEnabled else { return event }
             if self.clientSession.isOverlayActive { return event }
             
             guard let contentView = window.contentView else { return event }
@@ -284,11 +284,15 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         keyboardTap.shouldCapture = { [weak self] in
             guard let self, let window = self.window else { return false }
             return window.isKeyWindow
+                && self.clientSession.canControl
                 && self.clientSession.inputCaptureEnabled
                 && !self.clientSession.isOverlayActive
         }
         keyboardTap.onToggleCapture = { [weak self] in
-            DispatchQueue.main.async { self?.clientSession.inputCaptureEnabled.toggle() }
+            DispatchQueue.main.async {
+                guard let self, self.clientSession.canControl else { return }
+                self.clientSession.inputCaptureEnabled.toggle()
+            }
         }
         keyboardTap.onKey = { [weak self] keyCode, modifiers, down in
             guard let self else { return }
@@ -320,7 +324,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 guard event.window == window else { return event }
                 // Cmd+W belongs to the host during remote capture, just like
                 // Copy and Paste. Only close locally after capture is released.
-                if !self.clientSession.inputCaptureEnabled,
+                if !self.clientSession.canControl || !self.clientSession.inputCaptureEnabled,
                    !self.clientSession.isOverlayActive,
                    event.keyCode == 13, event.modifierFlags.contains(.command) {
                     if event.type == .keyDown { window.performClose(nil) }
@@ -328,7 +332,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 }
 
                 // Cmd+Shift+I toggles input capture
-                if event.type == .keyDown,
+                if self.clientSession.canControl, event.type == .keyDown,
                    event.modifierFlags.contains(.command),
                    event.modifierFlags.contains(.shift),
                    event.keyCode == 34 {
@@ -338,7 +342,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                     return nil
                 }
 
-                guard self.clientSession.inputCaptureEnabled else { return event }
+                guard self.clientSession.canControl, self.clientSession.inputCaptureEnabled else { return event }
                 if self.clientSession.isOverlayActive { return event }
 
                 guard !self.keyboardTapActive else { return event }
@@ -667,6 +671,8 @@ struct LocalCastContentView: View {
     @ObservedObject var tuning: StreamingTuning
     let overlayFrames: ViewerOverlayFrames
     @State private var showControlsPanel = false
+    @State private var openingScreenSharing = false
+    @State private var screenSharingError: String?
     @State private var controlsTab: LocalCastControlsPanel.Tab = .quality
     
     var body: some View {
@@ -688,7 +694,9 @@ struct LocalCastContentView: View {
             // (quality, apps, stats) lives in one tabbed panel.
             VStack(spacing: 0) {
                 Button {
-                    if !showControlsPanel, session.remoteApps.isEmpty {
+                    if !session.authenticated {
+                        controlsTab = .info
+                    } else if !showControlsPanel, session.remoteApps.isEmpty {
                         session.requestAppList()
                     }
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -727,7 +735,11 @@ struct LocalCastContentView: View {
             // Bottom status bar
             VStack {
                 Spacer()
-                if session.remoteAccessibilityGranted == false {
+                if session.isConnected && !session.authenticated {
+                    Label("View only · Unencrypted · Enable a host password to control this Mac", systemImage: "lock.open")
+                        .font(.caption).padding(8).background(.black.opacity(0.8))
+                        .foregroundStyle(.yellow).allowsHitTesting(false)
+                } else if session.remoteAccessibilityGranted == false {
                     Text("View only: enable TidalDrift in Accessibility settings on the host Mac")
                         .font(.caption).padding(8).background(.black.opacity(0.8))
                         .foregroundStyle(.yellow).allowsHitTesting(false)
@@ -775,7 +787,8 @@ struct LocalCastContentView: View {
                 .foregroundStyle(.white.opacity(0.9))
             }
             .buttonStyle(.plain)
-            
+            .disabled(!session.authenticated)
+
             Rectangle()
                 .fill(.white.opacity(0.3))
                 .frame(width: 1, height: 12)
@@ -784,15 +797,16 @@ struct LocalCastContentView: View {
                 session.inputCaptureEnabled.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: session.inputCaptureEnabled ? "keyboard.fill" : "keyboard")
+                    Image(systemName: session.canControl && session.inputCaptureEnabled ? "keyboard.fill" : "keyboard")
                         .font(.caption)
-                    Text(session.inputCaptureEnabled ? "Remote Control" : "View Only")
+                    Text(session.canControl && session.inputCaptureEnabled ? "Remote Control" : "View Only")
                         .font(.system(size: 11))
                 }
-                .foregroundStyle(session.inputCaptureEnabled ? .white : .white.opacity(0.5))
+                .foregroundStyle(session.canControl && session.inputCaptureEnabled ? .white : .white.opacity(0.5))
             }
             .buttonStyle(.plain)
-            
+            .disabled(!session.canControl)
+
             Text("⌘⇧I")
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.35))
@@ -858,8 +872,8 @@ struct LocalCastControlsPanel: View {
 
             Group {
                 switch selectedTab {
-                case .quality: qualityTab
-                case .apps: appsTab
+                case .quality: qualityTab.disabled(!session.authenticated)
+                case .apps: appsTab.disabled(!session.authenticated)
                 case .info: infoTab
                 }
             }
@@ -884,7 +898,7 @@ struct LocalCastControlsPanel: View {
                 LocalCastStatsOverlay(stats: session.stats)
                 VStack(alignment: .leading, spacing: 6) {
                     Label("⌘⇧I toggles remote control", systemImage: "keyboard")
-                    Label("System shortcuts (⌘Space, ⌘Tab, screenshots) are sent to the remote Mac while Control is on", systemImage: "command")
+                    Label("⌘Tab and ⌘⌥Esc always stay on this Mac", systemImage: "command")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1112,11 +1126,33 @@ extension LocalCastContentView {
                 }
             }
             
-            Text(session.connectionPhase.rawValue)
+            Text(session.pictureIssue ?? session.authError ?? session.connectionPhase.rawValue)
                 .font(.system(.body, design: .rounded))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.primary)
             
+            if session.canRetryPicture || session.connectionPhase == .videoTimeout {
+                Button("Retry Video") { session.retryPicture() }
+                    .buttonStyle(.borderedProminent)
+            }
+            if session.connectionPhase == .videoTimeout || session.connectionPhase == .firewallBlocked {
+                Button(openingScreenSharing ? "Opening Screen Sharing…" : "Open macOS Screen Sharing") {
+                    openingScreenSharing = true
+                    screenSharingError = nil
+                    Task { @MainActor in
+                        defer { openingScreenSharing = false }
+                        do {
+                            try await ScreenShareConnectionService.shared.connect(to: session.device)
+                        } catch {
+                            screenSharingError = error.localizedDescription
+                        }
+                    }
+                }
+                .disabled(openingScreenSharing)
+                if let screenSharingError {
+                    Text(screenSharingError).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             // Extra guidance for firewall issues
             if session.connectionPhase == .firewallBlocked {
                 VStack(spacing: 8) {
@@ -1127,7 +1163,7 @@ extension LocalCastContentView {
                         .font(.caption)
                         .fontWeight(.medium)
                         .foregroundStyle(.secondary)
-                    Text("Either turn off the firewall or add TidalDrift to the allowed apps list.")
+                    Text("Allow incoming connections for TidalDrift.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -1161,7 +1197,9 @@ struct LocalCastStatsOverlay: View {
                     ? "\(Int(stats.resolution.width))×\(Int(stats.resolution.height))" : "—")
                 row("Codec", stats.codec)
                 row("Mode", stats.mode)
-                row("Rate", "\(stats.fps)/s")
+                row("Received", "\(stats.fps) updates/s")
+                row("Decoded", "\(stats.decodedFPS) frames/s")
+                row("Displayed", "\(stats.displayedFPS) frames/s")
                 row("Bitrate", String(format: "%.1f Mbps", stats.bitrateMbps))
                 row("Network RTT", "\(Int(stats.latencyMs)) ms")
                 row("Incomplete", "\(stats.droppedPerSec)/s")

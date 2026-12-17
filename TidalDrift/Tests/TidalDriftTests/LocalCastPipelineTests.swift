@@ -25,7 +25,8 @@ final class LocalCastPipelineTests: XCTestCase {
             .config, .appListRequest, .appListResponse, .streamAppRequest,
             .streamAppResponse, .windowResize, .authRequest, .authChallenge,
             .authComplete, .authSuccess, .focusAppRequest, .isolateAppRequest,
-            .restoreAppsRequest, .qualityUpdate, .clipboardUpdate, .clipboardFetchRequest
+            .restoreAppsRequest, .qualityUpdate, .clipboardUpdate, .clipboardFetchRequest,
+            .tileUpdate, .disconnect, .clipboardActionResult, .requestH264
         ]
 
         for type in allTypes {
@@ -209,14 +210,11 @@ final class LocalCastPipelineTests: XCTestCase {
 
     // MARK: - Pairing handshake
 
-    func test_authRequestPayload_roundTripsVersionAndStaysV1Compatible() {
+    func test_authRequestPayload_acceptsOnlyVersionedV2() {
         let nonce = SessionCrypto.generateNonce()
 
-        // A bare 32-byte nonce is what pre-v2 clients send; it must parse as v1.
-        let v1 = SessionCrypto.authRequestPayload(nonce: nonce, version: .v1)
-        XCTAssertEqual(v1, nonce)
-        XCTAssertEqual(SessionCrypto.parseAuthRequest(v1)?.version, .v1)
-        XCTAssertEqual(SessionCrypto.parseAuthRequest(v1)?.nonce, nonce)
+        XCTAssertNil(SessionCrypto.parseAuthRequest(nonce), "Legacy v1 must not bypass password stretching")
+        XCTAssertNil(SessionCrypto.parseAuthRequest(nonce + Data([1])))
 
         let v2 = SessionCrypto.authRequestPayload(nonce: nonce, version: .v2)
         XCTAssertEqual(v2.count, nonce.count + 1)
@@ -227,17 +225,17 @@ final class LocalCastPipelineTests: XCTestCase {
         XCTAssertNil(SessionCrypto.parseAuthRequest(nonce + Data([0xFF])), "unknown version byte must be rejected")
     }
 
-    func test_derivePairingKey_v2DiffersFromV1AndIsDeterministic() {
+    func test_derivePairingKey_v2DependsOnPasswordAndNonces() {
         let clientNonce = SessionCrypto.generateNonce()
         let hostNonce = SessionCrypto.generateNonce()
 
-        let v1 = SessionCrypto.derivePairingKey(password: "correct horse", clientNonce: clientNonce, hostNonce: hostNonce, version: .v1)
+        let otherNonce = SessionCrypto.derivePairingKey(password: "correct horse", clientNonce: clientNonce, hostNonce: SessionCrypto.generateNonce())
         let v2a = SessionCrypto.derivePairingKey(password: "correct horse", clientNonce: clientNonce, hostNonce: hostNonce, version: .v2)
         let v2b = SessionCrypto.derivePairingKey(password: "correct horse", clientNonce: clientNonce, hostNonce: hostNonce, version: .v2)
         let v2wrong = SessionCrypto.derivePairingKey(password: "correct horsf", clientNonce: clientNonce, hostNonce: hostNonce, version: .v2)
 
         XCTAssertEqual(v2a.withUnsafeBytes { Data($0) }, v2b.withUnsafeBytes { Data($0) })
-        XCTAssertNotEqual(v1.withUnsafeBytes { Data($0) }, v2a.withUnsafeBytes { Data($0) })
+        XCTAssertNotEqual(otherNonce.withUnsafeBytes { Data($0) }, v2a.withUnsafeBytes { Data($0) })
         XCTAssertNotEqual(v2a.withUnsafeBytes { Data($0) }, v2wrong.withUnsafeBytes { Data($0) })
 
         // The session key wrapped under a v2 pairing key opens with the same
@@ -246,7 +244,7 @@ final class LocalCastPipelineTests: XCTestCase {
         let wrapped = SessionCrypto.encrypt(sessionKey, using: v2a)
         XCTAssertNotNil(wrapped)
         XCTAssertEqual(SessionCrypto.decrypt(wrapped!, using: v2b), sessionKey)
-        XCTAssertNil(SessionCrypto.decrypt(wrapped!, using: v1))
+        XCTAssertNil(SessionCrypto.decrypt(wrapped!, using: otherNonce))
         XCTAssertNil(SessionCrypto.decrypt(wrapped!, using: v2wrong))
     }
 

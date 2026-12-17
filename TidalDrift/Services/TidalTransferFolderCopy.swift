@@ -18,6 +18,13 @@ enum TidalTransferFolderCopy {
         init(_ message: String) { errorDescription = message }
     }
 
+    /// A mounted share can lose its connection after committing a rename.
+    /// Retrying the entire selection could duplicate already published items.
+    struct PublicationFailure: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
     struct Entry: Sendable {
         let source: URL
         let relative: String
@@ -53,6 +60,7 @@ enum TidalTransferFolderCopy {
         }
         defer { close(stage) }
         var saved: [URL] = []
+        var publicationStarted = false
         do {
             try await stageItems(plan, stage: stage, ledger: ledger)
             for (index, source) in sources.enumerated() {
@@ -62,6 +70,7 @@ enum TidalTransferFolderCopy {
                 guard TidalTransferDisk.isPinned(stage, in: parent, named: temporary) else {
                     throw Failure("The temporary folder moved during copying.")
                 }
+                publicationStarted = true
                 let name = try publish(String(index), from: stage, into: parent, as: source.lastPathComponent)
                 saved.append(folder.appendingPathComponent(name))
             }
@@ -72,14 +81,14 @@ enum TidalTransferFolderCopy {
             let firstUnpublished = String(saved.count)
             discardStaged(plan.drop(while: { $0.relative != firstUnpublished }), from: stage)
             if !TidalTransferDisk.isPinned(stage, in: parent, named: temporary) || unlinkat(parent, temporary, AT_REMOVEDIR) != 0 {
-                throw Failure("Copied \(saved.count) of \(sources.count) selected items. \(error.localizedDescription) The temporary folder \(temporary) moved or could not be fully cleaned up.")
+                throw PublicationFailure("Copied \(saved.count) of \(sources.count) selected items. \(error.localizedDescription) The temporary folder \(temporary) moved or could not be fully cleaned up.")
             }
-            guard !saved.isEmpty else { throw error }
-            throw Failure("Copied \(saved.count) of \(sources.count) selected items. \(error.localizedDescription)")
+            guard publicationStarted else { throw error }
+            throw PublicationFailure("Copied \(saved.count) of \(sources.count) selected items. Check the destination before copying again. \(error.localizedDescription)")
         }
         guard TidalTransferDisk.isPinned(stage, in: parent, named: temporary),
               unlinkat(parent, temporary, AT_REMOVEDIR) == 0 else {
-            throw Failure("All items were copied, but the temporary folder \(temporary) could not be removed.")
+            throw PublicationFailure("All items were copied, but the temporary folder \(temporary) could not be removed.")
         }
         ledger.update(name: nil, force: true)
         return saved

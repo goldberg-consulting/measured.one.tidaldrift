@@ -8,7 +8,6 @@ enum ConnectionError: LocalizedError {
     case connectionFailed
     case authenticationFailed
     case timeout
-    case scriptError(String)
     case screenSharingNotPermitted(String) // The "sticky" macOS bug
     case remoteServiceDown
     case resolutionFailed(String)
@@ -24,8 +23,6 @@ enum ConnectionError: LocalizedError {
             return "Authentication failed"
         case .timeout:
             return "Connection timed out"
-        case .scriptError(let message):
-            return "Script error: \(message)"
         case .screenSharingNotPermitted(let ip):
             return "Screen Sharing not permitted on \(ip). The remote machine needs to restart its Screen Sharing service."
         case .remoteServiceDown:
@@ -77,7 +74,7 @@ class ScreenShareConnectionService: @unchecked Sendable {
     
     private init() {}
     
-    func connect(to device: DiscoveredDevice, mode: ScreenShareMode = .control, username: String? = nil, password: String? = nil) async throws {
+    func connect(to device: DiscoveredDevice, mode: ScreenShareMode = .control, username: String? = nil) async throws {
         logger.info("🔌 Connecting to '\(device.name)'...")
 
         // Some callers (including the app-control panel) bypass the dashboard's
@@ -86,8 +83,7 @@ class ScreenShareConnectionService: @unchecked Sendable {
         await WakeOnLANService.shared.prepareForConnection(to: device, service: .screenSharing)
         try Task.checkCancellation()
         
-        // Step 1: Resolve the best address using hostname-first strategy
-        // This handles stale IPs and DHCP changes automatically
+        // Use the resolved address to avoid a second, potentially ambiguous mDNS lookup.
         let resolved: ConnectionResolver.ResolvedAddress
         do {
             resolved = try await ConnectionResolver.shared.resolve(
@@ -95,138 +91,44 @@ class ScreenShareConnectionService: @unchecked Sendable {
                 strategy: .ipFirst,
                 timeout: 5.0
             )
-            await NetworkDiscoveryService.shared.recordConnection(to: device, address: resolved.address)
             logger.info("🔌 Resolved address: \(resolved.address) via \(resolved.method.rawValue)")
         } catch let error as ConnectionResolver.ResolutionError {
             logger.error("🔌 Resolution failed: \(error.localizedDescription)")
             throw ConnectionError.resolutionFailed(error.localizedDescription)
         }
         
-        // Step 2: Decide whether the server can use a username at all.
-        // Screen Sharing switches to Mac-style authentication whenever the
-        // vnc:// URL carries a username; against a server that only offers
-        // classic VncAuth (a Raspberry Pi running TigerVNC/wayvnc, x11vnc,
-        // etc.) it then aborts with "the software on the remote computer
-        // appears to be incompatible" instead of falling back to the plain
-        // password prompt. Probe the RFB handshake and drop the credentials
-        // for password-only servers; Screen Sharing then shows its password
-        // prompt and authenticates cleanly. Probe failure means unknown, so
-        // behavior is unchanged (never regress Mac-to-Mac connects).
-        var effectiveUsername = username
-        var effectivePassword = password
-        if let user = username, !user.isEmpty,
+        // Password-only servers (such as TigerVNC) can reject Screen Sharing
+        // when a username hint makes it attempt Mac-style authentication.
+        var hint = username
+        if let username, !username.isEmpty,
            let types = await Self.probeVNCSecurityTypes(address: resolved.address, port: resolved.port),
            !Self.serverAcceptsUsername(securityTypes: types) {
-            logger.info("🔌 Server offers security types \(types.sorted()) — password-only VNC; omitting username for compatibility")
-            effectiveUsername = nil
-            effectivePassword = nil
+            hint = nil
         }
+        guard let url = resolved.vncURL(username: hint) else { throw ConnectionError.invalidAddress }
+        try await Self.openScreenSharing(url)
+        await NetworkDiscoveryService.shared.recordConnection(to: device, address: resolved.address)
+    }
 
-        // Step 3: Connect using the resolved address
-        if let username = effectiveUsername, !username.isEmpty,
-           let password = effectivePassword, !password.isEmpty {
-            try await connectWithCredentials(to: resolved.address, port: resolved.port, username: username, password: password)
-        } else {
-            // Always use the resolved IP for the VNC URL. Using a .local hostname
-            // re-introduces mDNS ambiguity (two Macs with similar names can cause
-            // Screen Sharing to connect to the local machine instead of the remote).
-            let connectionAddress = resolved.address
-            logger.info("🔌 Using resolved IP for VNC URL: \(resolved.address)")
-            
-            let urlString: String
-            if let username = effectiveUsername, !username.isEmpty {
-                let escapedUser = username.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? username
-                urlString = "vnc://\(escapedUser)@\(connectionAddress):\(resolved.port)"
-            } else {
-                urlString = "vnc://\(connectionAddress):\(resolved.port)"
-            }
-            
-            guard let url = URL(string: urlString) else {
-                throw ConnectionError.invalidAddress
-            }
-            
-            logger.info("🔌 Opening VNC URL: \(urlString.replacingOccurrences(of: "vnc://", with: "vnc://[redacted]@").components(separatedBy: "@").last ?? "...")")
-            
-            let success = await MainActor.run {
-                NSWorkspace.shared.open(url)
-            }
-            
-            if !success {
-                throw ConnectionError.connectionFailed
-            }
+    /// Let Screen Sharing handle authentication and its own Keychain prompts.
+    /// Never send a password to Launch Services, a script, or a URL handler.
+    @MainActor
+    private static func openScreenSharing(_ url: URL) async throws {
+        try Task.checkCancellation()
+        let workspace = NSWorkspace.shared
+        guard let application = workspace.urlForApplication(withBundleIdentifier: "com.apple.ScreenSharing") else {
+            throw ConnectionError.connectionFailed
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.addsToRecentItems = false
+        do {
+            _ = try await workspace.open([url], withApplicationAt: application, configuration: configuration)
+        } catch {
+            try Task.checkCancellation()
+            throw ConnectionError.connectionFailed
         }
     }
-    
-    /// Connect using AppleScript to pass credentials directly to Screen Sharing
-    /// - Parameters:
-    ///   - address: IP address or hostname.local
-    ///   - port: VNC port (typically 5900)
-    ///   - username: Username for authentication
-    ///   - password: Password for authentication
-    private func connectWithCredentials(to address: String, port: Int, username: String, password: String) async throws {
-        // Validate address format to prevent injection
-        guard isValidAddress(address) else {
-            throw ConnectionError.invalidAddress
-        }
-        
-        // The credentials sit in the userinfo part of a URL that is itself an
-        // AppleScript string literal, so encode for both layers in order: URL
-        // percent-encoding first (a password containing "@", "/", ":" or "#"
-        // otherwise re-splits the URL and the connect goes to the wrong host),
-        // then AppleScript escaping. Percent-encoded output has no quotes or
-        // backslashes, so the second step is a no-op in practice but stays
-        // for safety.
-        let escapedUsername = escapeForAppleScript(
-            username.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? username
-        )
-        let escapedPassword = escapeForAppleScript(
-            password.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed) ?? password
-        )
-        
-        // Build VNC URL with properly escaped credentials
-        let vncURL = "vnc://\(escapedUsername):\(escapedPassword)@\(address):\(port)"
-        
-        logger.info("🔌 Connecting with credentials to \(address):\(port)")
-        
-        // Use AppleScript to open the connection
-        let script = """
-        tell application "Screen Sharing"
-            activate
-            open location "\(vncURL)"
-        end tell
-        """
-        
-        let result = await MainActor.run { () -> (Bool, String?) in
-            var error: NSDictionary?
-            if let appleScript = NSAppleScript(source: script) {
-                appleScript.executeAndReturnError(&error)
-                if let error = error {
-                    return (false, error[NSAppleScript.errorMessage] as? String)
-                }
-                return (true, nil)
-            }
-            return (false, "Failed to create AppleScript")
-        }
-        
-        if !result.0 {
-            logger.warning("🔌 AppleScript connection failed, falling back to URL method")
-            // Fall back to URL method (without password - macOS will prompt)
-            let escapedUsernameForURL = username.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? username
-            let urlString = "vnc://\(escapedUsernameForURL)@\(address):\(port)"
-            guard let url = URL(string: urlString) else {
-                throw ConnectionError.invalidAddress
-            }
-            
-            let success = await MainActor.run {
-                NSWorkspace.shared.open(url)
-            }
-            
-            if !success {
-                throw ConnectionError.connectionFailed
-            }
-        }
-    }
-    
+
     // MARK: - RFB security probe
 
     /// Security types macOS Screen Sharing authenticates with a username:
@@ -306,50 +208,6 @@ class ScreenShareConnectionService: @unchecked Sendable {
         }
     }
 
-    /// Validate address format (IP or hostname)
-    private func isValidAddress(_ address: String) -> Bool {
-        // Allow .local hostnames
-        if address.hasSuffix(".local") {
-            // Basic hostname validation - alphanumeric, hyphens, dots
-            let validChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-."))
-            return address.unicodeScalars.allSatisfy { validChars.contains($0) }
-        }
-        
-        // IP address validation
-        return isValidIPAddress(address)
-    }
-    
-    /// Validate IP address format
-    private func isValidIPAddress(_ ip: String) -> Bool {
-        let parts = ip.split(separator: ".")
-        guard parts.count == 4 else { return false }
-        return parts.allSatisfy { part in
-            guard let num = Int(part) else { return false }
-            return num >= 0 && num <= 255
-        }
-    }
-    
-    /// Escape string for safe use in AppleScript
-    private func escapeForAppleScript(_ string: String) -> String {
-        return string
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-    }
-    
-    func connectWithScreenSharingApp(to device: DiscoveredDevice) throws {
-        let screenSharingPath = "/System/Library/CoreServices/Applications/Screen Sharing.app"
-        let screenSharingURL = URL(fileURLWithPath: screenSharingPath)
-        
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.arguments = [device.ipAddress]
-        
-        NSWorkspace.shared.openApplication(at: screenSharingURL, configuration: configuration) { _, _ in
-            // Connection handled by Screen Sharing app
-        }
-    }
-    
     private func deviceForService(_ device: DiscoveredDevice, port: Int) -> DiscoveredDevice {
         var target = device
         target.port = port

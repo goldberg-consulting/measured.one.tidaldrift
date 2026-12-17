@@ -59,24 +59,28 @@ final class NetworkTuningTests: XCTestCase {
         }
     }
 
-    private func readyConnection() async -> NWConnection {
-        let connection = NWConnection(host: "127.0.0.1", port: 15999, using: .udp)
-        let ready = expectation(description: "Local UDP connection ready")
-        let once = AtomicFlag()
-        connection.stateUpdateHandler = { state in
-            if state == .ready, once.compareAndSwap(expected: false, desired: true) { ready.fulfill() }
-        }
-        connection.start(queue: DispatchQueue(label: "network-tuning-test"))
-        await fulfillment(of: [ready], timeout: 3)
-        return connection
+    // The scheduler only needs a stable connection identity and a readiness
+    // signal. The send closure records batches without opening any sockets.
+    private func connectionIdentity() -> NWConnection {
+        NWConnection(host: "127.0.0.1", port: 15999, using: .udp)
+    }
+
+    func testSchedulerDiscardsUnreadyConnection() {
+        let connection = connectionIdentity()
+        let scheduler = MediaSendScheduler(settings: .init(enabled: true), send: { _, _ in
+            XCTFail("A connection in setup cannot send media")
+        }, dropped: { XCTFail("Unready is not queue overflow") }, recover: {})
+        scheduler.enqueue([Data([1])], on: connection)
+        scheduler.stop() // Flush enqueue and its initial drain before checking the result.
     }
 
     func testFramesShareOneOrderedBurstScheduleAndStopCancelsPendingWork() async {
-        let connection = await readyConnection()
+        let connection = connectionIdentity()
         defer { connection.cancel() }
         let recorder = Recorder()
         let complete = expectation(description: "Two frames delivered")
-        let scheduler = MediaSendScheduler(settings: .init(enabled: true, rateMbps: 25, burstKB: 4), send: { batch, _ in
+        let scheduler = MediaSendScheduler(settings: .init(enabled: true, rateMbps: 25, burstKB: 4),
+                                           isReady: { _ in true }, send: { batch, _ in
             recorder.append(batch)
             if recorder.snapshot().0.count == 24 { complete.fulfill() }
         }, dropped: { XCTFail("Unexpected queue overflow") }, recover: {})
@@ -96,10 +100,11 @@ final class NetworkTuningTests: XCTestCase {
     }
 
     func testOverflowIsReportedSeparatelyAndBounded() async {
-        let connection = await readyConnection()
+        let connection = connectionIdentity()
         defer { connection.cancel() }
         let dropped = expectation(description: "Queue limit observed")
-        let scheduler = MediaSendScheduler(settings: .init(enabled: true, rateMbps: 25), send: { _, _ in },
+        let scheduler = MediaSendScheduler(settings: .init(enabled: true, rateMbps: 25),
+                                           isReady: { _ in true }, send: { _, _ in },
                                            dropped: { dropped.fulfill() }, recover: {})
         scheduler.enqueue(Array(repeating: Data(count: 1000), count: 8000), on: connection)
         scheduler.enqueue(Array(repeating: Data(count: 1000), count: 100), on: connection)
@@ -108,7 +113,7 @@ final class NetworkTuningTests: XCTestCase {
     }
 
     func testRecoveryRejectsPendingDeltaAndAdmitsRepairKeyFrame() async {
-        let connection = await readyConnection()
+        let connection = connectionIdentity()
         defer { connection.cancel() }
         let recorder = Recorder()
         let dropped = expectation(description: "Overflow and pending delta skipped")
@@ -116,7 +121,8 @@ final class NetworkTuningTests: XCTestCase {
         let requested = expectation(description: "Refresh requested after accepted frame")
         let repaired = expectation(description: "Complete replacement keyframe transmitted")
         let resumed = expectation(description: "Next delta transmitted")
-        let scheduler = MediaSendScheduler(settings: .init(enabled: true, rateMbps: 100, queueMilliseconds: 50), send: { batch, _ in
+        let scheduler = MediaSendScheduler(settings: .init(enabled: true, rateMbps: 100, queueMilliseconds: 50),
+                                           isReady: { _ in true }, send: { batch, _ in
             recorder.append(batch)
             if recorder.snapshot().0.count == 2000 { repaired.fulfill() }
             if batch.first?.first == 4 { resumed.fulfill() }

@@ -25,22 +25,15 @@ actor ConnectionResolver {
         let method: ResolutionMethod  // How this address was resolved
         let hostname: String?         // The original hostname (if available)
         
-        /// Construct a VNC URL for this resolved address
-        var vncURL: URL? {
-            vncURL(username: nil, password: nil)
-        }
-        
-        /// Construct a VNC URL with credentials
-        func vncURL(username: String?, password: String?) -> URL? {
+        /// Screen Sharing owns authentication. Only offer a username hint and
+        /// omit pasted "user:password" values entirely.
+        func vncURL(username: String? = nil) -> URL? {
             guard (1...65535).contains(port), !address.isEmpty else { return nil }
             var components = URLComponents()
             components.scheme = "vnc"
             components.host = address.contains(":") && !address.hasPrefix("[") ? "[\(address)]" : address
             components.port = port
-            if let username, !username.isEmpty {
-                components.user = username
-                if let password, !password.isEmpty { components.password = password }
-            }
+            components.user = DeviceUsernameStore.hint(username)
             return components.url
         }
     }

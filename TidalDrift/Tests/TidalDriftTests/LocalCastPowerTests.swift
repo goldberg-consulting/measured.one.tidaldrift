@@ -54,7 +54,11 @@ final class LocalCastPowerTests: XCTestCase {
     }
 
     func testDisconnectReleasesPowerActivityWhenCaptureAlreadyFailed() async {
-        let host = HostSession(configuration: LocalCastConfiguration())
+        let host = HostSession(configuration: LocalCastConfiguration(), password: "test")
+        host.isRunning = true
+        host.transport.sessionKey = SessionCrypto.generateSessionKey()
+        host.authState = .authenticated
+        host.setActiveClient(endpoint: .hostPort(host: "127.0.0.1", port: 5904), connection: nil)
         host.captureActive = false
         host.streamActivity = ProcessInfo.processInfo.beginActivity(options: [], reason: "LocalCast cleanup test")
         // Suppress the packet's real wake declaration, then verify disconnect
@@ -70,7 +74,7 @@ final class LocalCastPowerTests: XCTestCase {
         host.udpTransport(
             host.transport,
             didReceivePacket: disconnect,
-            wasAuthenticated: false,
+            wasAuthenticated: true,
             from: .hostPort(host: "127.0.0.1", port: 5904)
         )
 

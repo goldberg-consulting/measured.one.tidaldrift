@@ -174,6 +174,13 @@ final class VideoDecoder {
         }
     }
 
+    /// A dependent picture can reference a lost frame. Keep the parameter
+    /// sets but discard the reference chain until the next random access unit.
+    func awaitRandomAccess() {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        resetSession()
+    }
+
     func invalidate() {
         sessionLock.lock(); defer { sessionLock.unlock() }
         resetSession()

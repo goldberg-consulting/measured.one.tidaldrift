@@ -12,10 +12,10 @@ TidalDrift brings the computers on your local network into one place. Find a nea
 
 - **Work on another Mac.** Use LocalCast for desktop and app/window streaming, with remote mouse and keyboard control. You’ll see it called **Metal Streaming** in the app.
 - **Use familiar connections.** Open macOS Screen Sharing for VNC, Finder for shared folders, or Terminal for SSH.
-- **Copy here, paste there.** Sync text, rich text, images, and files during LocalCast sessions. File and large-content transfers require a password-authenticated session.
+- **Copy here, paste there.** Sync text, rich text, images, and files during LocalCast sessions. Clipboard sharing requires a password-authenticated session.
 - **Copy batches with Tidal Transfer.** Open **Tidal Transfer…** from the menu bar, select a nearby Mac or mounted folder, then drop files and folders into the window. [How to transfer](docs/FILE_TRANSFER.md#tidal-transfer)
-- **Send files with TidalDrop.** Keep TidalDrift in the Dock, drop files onto its icon, choose one or more devices, and send. TidalDrop uses an existing mounted share when available or a direct connection to another TidalDrift app.
-- **Find your devices.** Bonjour discovers advertised services; **Discover Devices** also scans the local subnet. Saved credentials live in Keychain, and Wake-on-LAN can help bring a sleeping device back.
+- **Send files with TidalDrop.** Keep TidalDrift in the Dock, drop files onto its icon, choose one or more devices, and send. Compare the eight-digit code on both Macs for each direct batch. To copy to a NAS, choose the mounted folder in the picker.
+- **Find your devices.** Search by name, IP address or service, then click the pin beside a device to keep it at the top. **Discover Devices** also scans the local subnet. Saved credentials live in Keychain, and Wake-on-LAN can help bring a sleeping device back.
 - **Connect to a Raspberry Pi.** The Linux companion sets up a VNC desktop and SSH discovery. See the [Raspberry Pi guide](docs/RASPBERRY_PI.md).
 
 Built with Swift, SwiftUI, and Apple frameworks. No third-party Swift package dependencies.
@@ -29,9 +29,11 @@ LocalCast is TidalDrift’s native streaming engine, labeled **Metal Streaming**
 - **Bring your clipboard along.** Copy text, rich text, images, and regular files in either direction. Drop files onto the viewer to make them available on the host’s clipboard.
 - **Adjust the picture as you work.** Tune frame rate, bitrate, quality, resolution, and codec during a session. Choose transport settings for Wi-Fi or a fast wired LAN.
 
+**Check the picture.** Open Stream Controls → Info for received updates, decoded pictures and displayed frames. The viewer waits for the first displayed picture before enabling control. If video stalls, it can refresh the picture, rebuild the decoder or Metal resources, and request H.264 for the current authenticated session.
+
 **Built for speed.** ScreenCaptureKit captures the host, VideoToolbox uses hardware H.264/HEVC encoding and decoding, and Metal renders the viewer. Direct UDP transport, adaptive bitrate, and optional forward error correction help balance responsiveness, image quality, and uneven network conditions. Actual frame rate and latency depend on the Macs, resolution, content, and network.
 
-**Password-protected, encrypted sessions.** Authentication is enabled by default. Password-authenticated sessions encrypt video and control traffic with AES-256-GCM; files and large clipboard content use a separately keyed encrypted channel. The host password is stored in Keychain. Turning authentication off also turns off session encryption and makes the host accessible to reachable peers without a password.
+**Password-protected, encrypted sessions.** Authentication is enabled by default. Password-authenticated sessions encrypt video and control traffic with AES-256-GCM; files and large clipboard content use a separately keyed encrypted channel. The host password is stored in Keychain. Without authentication, reachable peers can see the screen in plaintext. Remote control, app switching and clipboard sharing are disabled.
 
 **Still improving.** LocalCast is under active development and can still be unstable at times. If a stream stalls or needs reconnecting, the [troubleshooting guide](docs/TROUBLESHOOTING.md) can help; reproducible reports help improve recovery and reliability.
 

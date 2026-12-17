@@ -55,10 +55,50 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// Serial so frame and tile ordering is preserved.
     private let decodeQueue = DispatchQueue(label: "com.tidaldrift.localcast.decode", qos: .userInteractive)
 
-    var renderer: MetalRenderer?
+    private let mediaInput = ViewerMediaInput()
+    private lazy var mediaReorder = MediaReorderBuffer(queue: decodeQueue) { [weak self] packet, gapBefore in
+        self?.decodeMedia(packet, gapBefore: gapBefore)
+    }
+    // Synchronous VideoToolbox submission keeps this epoch stable until
+    // the output callback has handed off the current frame.
+    private var decodingEpoch: UInt64 = 0
+    private let deliveryLock = NSLock()
+    private let rendererLock = NSLock()
+    private var currentRenderer: MetalRenderer?
+    var renderer: MetalRenderer? {
+        get { rendererLock.lock(); defer { rendererLock.unlock() }; return currentRenderer }
+        set {
+            rendererLock.lock()
+            let previous = currentRenderer
+            currentRenderer = newValue
+            rendererLock.unlock()
+            previous?.onFramePresented = nil
+            previous?.onRenderError = nil
+            newValue?.onFramePresented = { [weak self] in self?.picturePresented() }
+            newValue?.onRenderError = { [weak self] message in self?.renderFailed(message) }
+        }
+    }
+    private var pictureWatchdog = PictureWatchdog() // guarded by mediaClockLock
+    private var receivedCodec = "—"
+    private var decodedCount = 0
+    private var presentedCount = 0
+    private var lastDecoderRefresh = Date.distantPast
+    @Published private(set) var pictureIssue: String?
+    @Published private(set) var canRetryPicture = false
+    @Published private(set) var authenticated = false
+    var canControl: Bool { authenticated && isConnected && remoteAccessibilityGranted != false }
+    var onAuthenticationFailed: (() -> Void)?
+    var onAuthenticated: (() -> Void)?
+    private var rejectedHostNonces: [Data] = []
+    private let pairingQueue = DispatchQueue(label: "com.tidaldrift.localcast.pairing", qos: .userInitiated)
+
     weak var delegate: ClientSessionDelegate?
 
-    private var remoteResolution: CGSize?
+    private var latestResolution: CGSize?
+    private var remoteResolution: CGSize? {
+        get { mediaClockLock.lock(); defer { mediaClockLock.unlock() }; return latestResolution }
+        set { mediaClockLock.lock(); latestResolution = newValue; mediaClockLock.unlock() }
+    }
 
     @Published var stats: LocalCastStats?
     @Published var isConnected = false
@@ -68,7 +108,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// When true, mouse/keyboard events in the viewer are forwarded to the host
     /// and consumed locally. When false, the viewer is view-only.
-    @Published var inputCaptureEnabled: Bool = true
+    @Published var inputCaptureEnabled: Bool = false
 
     /// Set by the viewer's SwiftUI layer when an overlay panel (quality controls)
     /// is open. Event monitors pass through events to SwiftUI instead of
@@ -80,7 +120,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// title surface if per-app streaming returns.
     @Published var streamingTargetName: String = "Full Display"
 
-    private let device: DiscoveredDevice
+    let device: DiscoveredDevice
     private var hostEndpoint: NWEndpoint?
     // Retain only for the user's explicit close. No automatic sends use it.
     private var pausedHostEndpoint: NWEndpoint?
@@ -174,6 +214,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// True once the host's authChallenge for the current nonce arrived; stops
     /// the authRequest retransmit chain.
     private var authChallengeReceived = false
+    private var proofSentAt: Date?
 
     /// True once authSuccess has been processed for the current handshake, so
     /// the host's duplicate authSuccess resends do not restart the post-auth
@@ -195,7 +236,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             dropStatus = "Update both Macs to drop files at their remote destination."
             return false
         }
-        guard isConnected, remoteSupportsDrops,
+        guard canControl, remoteSupportsDrops,
               clipboardEngine?.receiveDrop(from: pasteboard, at: point) == true else {
             let alert = NSAlert()
             alert.messageText = "LocalCast could not accept this drop"
@@ -211,7 +252,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// content arrives. Sending an independent key event races clipboard sync.
     @MainActor
     func sendPaste(modifiers: UInt64) {
-        guard isConnected, inputCaptureEnabled else { return }
+        guard canControl, inputCaptureEnabled else { return }
         guard Self.clipboardTransportReady(
             requiresAuthentication: !(password?.isEmpty ?? true),
             hasSessionKey: transport.sessionKey != nil,
@@ -220,9 +261,13 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             dropStatus = "Paste is unavailable while LocalCast reconnects."
             return
         }
+        guard let board = NSPasteboard.general as NSPasteboard? else {
+            dropStatus = "The Mac clipboard is unavailable."
+            return
+        }
         if Self.shouldPasteExistingRemoteClipboard(
             remoteCopyChangeCount: remoteCopyChangeCount,
-            currentChangeCount: NSPasteboard.general.changeCount,
+            currentChangeCount: board.changeCount,
             clipboardFromPeer: clipboardEngine?.isCurrentClipboardFromPeer == true
         ) {
             // Cmd-C/X was forwarded to the host, but its copy may not have
@@ -252,10 +297,10 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     }
 
     /// Password sessions never downgrade clipboard packets to plaintext while
-    /// recovery replaces their key. Keyless sessions remain an explicit option.
+    /// recovery replaces their key. View-only connections have no clipboard.
     static func clipboardTransportReady(requiresAuthentication: Bool, hasSessionKey: Bool,
                                         isAuthenticating: Bool, isRecovering: Bool) -> Bool {
-        !isAuthenticating && !isRecovering && (!requiresAuthentication || hasSessionKey)
+        requiresAuthentication && hasSessionKey && !isAuthenticating && !isRecovering
     }
 
     @MainActor
@@ -270,7 +315,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             hasSessionKey: transport.sessionKey != nil,
             isAuthenticating: isAuthenticating, isRecovering: reauthInProgress
         ) else { return }
-        remoteCopyChangeCount = NSPasteboard.general.changeCount
+        remoteCopyChangeCount = (NSPasteboard.general as NSPasteboard?)?.changeCount
     }
 
     /// Created and driven on the main actor once the session is post-auth.
@@ -304,7 +349,10 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.logger.debug("Video recovery: \(message)")
-                self.connectionStatus = "Refreshing the picture…"
+                guard self.hostEndpoint != nil, !self.isAuthenticating, !self.canRetryPicture,
+                      Date().timeIntervalSince(self.lastDecoderRefresh) >= 1 else { return }
+                self.lastDecoderRefresh = Date()
+                self.pictureIssue = "Refreshing the picture…"
                 self.requestKeyFrame()
             }
         }
@@ -316,6 +364,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         candidateRefreshTask = nil
         candidateRefreshState.invalidate()
         let generation = candidateRefreshState.generation
+        renderer?.setPaused(false, reason: .disconnected)
         self.password = password
         connectionStartTime = Date()
 
@@ -355,7 +404,8 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             connectionStatus = "Authenticating..."
             sendAuthRequest()
         } else {
-            // No auth — go straight to heartbeat + keyframes
+            // Keyless viewing can receive pictures, never control the host.
+            mediaInput.reset(.viewOnly, endpoint: hostEndpoint)
             startPostAuthFlow()
         }
 
@@ -379,7 +429,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         DispatchQueue.main.async { [weak self] in
             guard let self, self.hostEndpoint != nil else { return }
             self.startHeartbeat()
-            self.startClipboardSync()
+            if self.authenticated { self.startClipboardSync() }
         }
 
         for delay in [0.0, 0.5, 1.5] {
@@ -461,6 +511,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
                 WakeOnLANService.shared.knock(device: self.device)
                 self.retryAuthHandshakeIfStalled()
             case .requestVideo:
+                guard self.pictureIssue == nil, self.renderer?.isPresentationPaused != true else { return }
                 self.connectionPhase = .videoTimeout
                 self.connectionStatus = ConnectionPhase.videoTimeout.rawValue
                 self.logger.warning("Heartbeats OK but no video after \(Int(elapsed))s")
@@ -478,6 +529,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         transport.stopListening()
         hostEndpoint = .hostPort(host: .init(address), port: .init(rawValue: LocalCastConfiguration.hostPort)!)
         resolvedHostAddress = address
+        if !isAuthenticating { resetMediaPipeline(access: .viewOnly) }
         if isAuthenticating {
             sendAuthRequest()
         } else {
@@ -563,17 +615,13 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         let nonce = SessionCrypto.generateNonce()
         self.clientNonce = nonce
         authChallengeReceived = false
+        proofSentAt = nil
         postAuthFlowStarted = false
         transmitAuthRequest(nonce: nonce, to: endpoint, attempt: 1)
     }
 
     private func transmitAuthRequest(nonce: Data, to endpoint: NWEndpoint, attempt: Int) {
-        // The first two attempts ask for the current (stretched) pairing
-        // version. A host that predates it drops the 33-byte payload without
-        // replying, so the tail of the chain falls back to the bare v1 nonce.
-        // handleAuthChallenge tries both derivations, so it does not matter
-        // which request the host finally answers.
-        let version: SessionCrypto.PairingVersion = attempt <= 2 ? .current : .v1
+        let version = SessionCrypto.PairingVersion.current
         let packet = LocalCastPacket(
             type: .authRequest,
             sequenceNumber: 0,
@@ -599,51 +647,80 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// each call sends a fresh 4-shot chain and the chain self-terminates the
     /// moment a challenge arrives.
     private func retryAuthHandshakeIfStalled() {
-        guard isAuthenticating,
-              !authChallengeReceived,
+        guard isAuthenticating else { return }
+        if let proofSentAt, transport.sessionKey != nil {
+            // An encrypted pong proves the host installed our key even if
+            // every authSuccess was lost. Retire the pending key on timeout.
+            if Date().timeIntervalSince(proofSentAt) < 12 {
+                sendHeartbeat()
+            } else {
+                transport.sessionKey = nil
+                sendAuthRequest()
+            }
+            return
+        }
+        guard !authChallengeReceived,
               let nonce = clientNonce,
               let endpoint = hostEndpoint else { return }
         transmitAuthRequest(nonce: nonce, to: endpoint, attempt: 1)
     }
 
-    /// Step 2: handle authChallenge from host.
+    @MainActor
+    func retryAuthentication(password: String) {
+        guard hostEndpoint != nil, authError != nil, !password.isEmpty else { return }
+        self.password = password
+        authError = nil
+        isAuthenticating = true
+        connectionPhase = .authenticating
+        connectionStatus = connectionPhase.rawValue
+        connectionStartTime = Date()
+        clearRecoveryState()
+        sendAuthRequest()
+        startDiagnosticTimer()
+    }
+
+    private func authenticationFailed(_ message: String) {
+        guard hostEndpoint != nil, authError == nil, !authenticated else { return }
+        heartbeatTimer?.invalidate()
+        diagnosticTimer?.invalidate()
+        stopClipboardSync()
+        resetMediaPipeline(access: .stopped)
+        transport.sessionKey = nil
+        isConnected = false
+        isAuthenticating = false
+        clientNonce = nil
+        authError = message
+        connectionPhase = .authFailed
+        connectionStatus = message
+        onAuthenticationFailed?()
+    }
+
+    /// Accept a single v2 challenge per attempt. Password stretching is never
+    /// performed on the main thread or the UDP receive queue.
     private func handleAuthChallenge(payload: Data) {
-        guard payload.count > 32 else {
-            logger.warning("🔐 authChallenge too short (\(payload.count) bytes)")
-            return
-        }
-        guard let password = password, let clientNonce = clientNonce else {
-            logger.warning("🔐 authChallenge received but no password or nonce stored")
-            return
-        }
+        guard isAuthenticating, !authChallengeReceived, payload.count == 32 + 1 + 12 + 32 + 16,
+              let password, let nonce = clientNonce, let endpoint = hostEndpoint else { return }
+        let hostNonce = Data(payload.prefix(32))
+        guard !rejectedHostNonces.contains(hostNonce) else { return }
         authChallengeReceived = true
-
-        // Extract hostNonce (first 32 bytes) and encrypted session key (rest)
-        let hostNonce = payload.prefix(32)
-        let encryptedSessionKey = Data(payload.dropFirst(32))
-
-        // The challenge does not say which request version the host answered,
-        // so try the current derivation first and fall back to v1. Only the
-        // v2 derivation is expensive (PBKDF2), and a wrong password costs one
-        // extra AES-GCM open.
-        let sessionKeyData = [SessionCrypto.PairingVersion.current, .v1].lazy.compactMap { version -> Data? in
-            let pairingKey = SessionCrypto.derivePairingKey(
-                password: password, clientNonce: clientNonce, hostNonce: Data(hostNonce), version: version
-            )
-            return SessionCrypto.decrypt(encryptedSessionKey, using: pairingKey)
-        }.first
-
-        // Decrypt the session key
-        guard let sessionKeyData else {
-            logger.warning("🔐 Failed to decrypt session key — wrong password?")
+        pairingQueue.async { [weak self] in
+            let key = SessionCrypto.derivePairingKey(password: password, clientNonce: nonce,
+                                                    hostNonce: hostNonce, version: .current)
+            let result = SessionCrypto.decrypt(Data(payload.dropFirst(32)), using: key)
             DispatchQueue.main.async { [weak self] in
-                self?.authError = "Authentication failed — wrong password"
-                self?.isAuthenticating = false
-                self?.connectionStatus = "Auth failed"
+                guard let self, self.isAuthenticating, self.clientNonce == nonce,
+                      self.hostEndpoint == endpoint, !self.postAuthFlowStarted else { return }
+                guard let result, result.count == 32 else {
+                    self.rejectedHostNonces = Array((self.rejectedHostNonces + [hostNonce]).suffix(8))
+                    self.authenticationFailed("The host password was rejected. Try again.")
+                    return
+                }
+                self.completeChallenge(sessionKeyData: result)
             }
-            return
         }
+    }
 
+    private func completeChallenge(sessionKeyData: Data) {
         let sessionKey = SessionCrypto.importKey(sessionKeyData)
 
         // Send proof: encrypt "AUTH-OK" with the session key
@@ -659,14 +736,10 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
             payload: proof
         )
-        transport.send(packet: packet, to: endpoint)
-        logger.info("🔐 Sent authComplete proof")
-
-        // The host's authSuccess reply arrives encrypted under the session key,
-        // so the key must be live on the transport before that packet lands.
-        // send(packet:on:) wraps the authComplete plaintext synchronously above,
-        // so installing the key here cannot affect the proof packet.
         transport.sessionKey = sessionKey
+        proofSentAt = Date()
+        transport.send(packet: packet, to: endpoint, forcePlaintext: true)
+        logger.info("🔐 Sent authComplete proof")
 
         // UDP gives no delivery guarantee and there is no auth retransmit layer.
         // If the single authComplete datagram is lost the handshake deadlocks:
@@ -679,9 +752,9 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Retransmit authComplete until authSuccess arrives, up to 3 attempts.
     private func retryAuthComplete(packet: LocalCastPacket, to endpoint: NWEndpoint, attempt: Int) {
-        guard attempt <= 3 else { return }
+        guard attempt <= 3, let nonce = clientNonce else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self = self, self.isAuthenticating else { return }
+            guard let self, self.isAuthenticating, self.clientNonce == nonce, self.hostEndpoint == endpoint else { return }
             self.transport.send(packet: packet, to: endpoint, forcePlaintext: true)
             self.logger.info("🔐 Retransmitted authComplete (attempt \(attempt + 1))")
             self.retryAuthComplete(packet: packet, to: endpoint, attempt: attempt + 1)
@@ -689,7 +762,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     }
 
     /// Step 3: handle authSuccess from host — encryption is already active; finish the flow.
-    private func handleAuthSuccess(payload: Data) {
+    private func handleAuthSuccess() {
         guard transport.sessionKey != nil else {
             logger.warning("🔐 authSuccess received but no session key installed")
             return
@@ -697,26 +770,20 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
         // The host resends authSuccess a couple of times (it is a single UDP
         // datagram); only the first one should drive the post-auth flow.
-        guard !postAuthFlowStarted else { return }
+        guard isAuthenticating, !postAuthFlowStarted, hostEndpoint != nil else { return }
         postAuthFlowStarted = true
-
-        logger.info("🔐 ✅ Authenticated — encryption enabled")
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isAuthenticating = false
-            self.authError = nil
-            // authSuccess is the ONLY thing that ends a stage-2 re-auth. Clear
-            // the recovery state and leave the reconnecting surface; the next
-            // media frame restores "Streaming".
-            self.clearRecoveryState()
-            if self.connectionPhase == .reconnecting {
-                self.connectionPhase = .waitingForVideo
-                self.connectionStatus = ConnectionPhase.waitingForVideo.rawValue
-            } else {
-                self.connectionStatus = "Authenticated"
-            }
-        }
+        authenticated = true
+        proofSentAt = nil
+        recordHeartbeatResponse(Date())
+        if !hasBeenConnected { inputCaptureEnabled = true }
+        mediaInput.reset(.authenticated, endpoint: hostEndpoint)
+        isAuthenticating = false
+        authError = nil
+        clientNonce = nil
+        clearRecoveryState()
+        connectionPhase = .waitingForVideo
+        connectionStatus = connectionPhase.rawValue
+        onAuthenticated?()
 
         // Start the normal post-auth flow
         startPostAuthFlow()
@@ -766,11 +833,14 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         pausedHostEndpoint = nil
         hostEndpoint = nil
         transport.sessionKey = nil
-        // Invalidate on the decode queue so it serializes behind any in-flight
-        // decode instead of tearing down the session mid-frame.
-        decodeQueue.async { [weak self] in
-            self?.decoder.invalidate()
-        }
+        authenticated = false
+        isAuthenticating = false
+        inputCaptureEnabled = false
+        clientNonce = nil
+        password = nil
+        onAuthenticated = nil
+        onAuthenticationFailed = nil
+        resetMediaPipeline(access: .stopped)
         // Stop the display link; without this the viewer kept a 60-120 Hz draw
         // loop alive presenting the frozen last frame after disconnect.
         renderer?.setPaused(true, reason: .disconnected)
@@ -788,21 +858,8 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             return
         }
 
+        guard canControl else { return }
         inputSendCount += 1
-
-        // Log ALL mouse clicks/keys, and moves periodically
-        let shouldLog: Bool
-        switch input {
-        case .mouseDown, .mouseUp, .keyDown, .keyUp:
-            shouldLog = true
-        default:
-            shouldLog = inputSendCount <= 5 || inputSendCount % 100 == 0
-        }
-
-        if shouldLog {
-            lcDebug("[INPUT-DIAG] 📤 SENDING input #\(self.inputSendCount) → \(endpoint)")
-            lcDebug("[INPUT-DIAG]    \(String(describing: input))")
-        }
 
         let payload = input.serialize()
         let packet = LocalCastPacket(
@@ -811,10 +868,6 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
             payload: payload
         )
-
-        if shouldLog {
-            lcDebug("[INPUT-DIAG]    payload: \(payload.count) bytes, seq: \(inputSendCount)")
-        }
 
         // Reliability: clicks and keystrokes must not be lost on a lossy UDP
         // link (a dropped click is very noticeable). Send these a few times; the
@@ -836,7 +889,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Ask the host to resize the streamed window to match the viewer dimensions.
     func sendWindowResize(width: Double, height: Double) {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
 
         var data = Data()
         var w = width.bitPattern.bigEndian
@@ -876,7 +929,11 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {
         noteLostFrame()
-        guard lossRecoveryEnabled, isConnected else { return }
+        DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+    }
+
+    private func repairLoss() {
+        guard lossRecoveryEnabled, hostEndpoint != nil, !isAuthenticating, !canRetryPicture else { return }
         let now = Date()
         guard now.timeIntervalSince(lastLossKeyframeRequest) >= Self.lossKeyframeMinInterval else { return }
         lastLossKeyframeRequest = now
@@ -899,6 +956,12 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             return
         }
 
+        guard authenticated, transport.sessionKey != nil else {
+            appListAuthRequiredHint = true
+            appListLoadFailed = true
+            isLoadingApps = false
+            return
+        }
         appListTimeoutWorkItem?.cancel()
         appListLoadFailed = false
         appListAuthRequiredHint = false
@@ -943,7 +1006,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Request to stream a specific window. Dormant.
     func requestStreamWindow(windowID: UInt32, windowTitle: String) {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         lcDebug("🎬 ClientSession: Requesting window stream: '\(windowTitle)' (ID: \(windowID))")
         streamingTargetName = windowTitle
         let request = StreamRequest(type: .window, processID: nil, windowID: windowID, appName: windowTitle)
@@ -952,7 +1015,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Request to stream a specific app. Dormant.
     func requestStreamApp(processID: Int32, appName: String) {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         lcDebug("🎬 ClientSession: Requesting app stream: '\(appName)' (PID: \(processID))")
         streamingTargetName = appName
         let request = StreamRequest(type: .app, processID: processID, windowID: nil, appName: appName)
@@ -963,7 +1026,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     /// full-desktop-only path (host already captures full display by default),
     /// kept for symmetry with per-app request methods.
     func requestStreamFullDisplay() {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         lcDebug("🎬 ClientSession: Requesting full display stream")
         streamingTargetName = "Full Display"
         let request = StreamRequest(type: .fullDisplay, processID: nil, windowID: nil, appName: "Full Display")
@@ -972,7 +1035,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Ask the host to bring a specific app to the foreground. Dormant.
     func requestFocusApp(processID: pid_t, appName: String) {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         struct FocusRequest: Encodable {
             let processID: pid_t
             let appName: String?
@@ -993,7 +1056,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Ask the host to hide all apps except one. Dormant.
     func requestIsolateApp(processID: pid_t, appName: String) {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         struct IsolateRequest: Encodable {
             let processID: pid_t
             let appName: String?
@@ -1014,7 +1077,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Ask the host to unhide apps hidden by a previous isolate request. Dormant.
     func requestRestoreApps() {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         let packet = LocalCastPacket(
             type: .restoreAppsRequest,
             sequenceNumber: 0,
@@ -1041,7 +1104,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     /// Send streaming quality tuning to the host so it can adjust encoder/capture.
     func sendQualityUpdate(_ tuning: StreamingTuning) {
-        guard let endpoint = hostEndpoint else { return }
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         do {
             let payload = try JSONEncoder().encode(tuning.toPayload())
             let packet = LocalCastPacket(
@@ -1061,11 +1124,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     @MainActor
     private func startClipboardSync() {
-        guard Self.clipboardTransportReady(
-            requiresAuthentication: !(password?.isEmpty ?? true),
-            hasSessionKey: transport.sessionKey != nil,
-            isAuthenticating: isAuthenticating, isRecovering: reauthInProgress
-        ) else { return }
+        guard authenticated, transport.sessionKey != nil, !isAuthenticating, !reauthInProgress else { return }
         // A loopback session (viewing this same Mac) would have both roles
         // watching one pasteboard.
         if let host = resolvedHostAddress,
@@ -1073,7 +1132,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             return
         }
 
-        let engine = clipboardEngine ?? ClipboardSyncEngine()
+        guard let engine = clipboardEngine ?? ClipboardSyncEngine() else { return }
         clipboardEngine = engine
         engine.actionStatusChanged = { [weak self] message in
             self?.dropStatus = message
@@ -1250,6 +1309,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         frameCount += 1
         receivedMediaBytes += bytes
         lastMediaReceivedAt = Date()
+        pictureWatchdog.received(at: ProcessInfo.processInfo.systemUptime)
         return frameCount
     }
 
@@ -1258,6 +1318,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         tileUpdateCount += 1
         receivedMediaBytes += bytes
         lastMediaReceivedAt = Date()
+        pictureWatchdog.received(at: ProcessInfo.processInfo.systemUptime)
         mediaClockLock.unlock()
     }
 
@@ -1277,13 +1338,19 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         let bytes: Int
         let lost: Int
         let decodeErrors: Int
+        let decoded: Int
+        let presented: Int
+        let codec: String
     }
 
     private func takeStatsWindow() -> StatsWindow {
         mediaClockLock.lock()
         defer { mediaClockLock.unlock() }
         let window = StatsWindow(frames: frameCount, tiles: tileUpdateCount, bytes: receivedMediaBytes,
-                                 lost: lostFrameCount, decodeErrors: decodeFailures)
+                                 lost: lostFrameCount, decodeErrors: decodeFailures,
+                                 decoded: decodedCount, presented: presentedCount, codec: receivedCodec)
+        decodedCount = 0
+        presentedCount = 0
         decodeFailures = 0
         frameCount = 0
         tileUpdateCount = 0
@@ -1314,6 +1381,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         // stop this, because that host sends no video until the handshake
         // finishes. Only handleAuthSuccess clears reauthInProgress.
         if reauthInProgress {
+            if let proofSentAt, now.timeIntervalSince(proofSentAt) < 3 { return }
             driveReauth(now: now)
             return
         }
@@ -1334,7 +1402,12 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
            pongAge < Self.stage1StallThreshold,
            now.timeIntervalSince(lastMediaStallNudge) >= Self.mediaStallNudgeInterval {
             lastMediaStallNudge = now
-            logger.warning("⚠️ Media stalled \(Int(mediaAge))s with live pongs — requesting keyframe to restart host pipeline")
+            logger.warning("Media stalled with live pongs. Requesting a fresh picture.")
+            if mediaAge >= 10, renderer?.isPresentationPaused == false, isConnected {
+                isConnected = false
+                connectionPhase = .videoTimeout
+                pictureIssue = "The host is responding but has stopped sending pictures."
+            }
             requestKeyFrame()
         }
 
@@ -1370,8 +1443,9 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             connectionStatus = ConnectionPhase.reconnecting.rawValue
             logger.warning("⚠️ Stream stalled, entering reconnecting state")
         }
-        if isConnected {
+        if isConnected || pictureIssue != nil {
             isConnected = false
+            resetMediaPipeline(access: authenticated ? .authenticated : .viewOnly)
         }
     }
 
@@ -1402,6 +1476,8 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             return
         }
 
+        authenticated = false
+        resetMediaPipeline(access: .stopped)
         transport.sessionKey = nil
         isAuthenticating = true
         sendAuthRequest()
@@ -1429,6 +1505,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         transport.send(packet: heartbeat, to: endpoint)
         publishStatsIfDue()
         checkHeartbeatWatchdog()
+        checkPicture()
     }
 
     /// Aggregate the last window's counters into the published stats. Driven by
@@ -1457,10 +1534,12 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         let bufferDepth = renderer?.currentBufferDepth ?? 0
         let stats = LocalCastStats(
             latencyMs: lastRTTms,
-            fps: updates,
+            fps: Int((Double(updates) / elapsed).rounded()),
+            decodedFPS: Int((Double(window.decoded) / elapsed).rounded()),
+            displayedFPS: Int((Double(window.presented) / elapsed).rounded()),
             bitrateMbps: mbps,
             resolution: remoteResolution ?? .zero,
-            codec: decoder.codecName,
+            codec: window.codec,
             mode: mode,
             droppedPerSec: window.lost,
             bufferDepth: bufferDepth,
@@ -1475,7 +1554,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     }
 
     private func sendTelemetry(_ stats: LocalCastStats) {
-        guard let endpoint = hostEndpoint,
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint,
               let payload = try? JSONEncoder().encode(LocalCastClientTelemetry(
                 droppedPerSec: stats.droppedPerSec,
                 fecRecoveredPerSec: stats.fecRecoveredPerSec,
@@ -1493,72 +1572,193 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         transport.send(packet: packet, to: endpoint)
     }
 
+    // MARK: - Picture delivery and recovery
+
+    /// Retire old decoder work before starting a new stream. Never wait on
+    /// VideoToolbox from main. Only the short output handoff shares this lock.
+    private func resetMediaPipeline(access: ViewerMediaInput.Access) {
+        mediaInput.reset()
+        deliveryLock.lock()
+        renderer?.resetPresentation()
+        remoteResolution = nil
+        deliveryLock.unlock()
+        mediaClockLock.lock()
+        pictureWatchdog = PictureWatchdog()
+        receivedCodec = "—"
+        mediaClockLock.unlock()
+        pictureIssue = nil
+        canRetryPicture = false
+        decodeQueue.async { [weak self] in
+            self?.mediaReorder.reset()
+            self?.decoder.invalidate()
+        }
+        if access != .stopped { mediaInput.reset(access, endpoint: hostEndpoint) }
+    }
+
+    private func decodeMedia(_ packet: LocalCastPacket, gapBefore: Bool) {
+        guard mediaInput.isCurrent(decodingEpoch) else { return }
+        if gapBefore {
+            decoder.awaitRandomAccess()
+            DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+        }
+        switch packet.type {
+        case .videoFrame:
+            _ = noteVideoFrame(bytes: packet.payload.count)
+            decoder.decode(packet.payload)
+            let codec = decoder.codecName
+            mediaClockLock.lock()
+            receivedCodec = codec
+            mediaClockLock.unlock()
+        case .tileUpdate:
+            guard let size = remoteResolution,
+                  let tile = TileCodec.decode(packet.payload, canvas: (width: Int(size.width), height: Int(size.height))) else {
+                DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+                return
+            }
+            deliveryLock.lock()
+            defer { deliveryLock.unlock() }
+            guard mediaInput.isCurrent(decodingEpoch) else { return }
+            noteTileUpdate(bytes: packet.payload.count)
+            mediaClockLock.lock()
+            pictureWatchdog.producedPicture()
+            mediaClockLock.unlock()
+            renderer?.applyTile(x: tile.x, y: tile.y, width: tile.width, height: tile.height, bgra: tile.bgra)
+        default: break
+        }
+    }
+
+    private func picturePresented() {
+        guard hostEndpoint != nil, !isAuthenticating, authError == nil, !recoveryAbandoned else { return }
+        mediaClockLock.lock()
+        presentedCount += 1
+        pictureWatchdog.presented()
+        mediaClockLock.unlock()
+        if pictureIssue != nil { pictureIssue = nil }
+        if canRetryPicture { canRetryPicture = false }
+        guard !isConnected else { return }
+        if !hasBeenConnected, let address = resolvedHostAddress {
+            DispatchQueue.main.async { [device] in
+                NetworkDiscoveryService.shared.recordConnection(to: device, address: address)
+            }
+        }
+        isConnected = true
+        hasBeenConnected = true
+        clearRecoveryState()
+        connectionPhase = .streaming
+        connectionStatus = connectionPhase.rawValue
+    }
+
+    private func renderFailed(_ message: String) {
+        guard hostEndpoint != nil, !canRetryPicture, !isAuthenticating else { return }
+        logger.error("Metal presentation failed: \(message)")
+        pictureIssue = "The viewer could not display the picture. Retrying…"
+        mediaClockLock.lock()
+        pictureWatchdog.received(at: ProcessInfo.processInfo.systemUptime)
+        pictureWatchdog.producedPicture()
+        mediaClockLock.unlock()
+        repairLoss()
+    }
+
+    private func checkPicture() {
+        guard let endpoint = hostEndpoint, !isAuthenticating, !recoveryAbandoned, !canRetryPicture,
+              authError == nil, let renderer else { return }
+        let paused = renderer.isPresentationPaused
+        mediaClockLock.lock()
+        let action = pictureWatchdog.check(at: ProcessInfo.processInfo.systemUptime,
+                                           paused: paused, canChangeCodec: authenticated && receivedCodec == "HEVC")
+        mediaClockLock.unlock()
+        guard let action else { return }
+        logger.info("Picture recovery: \(String(describing: action))")
+        isConnected = false
+        connectionPhase = .waitingForVideo
+        switch action {
+        case .redraw:
+            pictureIssue = "Video decoded. Retrying display…"
+            renderer.retryPresentation()
+        case .keyframe:
+            pictureIssue = "Waiting for a complete video frame…"
+            requestKeyFrame()
+        case .resetDecoder:
+            pictureIssue = "Restarting the video decoder…"
+            decodeQueue.async { [weak self] in self?.decoder.invalidate() }
+            requestKeyFrame()
+        case .resetRenderer:
+            pictureIssue = "Resetting the Metal picture…"
+            renderer.rebuildPresentation()
+            requestKeyFrame()
+        case .requestH264:
+            pictureIssue = "Trying H.264 for this session…"
+            transport.send(packet: .init(type: .requestH264, sequenceNumber: 0,
+                timestamp: Date().timeIntervalSince1970, payload: Data()), to: endpoint)
+            requestKeyFrame()
+        case .stalled:
+            connectionPhase = .videoTimeout
+            pictureIssue = "Video arrived but the viewer could not display it."
+            canRetryPicture = true
+        }
+    }
+
+    func retryPicture() {
+        guard hostEndpoint != nil, !isAuthenticating, authError == nil else { return }
+        resetMediaPipeline(access: authenticated ? .authenticated : .viewOnly)
+        isConnected = false
+        connectionPhase = .waitingForVideo
+        connectionStatus = connectionPhase.rawValue
+        connectionStartTime = Date()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.hostEndpoint != nil else { return }
+            self.startDiagnosticTimer()
+        }
+        requestKeyFrame()
+    }
+
     // MARK: - UDPTransportDelegate
 
     func udpTransport(_ transport: UDPTransport, didReceivePacket packet: LocalCastPacket, wasAuthenticated: Bool, from endpoint: NWEndpoint) {
-        guard endpoint == hostEndpoint else { return }
-        // Once the session key is established, only packets decrypted under it
-        // are trusted. Sessions without a key (auth disabled) legitimately run
-        // in plaintext and are unaffected.
-        if transport.sessionKey != nil, !wasAuthenticated {
+        if packet.type == .videoFrame || packet.type == .tileUpdate {
+            let size = packet.payload.count
+            switch mediaInput.admit(from: endpoint, authenticated: wasAuthenticated, size: size) {
+            case .rejected: return
+            case .overloaded:
+                udpTransportDidLoseFrames(transport)
+            case .accepted(let epoch):
+                decodeQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer { self.mediaInput.finish(size: size) }
+                    guard self.mediaInput.isCurrent(epoch) else { return }
+                    self.decodingEpoch = epoch
+                    self.mediaReorder.insert(packet)
+                }
+            }
             return
+        }
+        // Only lightweight control messages cross to the main queue. Recheck
+        // endpoint and handshake state when consumed, including after a close.
+        DispatchQueue.main.async { [weak self] in
+            self?.receiveControl(packet, authenticated: wasAuthenticated, from: endpoint)
+        }
+    }
+
+    private func receiveControl(_ packet: LocalCastPacket, authenticated wasAuthenticated: Bool, from endpoint: NWEndpoint) {
+        guard endpoint == hostEndpoint, authError == nil else { return }
+        if isAuthenticating {
+            if packet.type == .authChallenge, transport.sessionKey == nil, !wasAuthenticated {
+                handleAuthChallenge(payload: packet.payload)
+            } else if wasAuthenticated, packet.type == .authSuccess, packet.payload == Data("AUTH-SUCCESS".utf8) {
+                handleAuthSuccess()
+            } else if wasAuthenticated, packet.type == .heartbeat, packet.payload.count >= 2, proofSentAt != nil {
+                handleAuthSuccess()
+                handleHeartbeat(packet)
+            }
+            return
+        }
+        if authenticated {
+            guard wasAuthenticated, transport.sessionKey != nil else { return }
+        } else {
+            guard packet.type == .heartbeat, !wasAuthenticated else { return }
         }
 
         switch packet.type {
-        case .videoFrame:
-            let payload = packet.payload
-            decodeQueue.async { [weak self] in
-                guard let self else { return }
-                let count = self.noteVideoFrame(bytes: payload.count)
-                if count == 1 || count % 60 == 0 {
-                    lcDebug("📦 ClientSession: Received video frame #\(count), size: \(payload.count) bytes")
-                }
-                self.decoder.decode(payload)
-
-                // Update connected state on first frame (also when media resumes
-                // after a stall, since the watchdog cleared isConnected).
-                if !self.isConnected {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.isConnected = true
-                        self.hasBeenConnected = true
-                        if let address = self.resolvedHostAddress {
-                            NetworkDiscoveryService.shared.recordConnection(to: self.device, address: address)
-                        }
-                        self.clearRecoveryState()
-                        self.connectionPhase = .streaming
-                        self.connectionStatus = "Streaming"
-                        self.logger.info("LocalCast: First video frame received - connected!")
-                    }
-                }
-            }
-
-        case .tileUpdate:
-            // Region-aware: a changed screen region. Decode and patch the canvas
-            // on the decode queue so tiles stay ordered relative to full frames.
-            let payload = packet.payload
-            decodeQueue.async { [weak self] in
-                guard let self else { return }
-                // Bound the tile by the stream size when it is known so a
-                // forged header cannot force a large allocation; the renderer
-                // cannot apply a tile before the first frame anyway.
-                let canvas = self.remoteResolution.map { (width: Int($0.width), height: Int($0.height)) }
-                if let tile = TileCodec.decode(payload, canvas: canvas) {
-                    self.noteTileUpdate(bytes: payload.count)
-                    self.renderer?.applyTile(x: tile.x, y: tile.y, width: tile.width, height: tile.height, bgra: tile.bgra)
-                    if !self.isConnected {
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self, !self.isConnected else { return }
-                            self.isConnected = true
-                            self.hasBeenConnected = true
-                            self.clearRecoveryState()
-                            self.connectionPhase = .streaming
-                            self.connectionStatus = "Streaming"
-                        }
-                    }
-                }
-            }
-
         case .heartbeat:
             handleHeartbeat(packet)
 
@@ -1575,12 +1775,6 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             // Host confirmed stream started (or failed)
             lcDebug("🎬 ClientSession: Received stream response")
             handleStreamResponse(packet.payload)
-
-        case .authChallenge:
-            handleAuthChallenge(payload: packet.payload)
-
-        case .authSuccess:
-            handleAuthSuccess(payload: packet.payload)
 
         case .clipboardUpdate:
             guard packet.payload.count <= LocalCastConfiguration.clipboardInlinePacketCap,
@@ -1609,14 +1803,17 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     private func handleHeartbeat(_ packet: LocalCastPacket) {
         let capabilities = packet.payload.count >= 2 ? packet.payload[packet.payload.startIndex + 1] : nil
         let paused = (packet.payload.first ?? 0) & HostSession.pongFlagCapturePaused != 0
-        DispatchQueue.main.async { [weak self] in
-            self?.remoteAccessibilityGranted = capabilities.map { $0 & 0x01 != 0 }
-            self?.remoteSupportsDrops = capabilities.map { $0 & 0x02 != 0 } ?? false
-            self?.remoteSupportsPaste = capabilities.map { $0 & 0x04 != 0 } ?? false
-            self?.remoteSupportsTargetedDrops = capabilities.map { $0 & 0x08 != 0 } ?? false
-            if let self, paused, self.capturePauseMessage == nil {
-                self.pauseForHostCapture()
-            }
+        if !authenticated, let capabilities, capabilities & HostAccess.requiresPasswordFlag != 0 {
+            authenticationFailed("Enter the Metal Streaming host password.")
+            return
+        }
+        remoteAccessibilityGranted = authenticated ? capabilities.map { $0 & 0x01 != 0 } : nil
+        remoteSupportsDrops = authenticated && (capabilities ?? 0) & 0x02 != 0
+        remoteSupportsPaste = authenticated && (capabilities ?? 0) & 0x04 != 0
+        remoteSupportsTargetedDrops = authenticated && (capabilities ?? 0) & 0x08 != 0
+        if paused, capturePauseMessage == nil {
+            pauseForHostCapture()
+            return
         }
         // Pong received - record round-trip latency for the HUD.
         recordHeartbeatResponse(Date())
@@ -1636,22 +1833,10 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             lastRTTms = Date().timeIntervalSince(sent) * 1000
         }
         heartbeatsReceived += 1
-        if !isConnected {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                // While a stage-2 re-auth is underway, keep showing
-                // "Reconnecting...": a bare plaintext pong from a restarted
-                // host that is still in .waitingForAuth is not progress and
-                // must not be mistaken for it.
-                guard !self.reauthInProgress else { return }
-                if self.connectionPhase == .connecting
-                    || self.connectionPhase == .firewallBlocked
-                    || self.connectionPhase == .reconnecting {
-                    self.connectionPhase = .waitingForVideo
-                    self.connectionStatus = ConnectionPhase.waitingForVideo.rawValue
-                    self.logger.info("✅ Heartbeat response received, UDP path is open, waiting for video")
-                }
-            }
+        if !isConnected, !reauthInProgress, pictureIssue == nil,
+           [.connecting, .waking, .firewallBlocked, .reconnecting].contains(connectionPhase) {
+            connectionPhase = .waitingForVideo
+            connectionStatus = connectionPhase.rawValue
         }
     }
 
@@ -1663,6 +1848,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         connectionStatus = StreamResponse.pausedMessage
         inputCaptureEnabled = false
         isConnected = false
+        resetMediaPipeline(access: .stopped)
         pausedHostEndpoint = hostEndpoint
         hostEndpoint = nil
         heartbeatTimer?.invalidate()
@@ -1713,20 +1899,16 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     private func handleStreamResponse(_ payload: Data) {
         do {
             let response = try JSONDecoder().decode(StreamResponse.self, from: payload)
+            delegate?.clientSession(self, didReceiveStreamResponse: response)
             if response.success {
-                decodeQueue.async { [weak self] in
-                    self?.decoder.invalidate()
-                }
+                streamingTargetName = response.streamingTarget ?? "Full Display"
+                isConnected = false
+                connectionPhase = .waitingForVideo
+                connectionStatus = connectionPhase.rawValue
+                resetMediaPipeline(access: .authenticated)
                 requestKeyFrame()
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.delegate?.clientSession(self, didReceiveStreamResponse: response)
-                if !response.success { self.connectionStatus = response.message ?? "The host could not start this stream." }
-                if response.success {
-                    self.streamingTargetName = response.streamingTarget ?? "Full Display"
-                    self.connectionStatus = "Streaming: \(self.streamingTargetName)"
-                }
+            } else {
+                connectionStatus = response.message ?? "The host could not start this stream."
             }
         } catch {
             lcDebug("❌ ClientSession: Failed to decode stream response: \(error)")
@@ -1744,10 +1926,18 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         let height = CVPixelBufferGetHeight(imageBuffer)
         let size = CGSize(width: width, height: height)
 
-        if remoteResolution == nil || remoteResolution != size {
+        deliveryLock.lock()
+        defer { deliveryLock.unlock() }
+        let epoch = decodingEpoch
+        guard mediaInput.isCurrent(epoch) else { return }
+        mediaClockLock.lock()
+        decodedCount += 1
+        pictureWatchdog.producedPicture()
+        mediaClockLock.unlock()
+        if remoteResolution != size {
             remoteResolution = size
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.mediaInput.isCurrent(epoch) else { return }
                 self.delegate?.clientSession(self, didUpdateResolution: size)
             }
         }

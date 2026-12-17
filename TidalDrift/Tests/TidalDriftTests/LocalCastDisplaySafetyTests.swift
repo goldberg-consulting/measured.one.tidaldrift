@@ -68,7 +68,9 @@ final class LocalCastDisplaySafetyTests: XCTestCase {
         var codes = [SCStreamError.Code.userStopped.rawValue]
         if #available(macOS 15, *) { codes.append(SCStreamError.Code.systemStoppedStream.rawValue) }
         for code in codes {
-            let host = HostSession(configuration: .default)
+            var viewOnly = LocalCastConfiguration.default
+            viewOnly.requireAuthentication = false
+            let host = HostSession(configuration: viewOnly)
             let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: 9)
             host.isRunning = true
             host.setActiveClient(endpoint: endpoint, connection: nil)

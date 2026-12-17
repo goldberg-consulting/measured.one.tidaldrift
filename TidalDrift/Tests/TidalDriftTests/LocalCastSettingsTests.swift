@@ -51,6 +51,7 @@ final class LocalCastSettingsTests: XCTestCase {
         let host = HostSession(configuration: config, password: "test-only-password")
         host.isRunning = true
         host.authState = .authenticated
+        host.transport.sessionKey = SessionCrypto.generateSessionKey()
         let key = host.sessionKey?.withUnsafeBytes { Data($0) }
         config.codec = .h264
         config.maxDimensionOverride = 1920

@@ -327,7 +327,6 @@ class InputInjector {
         
         // Log first few inputs and then periodically to verify receipt and coordinate mapping
         if inputCount <= 10 || inputCount % 200 == 0 {
-            lcDebug("🎮 InputInjector: Injecting input #\(self.inputCount): \(String(describing: input))")
             if let bounds = captureBounds {
                 lcDebug("🎮 InputInjector: captureBounds: origin=(\(Int(bounds.origin.x)),\(Int(bounds.origin.y))) size=(\(Int(bounds.width))x\(Int(bounds.height)))")
             } else {
@@ -400,11 +399,9 @@ class InputInjector {
             
         case .keyDown(let keyCode, let modifiers):
             guard let flags = Self.keystrokeFlags(keyCode: keyCode, modifiers: modifiers, scoped: captureBounds != nil) else {
-                lcDebug("[INPUT-DIAG] 🚫 keyDown keyCode=\(keyCode) blocked in single-window mode")
                 return
             }
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) else {
-                lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create keyDown CGEvent for keyCode \(keyCode)")
                 return
             }
             event.flags = flags
@@ -413,7 +410,6 @@ class InputInjector {
                 heldModifierKeyCodes.insert(keyCode)
                 heldStateLock.unlock()
             }
-            lcDebug("[INPUT-DIAG] 💉 INJECTING keyDown keyCode=\(keyCode) modifiers=\(modifiers)")
             event.post(tap: .cghidEventTap)
             
         case .keyUp(let keyCode, let modifiers):
@@ -421,14 +417,12 @@ class InputInjector {
                 return
             }
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
-                lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create keyUp CGEvent for keyCode \(keyCode)")
                 return
             }
             event.flags = flags
             heldStateLock.lock()
             heldModifierKeyCodes.remove(keyCode)
             heldStateLock.unlock()
-            lcDebug("[INPUT-DIAG] 💉 INJECTING keyUp keyCode=\(keyCode)")
             event.post(tap: .cghidEventTap)
             
         case .scroll(let deltaX, let deltaY, let precise, let position):

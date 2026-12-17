@@ -18,6 +18,10 @@ You can also open `TidalDrift/Package.swift` in Xcode and select the **TidalDrif
 
 SwiftPM builds the executable and its resources. For a packaged app with its menu bar integration, bundle metadata, and permission identity, use the development helper below.
 
+## Build a side-by-side preview
+
+Run `./Scripts/package-preview.sh` from `TidalDrift/`. This creates an ad-hoc signed ZIP under `dist/` for local testing with separate preferences, permission identity and Keychain service names. It leaves installed copies and running processes alone. Quit the installed app before starting the preview so the two listeners do not compete for the same ports. The preview is a local test build without notarization.
+
 ## Run a development app
 
 From `TidalDrift/`:

@@ -5,6 +5,7 @@ enum TidalTransferService {
     typealias Progress = @Sendable (String, Double?) async -> Void
 
     static func copy(_ sources: [URL], to destination: TidalTransferDestination,
+                     verify: @escaping @Sendable (String, String) async -> Bool,
                      progress: @escaping Progress) async throws {
         let scopes = sources.filter { $0.startAccessingSecurityScopedResource() }
         defer { for url in scopes { url.stopAccessingSecurityScopedResource() } }
@@ -42,7 +43,9 @@ enum TidalTransferService {
             do {
                 try await withTaskCancellationHandler {
                     try await channel.connect()
-                    try await channel.send(plan: plan, status: progress)
+                    try await channel.send(plan: plan, verify: { code in
+                        await verify(address, code)
+                    }, status: progress)
                 } onCancel: { channel.cancel() }
             } catch let error as TidalTransferChannel.Unconfirmed {
                 throw error

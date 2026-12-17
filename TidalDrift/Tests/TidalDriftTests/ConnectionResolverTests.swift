@@ -83,14 +83,31 @@ final class ConnectionResolverTests: XCTestCase {
         XCTAssertNil(value)
     }
 
-    func test_vncURL_whenIPv6AndReservedCredentials_encodesComponents() throws {
+    func test_vncURL_whenIPv6AndReservedUsername_encodesHintOnly() throws {
         let address = ConnectionResolver.ResolvedAddress(address: "fd12::1", port: 5901, method: .cachedIP, hostname: nil)
-        let url = try XCTUnwrap(address.vncURL(username: "user@host", password: "p:a/s?#%"))
+        let url = try XCTUnwrap(address.vncURL(username: "user@host/s?#%"))
         let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         XCTAssertEqual(components.host, "[fd12::1]")
         XCTAssertEqual(components.port, 5901)
-        XCTAssertEqual(components.user, "user@host")
-        XCTAssertEqual(components.password, "p:a/s?#%")
-        XCTAssertNil(ConnectionResolver.ResolvedAddress(address: "192.0.2.2", port: -1, method: .cachedIP, hostname: nil).vncURL)
+        XCTAssertEqual(components.user, "user@host/s?#%")
+        XCTAssertNil(components.query)
+        XCTAssertNil(components.fragment)
+        XCTAssertNil(components.password)
+    }
+
+    func test_vncURL_omitsEmptyOrCredentialShapedHints() {
+        let address = ConnectionResolver.ResolvedAddress(address: "192.0.2.2", port: 5900, method: .cachedIP, hostname: nil)
+        for username: String? in [nil, "", "user:secret", "user\r\nsecret"] {
+            XCTAssertEqual(address.vncURL(username: username)?.absoluteString, "vnc://192.0.2.2:5900")
+        }
+    }
+
+    func test_vncURL_rejectsInvalidPortOrAddress() {
+        for port in [-1, 0, 65536] {
+            XCTAssertNil(ConnectionResolver.ResolvedAddress(address: "192.0.2.2", port: port, method: .cachedIP, hostname: nil).vncURL())
+        }
+        for host in ["", "user:secret@remote.local", "remote.local/path"] {
+            XCTAssertNil(ConnectionResolver.ResolvedAddress(address: host, port: 5900, method: .cachedIP, hostname: nil).vncURL())
+        }
     }
 }
