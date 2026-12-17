@@ -313,13 +313,13 @@ class PermissionDiagnosticService: ObservableObject {
     
     /// Reset all TidalDrift TCC permissions (requires app restart)
     func resetAllPermissions() async -> Bool {
-        let result = ShellExecutor.execute(executable: "/usr/bin/tccutil", arguments: ["reset", "All", "com.goldbergconsulting.tidaldrift"])
+        let result = ShellExecutor.execute(executable: "/usr/bin/tccutil", arguments: ["reset", "All", AppIdentity.bundleID])
         return result.exitCode == 0
     }
     
     /// Reset just Screen Recording permission
     func resetScreenRecordingPermission() async -> Bool {
-        let result = ShellExecutor.execute(executable: "/usr/bin/tccutil", arguments: ["reset", "ScreenCapture", "com.goldbergconsulting.tidaldrift"])
+        let result = ShellExecutor.execute(executable: "/usr/bin/tccutil", arguments: ["reset", "ScreenCapture", AppIdentity.bundleID])
         return result.exitCode == 0
     }
     
@@ -383,7 +383,7 @@ class PermissionDiagnosticService: ObservableObject {
  SOLUTIONS:
  
  a) For Development:
-    - Use: tccutil reset ScreenCapture com.goldbergconsulting.tidaldrift
+    - Use: tccutil reset ScreenCapture \(AppIdentity.bundleID)
     - Quit and restart the app
     - Grant permission when prompted
  
@@ -394,7 +394,7 @@ class PermissionDiagnosticService: ObservableObject {
  
  c) Quick Fixes:
     - Quit all TidalDrift instances: pkill -f TidalDrift
-    - Reset permission: tccutil reset ScreenCapture com.goldbergconsulting.tidaldrift
+    - Reset permission: tccutil reset ScreenCapture \(AppIdentity.bundleID)
     - Restart app and grant when prompted
 */
 

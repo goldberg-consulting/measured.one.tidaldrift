@@ -29,6 +29,8 @@ enum LocalCastDisconnectReason {
 struct LocalCastStats {
     let latencyMs: Double
     let fps: Int
+    var decodedFPS = 0
+    var displayedFPS = 0
     let bitrateMbps: Double
     // Verification fields for the live HUD: what is actually being streamed,
     // so settings changes (resolution, codec, region-aware) are observable.
@@ -244,7 +246,7 @@ class LocalCastService: ObservableObject {
         defer { isStartingHosting = false }
         hostingError = nil
         reloadConfigurationFromDefaults()
-        if configuration.requireAuthentication && (LocalCastPasswordStore.load()?.isEmpty ?? true) {
+        if configuration.requireAuthentication, try LocalCastPasswordStore.host.load() == nil {
             let message = "Set a host password in Metal Streaming settings before starting authenticated hosting."
             hostingError = message
             throw LocalCastError.connectionFailed(message)
@@ -266,7 +268,7 @@ class LocalCastService: ObservableObject {
 
         guard generation == hostingGeneration, !Task.isCancelled else { throw CancellationError() }
         await permissions.checkPermissions()
-        if !permissions.accessibilityGranted {
+        if configuration.requireAuthentication, !permissions.accessibilityGranted {
             logger.warning("Accessibility permission not granted -- input forwarding disabled")
             permissions.requestAccessibilityPermission()
         }
@@ -276,7 +278,7 @@ class LocalCastService: ObservableObject {
         // Read the host password for auth (Keychain first, legacy UserDefaults fallback)
         let hostPassword: String?
         if configuration.requireAuthentication {
-            let stored = LocalCastPasswordStore.load() ?? ""
+            let stored = try LocalCastPasswordStore.host.load() ?? ""
             hostPassword = stored.isEmpty ? nil : stored
             self.isAuthEnabled = hostPassword != nil
             if hostPassword == nil {
@@ -541,45 +543,31 @@ class LocalCastService: ObservableObject {
 
     // MARK: - Client Mode
 
-    func connect(to device: DiscoveredDevice, password: String? = nil) async throws -> LocalCastViewerWindowController {
+    func connect(to device: DiscoveredDevice) async throws -> LocalCastViewerWindowController {
         try Task.checkCancellation()
         let identity = device.identityKey
         if let pending = openingViewers[identity] { return try await pending.value }
-        let pending = Task { try await createViewer(for: device, password: password) }
+        let pending = Task { try await createViewer(for: device) }
         openingViewers[identity] = pending
         defer { openingViewers.removeValue(forKey: identity) }
         return try await pending.value
     }
 
-    private func createViewer(for device: DiscoveredDevice, password: String?) async throws -> LocalCastViewerWindowController {
+    private func createViewer(for device: DiscoveredDevice) async throws -> LocalCastViewerWindowController {
         logger.info("Connecting to \(device.name)")
         WakeOnLANService.shared.knock(device: device)
         
-        // Only send a password when the host advertises LocalCast auth. Saved
-        // VNC credentials are not necessarily the LocalCast host password, and
-        // sending them to an auth-disabled host makes the client wait forever
-        // for an auth challenge that will never arrive.
-        var resolvedPassword = device.localCastAuthRequired == false ? nil : password
-        if device.localCastAuthRequired == true && (resolvedPassword == nil || resolvedPassword?.isEmpty == true) {
-            // Run the auth-gated keychain read off the main thread so the
-            // biometric prompt does not freeze the UI. The active app is
-            // activated first so the system dialog appears in front.
-            await MainActor.run { NSApp.activate(ignoringOtherApps: true) }
-            let creds = await Task.detached(priority: .userInitiated) {
-                try? KeychainService.shared.getCredential(for: device)
-            }.value
-            if let creds {
-                resolvedPassword = creds.password
-                logger.info("🔐 Using saved credentials for \(device.name)")
-            }
-        }
-        
+        let authentication = LocalCastViewerAuthentication(device: device)
+        let resolvedPassword = try await authentication.initialPassword()
+        try Task.checkCancellation()
+
         let session = ClientSession(device: device)
         let controller = LocalCastViewerWindowController(device: device, session: session)
         guard session.renderer != nil else {
             throw LocalCastError.connectionFailed("Metal rendering is unavailable on this Mac.")
         }
         do {
+            authentication.attach(to: session, viewer: controller)
             try await session.connect(password: resolvedPassword)
             guard !controller.didCleanup else { throw CancellationError() }
         } catch {
@@ -601,7 +589,10 @@ class LocalCastService: ObservableObject {
 
     /// Show remote app controls alongside the picture from the same LocalCast
     /// session. Opening a second capture connection can interrupt the first.
-    func openAppControl(for device: DiscoveredDevice, password: String? = nil) async throws {
+    func openAppControl(for device: DiscoveredDevice) async throws {
+        guard device.localCastAuthRequired != false else {
+            throw LocalCastError.connectionFailed("App Control requires a password. Enable authentication on the host Mac.")
+        }
         if !activeViewerControllers.contains(where: { $0.deviceIdentity == device.identityKey }) {
             await WakeOnLANService.shared.prepareForConnection(to: device, service: .localCast)
         }
@@ -611,7 +602,7 @@ class LocalCastService: ObservableObject {
         if let existing = activeViewerControllers.first(where: { $0.deviceIdentity == device.identityKey }) {
             viewer = existing
         } else {
-            viewer = try await connect(to: device, password: password)
+            viewer = try await connect(to: device)
         }
         viewer.showWindow(nil)
         viewer.showAppControlPanel()
@@ -665,57 +656,5 @@ enum LocalCastError: LocalizedError {
         case .hostNotReady:
             return "Remote Mac is not ready to share"
         }
-    }
-}
-
-// MARK: - Secure Password Storage
-
-/// Stores the LocalCast host password in the Keychain instead of UserDefaults.
-/// Falls back to reading (and migrating) the legacy UserDefaults key.
-enum LocalCastPasswordStore {
-    private static let service = "com.tidaldrift.localcast"
-    private static let account = "hostPassword"
-    private static let legacyKey = "localCastHostPassword"
-    
-    static func save(_ password: String) {
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
-        
-        if !password.isEmpty {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            SecItemAdd(addQuery as CFDictionary, nil)
-        }
-        
-        // Clear the legacy UserDefaults entry
-        UserDefaults.standard.removeObject(forKey: legacyKey)
-    }
-    
-    static func load() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-           let data = result as? Data {
-            return String(data: data, encoding: .utf8)
-        }
-        
-        // Migrate from legacy UserDefaults
-        if let legacy = UserDefaults.standard.string(forKey: legacyKey), !legacy.isEmpty {
-            save(legacy)
-            return legacy
-        }
-        return nil
     }
 }

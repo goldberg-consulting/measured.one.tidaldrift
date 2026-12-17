@@ -20,6 +20,8 @@ struct DeviceDetailSheet: View {
     @State private var speedTestTask: Task<Void, Never>?
     @State private var optimizedApplied = false
     @State private var isOpeningAppControl = false
+    @State private var forgotMetalPassword = false
+    @State private var confirmForgetLogin = false
 
     enum WakeResult {
         case success
@@ -64,6 +66,7 @@ struct DeviceDetailSheet: View {
             footer
         }
         .frame(width: 450, height: 580)
+        .task { await viewModel.updateLogin(.load) }
         .onDisappear { speedTestTask?.cancel() }
         .alert("Connection Error", isPresented: .constant(viewModel.connectionError != nil)) {
             Button("OK") {
@@ -563,10 +566,12 @@ struct DeviceDetailSheet: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(isOpeningAppControl)
+            .disabled(isOpeningAppControl || device.localCastAuthRequired == false)
             .help("Show the LocalCast viewer with a panel to focus or isolate a remote app.")
 
-            Text("Start LocalCast hosting on the remote Mac. The viewer and app controls share one connection. Isolate hides the other apps on the host.")
+            Text(device.localCastAuthRequired == false
+                 ? "This Mac is sharing a view-only stream. Enable authentication on the host to control its apps."
+                 : "Start Metal Streaming on the remote Mac. The viewer and app controls share one connection. Isolate hides the other apps on the host.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -647,25 +652,63 @@ struct DeviceDetailSheet: View {
 
                 Spacer()
 
-                if viewModel.hasCredentials {
-                    Button("Delete") {
-                        viewModel.deleteCredentials()
+                if viewModel.savedLogin != .none {
+                    Button("Forget Saved Login…", role: .destructive) {
+                        confirmForgetLogin = true
                     }
-                    .buttonStyle(.plain)
-                    .foregroundColor(.red)
-                    .font(.caption)
+                    .disabled(viewModel.updatingLogin)
+                    .controlSize(.small)
+                    .confirmationDialog("Forget this device’s login?", isPresented: $confirmForgetLogin) {
+                        Button("Forget Saved Login", role: .destructive) {
+                            Task { await viewModel.updateLogin(.forget) }
+                        }
+                    } message: {
+                        Text("Remove the saved username and any password stored by older versions of TidalDrift. Your Metal Streaming password stays saved.")
+                    }
                 }
             }
 
-            TextField("Username", text: $viewModel.username)
-                .textFieldStyle(.roundedBorder)
+            HStack {
+                TextField("Username", text: $viewModel.username)
+                    .textFieldStyle(.roundedBorder)
+                if viewModel.savedLogin == .locked && viewModel.username.isEmpty {
+                    Button("Unlock Username") { Task { await viewModel.updateLogin(.unlock) } }
+                } else {
+                    let saved = viewModel.savedLogin == .remembered(viewModel.username) && !viewModel.username.isEmpty
+                    Button(saved ? "Saved" : "Save Username") { Task { await viewModel.updateLogin(.save) } }
+                        .disabled(saved || DeviceUsernameStore.hint(viewModel.username) == nil)
+                }
+            }
+            .disabled(viewModel.updatingLogin)
+            if !viewModel.username.isEmpty && DeviceUsernameStore.hint(viewModel.username) == nil {
+                Text("Enter a username only. This value will be omitted when connecting.")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            } else {
+                Text("Save a username in Keychain for connections from Details. Screen Sharing, Finder and Terminal handle passwords.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
 
-            SecureField("Password", text: $viewModel.password)
-                .textFieldStyle(.roundedBorder)
-
-            Toggle("Save credentials in Keychain", isOn: $viewModel.saveCredentials)
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
+            Divider()
+            Text("Metal Streaming uses a separate password. Start a cast to enter it.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Button(forgotMetalPassword ? "Metal Streaming Password Forgotten" : "Forget Metal Streaming Password") {
+                let account = LocalCastViewerLogin(device: device).account
+                Task { @MainActor in
+                    do {
+                        try await Task.detached {
+                            try KeychainService.shared.deleteCredential(for: account)
+                        }.value
+                        forgotMetalPassword = true
+                    } catch {
+                        viewModel.credentialError = error.localizedDescription
+                    }
+                }
+            }
+            .disabled(forgotMetalPassword)
+            .controlSize(.small)
 
             if let credentialError = viewModel.credentialError {
                 Text(credentialError)

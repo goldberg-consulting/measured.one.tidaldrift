@@ -24,16 +24,16 @@ On the target Mac:
 
 1. Confirm TidalDrift is running.
 2. Open **Settings → Metal Streaming** and check the displayed error, if any.
-3. With authentication enabled, set a nonempty host password.
+3. To replace a forgotten password, stop hosting and click **Set Host Password…** with authentication enabled.
 4. Grant Screen Recording and enable **Host this Mac**.
 
-On the viewer, refresh discovery and retry **Start Cast**. For authenticated hosting, its saved device password must match the LocalCast host password. The menu-bar button does not prompt for a missing password; see [LocalCast](LOCALCAST.md).
+On the viewer, refresh discovery and retry **Start Cast**. Enter the Metal Streaming password set on the host. If it fails, correct the password and click **Try Again**. Select **Remember in Keychain** to update the saved password after successful authentication. **Details → Saved Credentials → Forget Metal Streaming Password** removes the saved entry. Both Macs need [LocalCast](LOCALCAST.md) builds supporting v2 authentication.
 
 A working VNC connection does not establish that LocalCast is enabled. LocalCast uses UDP port 5904; its bulk clipboard channel uses TCP 5906.
 
 ## The picture works, but mouse or keyboard control does not
 
-On the host, grant TidalDrift **Accessibility** permission. In the viewer, enable remote input and make the viewer window active. **Command–Shift–I** toggles remote input capture.
+A host with authentication disabled is view-only. Stop hosting, enable **Require authentication**, set a password, then restart hosting. On the host, grant TidalDrift **Accessibility** permission. In the viewer, enable remote input and make the viewer window active. **Command–Shift–I** toggles remote input capture.
 
 If ordinary keys work but system shortcuts stay local, check Accessibility on the viewer too. Some shortcuts are intentionally kept local, including **Command–Tab** and **Command–Option–Escape**.
 
@@ -49,7 +49,7 @@ The [LocalCast guide](LOCALCAST.md) explains which controls apply live and which
 
 ## Screen Sharing refuses the connection
 
-Confirm **Screen Sharing** is enabled on the target and the account is allowed to connect. VNC credentials and the LocalCast host password serve different purposes.
+Confirm **Screen Sharing** is enabled on the target and the account is allowed to connect. If Screen Sharing prompts for a password after an update, enter the remote account’s password there. TidalDrift can suggest a username but no longer forwards a saved password. Metal Streaming uses its own password.
 
 If macOS reports that access is “not permitted,” review the allowed users and try turning Screen Sharing off and back on at the target. Check that the target’s firewall permits the service.
 
@@ -75,7 +75,7 @@ Terminal handles SSH authentication. Changing a LocalCast password does not chan
 
 ## Clipboard content or files do not arrive
 
-Enable **Clipboard Sync** on both Macs and keep the LocalCast session open. Small content can use the session’s control channel; files and bulk content require a password-authenticated session and TCP 5906.
+Enable **Clipboard Sync** on both Macs and keep a password-authenticated LocalCast session open. Files and bulk content also require TCP 5906.
 
 Content marked confidential or transient is intentionally skipped. See [Clipboard sync](CLIPBOARD_SYNC.md) for supported formats and limits, or [File transfer](FILE_TRANSFER.md) for a TidalDrop problem.
 

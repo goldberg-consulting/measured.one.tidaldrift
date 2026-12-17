@@ -14,9 +14,8 @@ final class ClipboardRecoveryTests: XCTestCase {
 
     @MainActor
     func test_htmlRoundTrip_whenRichTextCopied_preservesOriginalRepresentations() throws {
-        let source = NSPasteboard.withUniqueName()
-        let destination = NSPasteboard.withUniqueName()
-        defer { source.releaseGlobally(); destination.releaseGlobally() }
+        let source = MemoryClipboard()
+        let destination = MemoryClipboard()
         let html = Data("<b>Hello</b> <a href='https://example.com'>world</a>".utf8)
         source.clearContents()
         source.setString("Hello world", forType: .string)
@@ -32,8 +31,7 @@ final class ClipboardRecoveryTests: XCTestCase {
 
     @MainActor
     func test_invalidImage_whenApplied_preservesExistingClipboard() {
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = MemoryClipboard()
         pasteboard.clearContents()
         pasteboard.setString("local copy", forType: .string)
         let count = pasteboard.changeCount
@@ -45,8 +43,7 @@ final class ClipboardRecoveryTests: XCTestCase {
 
     @MainActor
     func test_eagerCompletion_whenLocalCopyArrivesBeforePoll_preservesLocalCopy() async throws {
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: pasteboard, isSyncEnabled: { true })
         defer { engine.stop() }
         var completion: ((Result<ClipboardBulkReceived, Error>) -> Void)?
@@ -68,8 +65,7 @@ final class ClipboardRecoveryTests: XCTestCase {
 
     @MainActor
     func test_eagerCompletion_whenSupersededByRemoteCopy_preservesNewestUpdate() async throws {
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: pasteboard, isSyncEnabled: { true })
         defer { engine.stop() }
         var completion: ((Result<ClipboardBulkReceived, Error>) -> Void)?
@@ -88,8 +84,7 @@ final class ClipboardRecoveryTests: XCTestCase {
 
     @MainActor
     func test_eagerCompletion_whenEngineStopped_doesNotWritePasteboard() async throws {
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = MemoryClipboard()
         pasteboard.clearContents()
         pasteboard.setString("keep", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: pasteboard, isSyncEnabled: { true })
@@ -109,8 +104,7 @@ final class ClipboardRecoveryTests: XCTestCase {
 
     @MainActor
     func test_disabledInterval_whenReenabled_doesNotBroadcastPrivateCopy() {
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = MemoryClipboard()
         var enabled = true
         let engine = ClipboardSyncEngine(pasteboard: pasteboard, isSyncEnabled: { enabled })
         defer { engine.stop() }
@@ -141,8 +135,7 @@ final class ClipboardRecoveryTests: XCTestCase {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("empty-\(UUID().uuidString).txt")
         try Data().write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: pasteboard, isSyncEnabled: { true })
         defer { engine.stop() }
         engine.isBulkSyncAllowed = { true }

@@ -50,9 +50,12 @@ final class TidalTransferQueue: ObservableObject {
         let title: String
         let destination: String
         var state: State
+        fileprivate var retryJob: Job?
+        fileprivate(set) var completedFolder: URL?
+        var canRetry: Bool { retryJob != nil }
     }
 
-    private struct Job {
+    fileprivate struct Job {
         let id: UUID
         let sources: [URL]
         let destination: TidalTransferDestination
@@ -89,6 +92,16 @@ final class TidalTransferQueue: ObservableObject {
             pending.remove(at: index)
             update(id, to: .cancelled)
         }
+    }
+
+    /// Retry with the original selection and destination. A new ID prevents
+    /// stale progress and duplicate clicks from affecting the new attempt.
+    @discardableResult
+    func retry(_ id: UUID) -> UUID? {
+        guard let index = batches.firstIndex(where: { $0.id == id }),
+              let job = batches[index].retryJob else { return nil }
+        batches.remove(at: index)
+        return enqueue(job.sources, to: job.destination)
     }
 
     func clearFinished() { batches.removeAll { $0.state.isFinal } }
@@ -128,9 +141,23 @@ final class TidalTransferQueue: ObservableObject {
                 await self?.showProgress(for: job.id, detail: detail, fraction: fraction)
             }
             // A committed copy wins if Cancel was clicked after publication.
-            update(job.id, to: .finished)
+            guard let index = batches.firstIndex(where: { $0.id == job.id }) else { return }
+            var batch = batches[index]
+            if case .folder(let url) = job.destination { batch.completedFolder = url }
+            batch.state = .finished
+            batches[index] = batch
         } catch {
-            update(job.id, to: error is CancellationError ? .cancelled : .failed(error.localizedDescription))
+            guard let index = batches.firstIndex(where: { $0.id == job.id }) else { return }
+            var batch = batches[index]
+            if error is CancellationError {
+                batch.state = .cancelled
+            } else {
+                if !(error is TidalTransferChannel.Unconfirmed) && !(error is TidalTransferFolderCopy.PublicationFailure) {
+                    batch.retryJob = job
+                }
+                batch.state = .failed(error.localizedDescription)
+            }
+            batches[index] = batch
         }
     }
 

@@ -6,6 +6,17 @@ import XCTest
 /// destination selection.
 final class TidalDropServiceTests: XCTestCase {
 
+    func testLegacyInboundFilesRequireExplicitOptIn() throws {
+        let name = "TidalDropPrivacyTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertFalse(TidalDropService.acceptsLegacyFiles(defaults: defaults))
+        defaults.set(true, forKey: TidalDropService.legacyPreference)
+        XCTAssertTrue(TidalDropService.acceptsLegacyFiles(defaults: defaults))
+        defaults.set(false, forKey: TidalDropService.legacyPreference)
+        XCTAssertFalse(TidalDropService.acceptsLegacyFiles(defaults: defaults))
+    }
+
     func test_sanitizeFilename_rejectsPathsAndSpecials() {
         XCTAssertNil(TidalDropService.sanitizeFilename("/"), "'/' used to resolve to the drop folder itself")
         XCTAssertNil(TidalDropService.sanitizeFilename("a/b"))

@@ -13,7 +13,7 @@ struct DropTargetPicker: View {
     @State private var isSending = false
     
     private var otherDevices: [DiscoveredDevice] {
-        appState.discoveredDevices.filter { !$0.isCurrentDevice }
+        appState.discoveredDevices.filter { !$0.isCurrentDevice && !$0.isStale && $0.services.contains(.tidalDrop) }
     }
     
     var body: some View {
@@ -37,7 +37,7 @@ struct DropTargetPicker: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Send \(fileURLs.count) \(fileURLs.count == 1 ? "file" : "files")")
                         .font(.headline)
-                    Text("Select destination devices")
+                    Text("Verify a code on each receiving Mac")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -45,6 +45,19 @@ struct DropTargetPicker: View {
                 Spacer()
             }
             
+            Button("Choose a Folder or Mounted Share…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.canCreateDirectories = true
+                panel.prompt = "Copy Here"
+                panel.level = .modalPanel
+                if panel.runModal() == .OK, let url = panel.url {
+                    onCancel()
+                    TidalTransferWindow.shared.send(fileURLs, to: [.folder(url)])
+                }
+            }
+            .buttonStyle(.link)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(fileURLs, id: \.absoluteString) { url in
@@ -196,6 +209,7 @@ struct DropPickerDeviceRow: View {
 
 // MARK: - Window Manager for Drop Picker
 
+@MainActor
 class DropPickerWindowManager {
     static let shared = DropPickerWindowManager()
     private var window: NSWindow?
@@ -206,8 +220,8 @@ class DropPickerWindowManager {
         let picker = DropTargetPicker(
             fileURLs: fileURLs,
             onSend: { [weak self] devices in
-                self?.sendFiles(fileURLs, to: devices)
                 self?.close()
+                TidalTransferWindow.shared.send(fileURLs, to: devices.map(TidalTransferDestination.peer))
             },
             onCancel: { [weak self] in
                 self?.close()
@@ -238,43 +252,5 @@ class DropPickerWindowManager {
     func close() {
         window?.close()
         window = nil
-    }
-    
-    private func sendFiles(_ urls: [URL], to devices: [DiscoveredDevice]) {
-        for url in urls {
-            let didStartAccess = url.startAccessingSecurityScopedResource()
-            defer { if didStartAccess { url.stopAccessingSecurityScopedResource() } }
-            
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
-            
-            if isDirectory.boolValue {
-                sendFolderContents(at: url, to: devices)
-            } else {
-                sendSingleFile(at: url, to: devices)
-            }
-        }
-    }
-    
-    private func sendSingleFile(at url: URL, to devices: [DiscoveredDevice]) {
-        guard let data = try? Data(contentsOf: url) else { return }
-        let name = url.lastPathComponent
-        for device in devices {
-            TidalDropService.shared.smartSendFileData(fileName: name, fileData: data, to: device)
-        }
-    }
-    
-    private func sendFolderContents(at folderURL: URL, to devices: [DiscoveredDevice]) {
-        guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: folderURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
-        ) else { return }
-        
-        for fileURL in contents {
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir)
-            if !isDir.boolValue {
-                sendSingleFile(at: fileURL, to: devices)
-            }
-        }
     }
 }

@@ -9,10 +9,12 @@ import CoreGraphics
 extension HostSession {
     /// Gather available apps and send to client
     func handleAppListRequest(replyTo endpoint: NWEndpoint) async {
+        guard let key = sessionKey, isRunning, clientEndpoint == endpoint else { return }
         lcDebug("📋 HostSession: Gathering available apps...")
 
         do {
             let apps = try await Self.enumerateShareableApps()
+            guard isRunning, sessionKey == key, clientEndpoint == endpoint else { return }
             allowedAppPIDs = Set(apps.map(\.processID))
             allowedWindowIDs = Set(apps.flatMap { $0.windows.map { CGWindowID($0.windowID) } })
 
@@ -33,6 +35,7 @@ extension HostSession {
             lcDebug("📋 HostSession: Sent app list to client (\(payload.count) bytes)")
 
         } catch {
+            guard isRunning, sessionKey == key, clientEndpoint == endpoint else { return }
             logger.warning("Failed to get app list: \(error.localizedDescription) — sending empty list so client can stop loading")
             lcDebug("❌ HostSession: Failed to get app list: \(error)")
             allowedAppPIDs.removeAll()
@@ -82,6 +85,7 @@ extension HostSession {
 
     /// Handle a request to stream a specific app/window
     func handleStreamRequest(payload: Data, replyTo endpoint: NWEndpoint) async {
+        guard let key = sessionKey, isRunning, clientEndpoint == endpoint else { return }
         lcDebug("🎬 HostSession: Processing stream request...")
         lcDebug("🎬 HostSession: Payload size: \(payload.count) bytes")
 
@@ -107,7 +111,7 @@ extension HostSession {
             // Serialize the stop/start with every other capture transition so
             // a concurrent retarget or failure restart cannot interleave.
             try await captureTransitions.runThrowing { [weak self] () throws -> Void in
-                guard let self, self.isRunning else { throw CancellationError() }
+                guard let self, self.isRunning, self.sessionKey == key, self.clientEndpoint == endpoint else { throw CancellationError() }
                 guard let claim = self.claimCaptureReplacement() else { throw CancellationError() }
                 self.stopWindowTracking()
                 if claim.hadCapture {
@@ -123,6 +127,7 @@ extension HostSession {
                 self.captureManager.regionAwareCapture = self.configuration.regionAware
 
                 do {
+                    guard self.isRunning, self.sessionKey == key else { throw CancellationError() }
                     // Start the requested capture
                     lcDebug("🎬 HostSession: Starting new capture...")
                     switch request.type {
@@ -166,6 +171,7 @@ extension HostSession {
                 }
             }
 
+            guard isRunning, sessionKey == key else { return }
             // Keep the owning service's restart target in sync so a later
             // settings restart keeps streaming this client-chosen window/app.
             let retargetName: String
@@ -207,6 +213,7 @@ extension HostSession {
         } catch is CancellationError {
             return
         } catch {
+            guard isRunning, sessionKey == key else { return }
             lcDebug("❌ HostSession: Stream request failed: \(error.localizedDescription)")
 
             sendStreamError(error.localizedDescription, to: endpoint)

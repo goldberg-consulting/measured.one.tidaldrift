@@ -68,26 +68,19 @@ struct ClipboardPasteFocus: Equatable {
 extension HostSession {
     /// Start (or refresh, after a re-auth changes the key) clipboard sync.
     func startClipboardSyncIfEligible() {
-        guard isRunning, authState == .authenticated, hasActiveClient, !isLoopbackConnection else { return }
-
-        // The bulk listener only runs on keyed sessions; a keyless session has
-        // no way to tell the viewer from any other LAN host on that port.
-        if let key = transport.sessionKey.map(SessionCrypto.deriveClipboardKey) {
-            let allowedHost = clientEndpoint.flatMap(ClipboardBulkPeerAddress.hostString(from:))
-            clipboardBulkHost.start(key: key, allowedHost: allowedHost)
-        } else {
-            clipboardBulkHost.stop()
-        }
+        guard isRunning, access == .authenticated, hasActiveClient, !isLoopbackConnection,
+              let key = sessionKey else { return }
+        let allowedHost = clientEndpoint.flatMap(ClipboardBulkPeerAddress.hostString(from:))
+        clipboardBulkHost.start(key: SessionCrypto.deriveClipboardKey(from: key), allowedHost: allowedHost)
 
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let engine = self.clipboardEngine ?? ClipboardSyncEngine()
+            guard let self, self.isRunning, self.sessionKey == key, self.hasActiveClient, !self.isLoopbackConnection else { return }
+            guard let engine = self.clipboardEngine ?? ClipboardSyncEngine() else { return }
             self.clipboardEngine = engine
 
             engine.prepareFileDrop = { [weak self] point in
                 guard let self, self.isRunning, self.hasActiveClient, self.isCaptureActive,
-                      self.authState == .authenticated, !self.isLoopbackConnection,
-                      self.transport.sessionKey != nil, point.isValid else {
+                      self.sessionKey == key, !self.isLoopbackConnection, point.isValid else {
                     throw LocalCastError.hostNotReady
                 }
                 let capturedWindowID = self.captureManager.capturedWindowID
@@ -105,8 +98,9 @@ extension HostSession {
                     y: min(bounds.minY + point.y * bounds.height, CGFloat(Float(bounds.maxY).nextDown)))
                 let destination = try RemoteFileDrop.resolve(
                     at: screenPoint, expectedWindowID: capturedWindowID)
-                return { urls in
-                    try await Task.detached(priority: .userInitiated) {
+                return { [weak self] urls in
+                    guard let self, self.isRunning, self.sessionKey == key, self.hasActiveClient else { throw LocalCastError.hostNotReady }
+                    return try await Task.detached(priority: .userInitiated) {
                         try RemoteFileDrop.deliver(urls, to: destination)
                     }.value
                 }
@@ -114,7 +108,7 @@ extension HostSession {
 
             engine.preparePasteTarget = { [weak self] in
                 guard let self, self.isRunning, self.hasActiveClient,
-                      self.authState == .authenticated, !self.isLoopbackConnection else {
+                      self.sessionKey == key, !self.isLoopbackConnection else {
                     throw LocalCastError.hostNotReady
                 }
                 let target = try ClipboardPasteFocus.capture()
@@ -123,7 +117,7 @@ extension HostSession {
 
             engine.performPaste = { [weak self] modifiers in
                 guard let self, self.isRunning, self.hasActiveClient,
-                      self.authState == .authenticated, !self.isLoopbackConnection else {
+                      self.sessionKey == key, !self.isLoopbackConnection else {
                     throw LocalCastError.hostNotReady
                 }
                 guard self.inputInjector.hasAccessibilityPermission else {
@@ -195,9 +189,10 @@ extension HostSession {
     /// Route a clipboard control packet to the active client, preferring its
     /// connection like the video path does.
     func sendClipboardPacket(type: LocalCastPacket.PacketType, payload: Data, copies: Int = 1) {
+        guard isRunning, access == .authenticated, hasActiveClient, !isLoopbackConnection else { return }
         let packet = LocalCastPacket(
             type: type,
-            sequenceNumber: 0,
+            sequenceNumber: .max,
             timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
             payload: payload
         )

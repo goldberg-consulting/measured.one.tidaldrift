@@ -58,6 +58,9 @@ final class LocalCastMediaTests: XCTestCase {
     @MainActor
     func test_metalRenderer_whenStaticFirstFrame_lowLatencyPresentsWithoutPrimingDelay() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
+            if ProcessInfo.processInfo.environment["LOCALCAST_REQUIRE_HARDWARE_TESTS"] == "1" {
+                return XCTFail("Release hardware must provide a Metal device.")
+            }
             throw XCTSkip("A Metal device is unavailable in this test environment.")
         }
         let view = MTKView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), device: device)
@@ -71,6 +74,47 @@ final class LocalCastMediaTests: XCTestCase {
         renderer.draw(in: view)
         XCTAssertEqual(renderer.currentBufferDepth, 0, "The first static frame must not wait for a second frame")
         view.isPaused = true
+    }
+
+    // A headless draw can dequeue the image even when no drawable exists.
+    // On release hardware, require a presentation callback from a visible view.
+    @MainActor
+    func test_liveMetalWindowPresentsBothVideoFormats() async throws {
+        guard ProcessInfo.processInfo.environment["LOCALCAST_REQUIRE_HARDWARE_TESTS"] == "1" else {
+            throw XCTSkip("Run on a Mac with an unlocked display and LOCALCAST_REQUIRE_HARDWARE_TESTS=1.")
+        }
+        _ = NSApplication.shared
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let rect = NSRect(x: 0, y: 0, width: 320, height: 240)
+        let view = MTKView(frame: rect, device: device)
+        let renderer = try XCTUnwrap(MetalRenderer(mtkView: view))
+        let window = NSWindow(contentRect: rect, styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "TidalDrift Metal test"
+        window.contentView = view
+        window.center()
+        window.orderFrontRegardless()
+        defer {
+            renderer.onFramePresented = nil
+            renderer.onRenderError = nil
+            view.isPaused = true
+            window.close()
+        }
+        renderer.onRenderError = { message in XCTFail("Presentation failed: \(message)") }
+        for nv12 in [true, false] {
+            if !nv12 { renderer.rebuildPresentation() }
+            let shown = expectation(description: nv12 ? "Display NV12" : "Display BGRA")
+            renderer.onFramePresented = { shown.fulfill() }
+            let sample = try sampleBuffer(width: 320, height: 240, nv12: nv12)
+            renderer.update(with: try XCTUnwrap(CMSampleBufferGetImageBuffer(sample)))
+            await fulfillment(of: [shown], timeout: 5)
+
+            let patched = expectation(description: "Display a region update over the existing frame")
+            renderer.onFramePresented = { patched.fulfill() }
+            renderer.applyTile(x: 0, y: 0, width: 16, height: 16, bgra: Data(repeating: 255, count: 16 * 16 * 4))
+            await fulfillment(of: [patched], timeout: 5)
+            renderer.onFramePresented = nil
+        }
     }
 
     func test_hardwareRoundTrip_whenH264ResolutionChanges_rebuildsDecoder() throws {
@@ -132,17 +176,23 @@ final class LocalCastMediaTests: XCTestCase {
             encoder.delegate = probe
             decoder.delegate = probe
             defer { encoder.invalidate(); decoder.invalidate() }
-            XCTAssertTrue(encoder.setup(width: 3840, height: 2160, codec: codec, bitrateMbps: 150, fps: 60))
+            guard encoder.setup(width: 3840, height: 2160, codec: codec, bitrateMbps: 150, fps: 60) else {
+                return XCTFail("Required 4K encoder failed for \(codec.rawValue)")
+            }
             XCTAssertEqual(encoder.codecName, codec == .hevc ? "HEVC" : "H.264")
             // Match ScreenCaptureKit's default IOSurface NV12 path; BGRA adds
             // a host color conversion which normal full-frame streaming avoids.
             let sample = try sampleBuffer(width: 3840, height: 2160, nv12: true)
             var durations: [Double] = []
             for frame in 0..<65 {
-                XCTAssertEqual(probe.slots.wait(timeout: .now() + 5), .success)
+                guard probe.slots.wait(timeout: .now() + 5) == .success else {
+                    return XCTFail("4K encoder queue never drained for \(codec.rawValue)")
+                }
                 let start = ProcessInfo.processInfo.systemUptime
                 encoder.encode(sample)
-                XCTAssertEqual(probe.completed.wait(timeout: .now() + 5), .success)
+                guard probe.completed.wait(timeout: .now() + 5) == .success else {
+                    return XCTFail("Timed out decoding 4K \(codec.rawValue)")
+                }
                 if frame >= 5 { durations.append(ProcessInfo.processInfo.systemUptime - start) }
             }
             XCTAssertTrue(encoder.isHardwareAccelerated)
@@ -154,17 +204,25 @@ final class LocalCastMediaTests: XCTestCase {
             // client decode worker. Bound outstanding work to three pictures.
             let started = ProcessInfo.processInfo.systemUptime
             for _ in 0..<120 {
-                XCTAssertEqual(probe.slots.wait(timeout: .now() + 5), .success)
+                guard probe.slots.wait(timeout: .now() + 5) == .success else {
+                    return XCTFail("4K encoder queue never drained for \(codec.rawValue)")
+                }
                 encoder.encode(sample)
             }
-            for _ in 0..<120 { XCTAssertEqual(probe.completed.wait(timeout: .now() + 5), .success) }
+            for _ in 0..<120 {
+                guard probe.completed.wait(timeout: .now() + 5) == .success else {
+                    return XCTFail("Timed out decoding 4K \(codec.rawValue)")
+                }
+            }
             let fps = 120 / (ProcessInfo.processInfo.systemUptime - started)
             print("LOCALCAST 4K \(codec.rawValue): pipelined \(fps) fps")
             // Functional hardware verification is mandatory for release. A wall-
             // clock capacity threshold requires an otherwise idle, controlled
             // machine: this Mac may concurrently encode conferencing video.
-            if let threshold = ProcessInfo.processInfo.environment["LOCALCAST_MIN_4K_FPS"],
-               let minimumFPS = Double(threshold) {
+            if let threshold = ProcessInfo.processInfo.environment["LOCALCAST_MIN_4K_FPS"] {
+                guard let minimumFPS = Double(threshold), minimumFPS.isFinite, minimumFPS > 0 else {
+                    return XCTFail("LOCALCAST_MIN_4K_FPS must be a positive number.")
+                }
                 XCTAssertGreaterThanOrEqual(fps, minimumFPS, "Controlled hardware capacity gate")
             }
         }

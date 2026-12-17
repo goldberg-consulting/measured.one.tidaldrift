@@ -39,9 +39,8 @@ final class ClipboardSyncTests: XCTestCase {
 
     @MainActor
     func test_explicitTextDropPreservesLocalClipboardAndRequiresEncryption() {
-        let local = privatePasteboard()
-        let drop = privatePasteboard()
-        defer { local.releaseGlobally(); drop.releaseGlobally() }
+        let local = MemoryClipboard()
+        let drop = MemoryClipboard()
         local.setString("private local copy", forType: .string)
         drop.setString("dropped text", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: local, isSyncEnabled: { true })
@@ -60,9 +59,8 @@ final class ClipboardSyncTests: XCTestCase {
 
     @MainActor
     func test_explicitDropRejectsDirectoriesAndDisabledSync() {
-        let drop = privatePasteboard()
-        let local = privatePasteboard()
-        defer { local.releaseGlobally(); drop.releaseGlobally() }
+        let drop = MemoryClipboard()
+        let local = MemoryClipboard()
         drop.writeObjects([FileManager.default.temporaryDirectory as NSURL])
         let engine = ClipboardSyncEngine(pasteboard: local, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
@@ -80,8 +78,7 @@ final class ClipboardSyncTests: XCTestCase {
 
     @MainActor
     func test_eagerFileDropFetchesImmediatelyWithoutReplacingNewerCopy() async {
-        let board = privatePasteboard()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
         engine.start()
@@ -103,8 +100,7 @@ final class ClipboardSyncTests: XCTestCase {
 
     @MainActor
     func test_eagerFileDropPlacesDownloadedURLsOnClipboard() async {
-        let board = privatePasteboard()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
         engine.start()
@@ -116,15 +112,11 @@ final class ClipboardSyncTests: XCTestCase {
         engine.handleRemoteUpdate(ClipboardUpdatePayload(updateId: UUID(), kind: .files, text: nil,
             rtf: nil, png: nil, bulk: offer, digest: Data(repeating: 2, count: 32), eagerFiles: true))
         for _ in 0..<10 { await Task.yield() }
-        XCTAssertEqual(board.readObjects(forClasses: [NSURL.self]) as? [URL], [url])
+        XCTAssertEqual(board.clipboardFileURLs, [url])
     }
 
     private func testKey() -> SymmetricKey {
         SessionCrypto.deriveClipboardKey(from: SessionCrypto.generateSessionKey())
-    }
-
-    private func privatePasteboard() -> NSPasteboard {
-        NSPasteboard(name: NSPasteboard.Name("com.tidaldrift.tests.\(UUID().uuidString)"))
     }
 
     // MARK: - Image pixel cap (#155)
@@ -150,11 +142,10 @@ final class ClipboardSyncTests: XCTestCase {
         if let pixels = ClipboardPasteboard.pngPixelCount(png) {
             XCTAssertGreaterThan(pixels, ClipboardPasteboard.maxImagePixels)
         }
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name("test.\(UUID().uuidString)"))
+        let pasteboard = MemoryClipboard()
         ClipboardPasteboard.applyInline(kind: .image, text: nil, rtf: nil, png: png, to: pasteboard)
         XCTAssertNil(pasteboard.data(forType: .png))
         XCTAssertNil(pasteboard.data(forType: .tiff))
-        pasteboard.releaseGlobally()
     }
 
     // MARK: - Manifest validation (#148)
@@ -239,7 +230,7 @@ final class ClipboardSyncTests: XCTestCase {
         XCTAssertEqual(chunk.content, content)
     }
 
-    func test_promiseFileName_isSanitized() {
+    func test_promiseFileName_isSanitized() throws {
         // The pasting app builds its destination path from fileNameForType;
         // a raw manifest name would allow traversal out of the paste target.
         let stubs = [ClipboardFileStub(name: "../../../evil.plist", size: 1)]
@@ -249,7 +240,7 @@ final class ClipboardSyncTests: XCTestCase {
         let providers = delegate.makeProviders()
         XCTAssertEqual(providers.count, 1)
         XCTAssertEqual(
-            delegate.filePromiseProvider(providers[0], fileNameForType: "public.data"),
+            delegate.filePromiseProvider(try XCTUnwrap(providers.first), fileNameForType: "public.data"),
             "evil.plist"
         )
     }
@@ -281,7 +272,8 @@ final class ClipboardSyncTests: XCTestCase {
     // MARK: - Pasteboard capture and apply
 
     func test_capture_text_apply_digestStable() throws {
-        let source = privatePasteboard()
+        let source = try systemTestPasteboard()
+        defer { source.releaseGlobally() }
         source.clearContents()
         source.setString("tidal drift", forType: .string)
 
@@ -291,13 +283,16 @@ final class ClipboardSyncTests: XCTestCase {
 
         // Applying what was captured must reproduce the same digest, or echo
         // suppression breaks and the sides ping-pong forever.
-        let destination = privatePasteboard()
+        let destination = try systemTestPasteboard()
+        defer { destination.releaseGlobally() }
         ClipboardPasteboard.applyInline(kind: .text, text: snapshot.text, rtf: snapshot.rtf, png: nil, to: destination)
         let reCaptured = try XCTUnwrap(ClipboardPasteboard.capture(from: destination))
         XCTAssertEqual(reCaptured.digest, snapshot.digest)
     }
 
     func test_capture_image_apply_digestStable() throws {
+        let source = try systemTestPasteboard()
+        defer { source.releaseGlobally() }
         let image = NSImage(size: NSSize(width: 4, height: 4))
         image.lockFocus()
         NSColor.systemBlue.setFill()
@@ -305,7 +300,6 @@ final class ClipboardSyncTests: XCTestCase {
         image.unlockFocus()
         let tiff = try XCTUnwrap(image.tiffRepresentation)
 
-        let source = privatePasteboard()
         source.clearContents()
         source.setData(tiff, forType: .tiff)
 
@@ -313,15 +307,17 @@ final class ClipboardSyncTests: XCTestCase {
         XCTAssertEqual(snapshot.kind, .image)
         XCTAssertNotNil(snapshot.png)
 
-        let destination = privatePasteboard()
+        let destination = try systemTestPasteboard()
+        defer { destination.releaseGlobally() }
         ClipboardPasteboard.applyInline(kind: .image, text: nil, rtf: nil, png: snapshot.png, to: destination)
         let reCaptured = try XCTUnwrap(ClipboardPasteboard.capture(from: destination))
         XCTAssertEqual(reCaptured.digest, snapshot.digest, "PNG bytes must survive apply/capture for echo suppression")
     }
 
-    func test_capture_skipsConcealedAndTransient() {
+    func test_capture_skipsConcealedAndTransient() throws {
         for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType"] {
-            let pasteboard = privatePasteboard()
+            let pasteboard = try systemTestPasteboard()
+            defer { pasteboard.releaseGlobally() }
             pasteboard.clearContents()
             pasteboard.declareTypes([.string, NSPasteboard.PasteboardType(marker)], owner: nil)
             pasteboard.setString("hunter2", forType: .string)
@@ -334,7 +330,8 @@ final class ClipboardSyncTests: XCTestCase {
         try Data("file content".utf8).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
 
-        let pasteboard = privatePasteboard()
+        let pasteboard = try systemTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.writeObjects([file as NSURL])
         pasteboard.setString(file.lastPathComponent, forType: .string)

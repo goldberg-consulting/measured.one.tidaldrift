@@ -5,10 +5,9 @@ class DeviceDetailViewModel: ObservableObject {
     @Published var device: DiscoveredDevice
     @Published var isConnecting: Bool = false
     @Published var connectionError: String?
-    @Published var showCredentialsSheet: Bool = false
     @Published var username: String = ""
-    @Published var password: String = ""
-    @Published var saveCredentials: Bool = true
+    @Published private(set) var savedLogin: DeviceUsernameStore.Login = .none
+    @Published private(set) var updatingLogin = false
     @Published var connectionMode: ScreenShareMode = .control
     @Published var isTestingConnection: Bool = false
     @Published var connectionTestResult: Bool?
@@ -16,15 +15,10 @@ class DeviceDetailViewModel: ObservableObject {
 
     init(device: DiscoveredDevice) {
         self.device = device
-        loadSavedCredentials()
     }
 
     var isTrusted: Bool {
         AppState.shared.isDeviceTrusted(device.id)
-    }
-
-    var hasCredentials: Bool {
-        KeychainService.shared.peekCredential(for: device) != nil
     }
 
     var connectionHistory: [ConnectionRecord] {
@@ -36,31 +30,32 @@ class DeviceDetailViewModel: ObservableObject {
         objectWillChange.send()
     }
 
-    func loadSavedCredentials() {
-        guard let credentials = KeychainService.shared.peekCredential(for: device) else {
-            return
-        }
-        username = credentials.username
-        password = credentials.password
-        credentialError = nil
-    }
+    enum LoginAction { case load, unlock, save, forget }
 
-    func saveCredentialsIfNeeded() {
-        if saveCredentials && !username.isEmpty {
-            do {
-                try KeychainService.shared.saveCredential(for: device, username: username, password: password)
-                credentialError = nil
-            } catch {
-                credentialError = error.localizedDescription
-            }
-        }
-    }
-
-    func deleteCredentials() {
+    @MainActor
+    func updateLogin(_ action: LoginAction) async {
+        guard !updatingLogin else { return }
+        updatingLogin = true
+        defer { updatingLogin = false }
+        let store = DeviceUsernameStore(device: device)
+        let draft = username
         do {
-            try KeychainService.shared.deleteCredential(for: device)
-            username = ""
-            password = ""
+            savedLogin = try await Task.detached(priority: .userInitiated) { () -> DeviceUsernameStore.Login in
+                switch action {
+                case .load: return try store.load(unlock: false)
+                case .unlock: return try store.load(unlock: true)
+                case .save:
+                    try store.save(draft)
+                    return .remembered(draft)
+                case .forget:
+                    try store.forget()
+                    return .none
+                }
+            }.value
+            switch savedLogin {
+            case .remembered(let hint): username = hint
+            case .none, .locked: username = ""
+            }
             credentialError = nil
         } catch {
             credentialError = error.localizedDescription
@@ -68,9 +63,10 @@ class DeviceDetailViewModel: ObservableObject {
     }
 
     func connect(to service: DiscoveredDevice.ServiceType) async {
-        await MainActor.run {
+        let usernameToUse = await MainActor.run {
             isConnecting = true
             connectionError = nil
+            return DeviceUsernameStore.hint(username)
         }
 
         do {
@@ -81,22 +77,17 @@ class DeviceDetailViewModel: ObservableObject {
 
             switch service {
             case .screenSharing, .tidalDrift:
-                let usernameToUse = username.isEmpty ? nil : username
-                let passwordToUse = password.isEmpty ? nil : password
                 try await ScreenShareConnectionService.shared.connect(
                     to: device,
                     mode: connectionMode,
-                    username: usernameToUse,
-                    password: passwordToUse
+                    username: usernameToUse
                 )
             case .fileSharing:
-                let usernameToUse = username.isEmpty ? nil : username
                 try await ScreenShareConnectionService.shared.connectToFileShare(
                     device: device,
                     username: usernameToUse
                 )
             case .afp:
-                let usernameToUse = username.isEmpty ? nil : username
                 try await ScreenShareConnectionService.shared.connectToAFP(
                     device: device,
                     username: usernameToUse
@@ -104,20 +95,22 @@ class DeviceDetailViewModel: ObservableObject {
             case .ssh:
                 ScreenShareConnectionService.shared.connectToSSH(
                     device: device,
-                    username: username.isEmpty ? nil : username
+                    username: usernameToUse
                 )
             case .tidalDrop:
                 if device.services.contains(.fileSharing) {
-                    try await ScreenShareConnectionService.shared.connectToFileShare(device: device, username: username.isEmpty ? nil : username)
+                    try await ScreenShareConnectionService.shared.connectToFileShare(device: device, username: usernameToUse)
                 } else if device.services.contains(.afp) {
-                    try await ScreenShareConnectionService.shared.connectToAFP(device: device, username: username.isEmpty ? nil : username)
+                    try await ScreenShareConnectionService.shared.connectToAFP(device: device, username: usernameToUse)
                 }
             case .localCast:
                 let viewer = try await LocalCastService.shared.connect(to: device)
-                await MainActor.run { viewer.showWindow(nil) }
+                await MainActor.run {
+                    viewer.showWindow(nil)
+                    isConnecting = false
+                }
+                return
             }
-
-            saveCredentialsIfNeeded()
 
             let record = ConnectionRecord(
                 deviceId: device.id,
@@ -131,7 +124,16 @@ class DeviceDetailViewModel: ObservableObject {
                 AppState.shared.addConnectionRecord(record)
                 isConnecting = false
             }
+        } catch is CancellationError {
+            await MainActor.run { isConnecting = false }
         } catch {
+            if service == .localCast {
+                await MainActor.run {
+                    connectionError = error.localizedDescription
+                    isConnecting = false
+                }
+                return
+            }
             let record = ConnectionRecord(
                 deviceId: device.id,
                 deviceName: device.name,

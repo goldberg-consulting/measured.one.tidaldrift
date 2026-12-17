@@ -156,6 +156,7 @@ final class TidalTransferFolderCopyTests: XCTestCase {
             }
             XCTFail("Publishing the locked staged copy must fail")
         } catch {
+            XCTAssertTrue(error is TidalTransferFolderCopy.PublicationFailure)
             XCTAssertTrue(error.localizedDescription.contains("Copied 1 of 2"))
             XCTAssertFalse(error.localizedDescription.contains("could not be fully cleaned up"))
         }

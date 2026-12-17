@@ -10,10 +10,10 @@ struct MenuBarView: View {
     @State private var editingNameText = ""
     @State private var hostApps: [RemoteAppInfo] = []
     @State private var isLoadingHostApps = false
-    @AppStorage("localCastRequireAuth") private var requireLocalCastAuth = true
-    @State private var localCastPassword = ""
-    @State private var didLoadLocalCastPassword = false
-    
+
+    @AppStorage("menuPinnedDevices") private var pinnedDevices = Data()
+    @State private var deviceSearch = ""
+
     private var otherDevices: [DiscoveredDevice] {
         appState.discoveredDevices.filter { !$0.isCurrentDevice }
     }
@@ -134,33 +134,18 @@ struct MenuBarView: View {
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
                 
-                if isTogglingLocalCast {
+                if isTogglingLocalCast || localCast.isStartingHosting {
                     ProgressView().scaleEffect(0.6).frame(width: 36)
                 } else {
                     Toggle("", isOn: Binding(
                         get: { localCast.isHosting },
                         set: { newValue in
-                            isTogglingLocalCast = true
-                            Task {
-                                if newValue {
-                                    do {
-                                        try await localCast.startHosting()
-                                    } catch let error as LocalCastError {
-                                        await MainActor.run {
-                                            let message = error.errorDescription ?? "Failed to start LocalCast"
-                                            (NSApp.delegate as? AppDelegate)?
-                                                .showMetalStreamingPermissionAlert(message: message)
-                                        }
-                                    } catch {
-                                        await MainActor.run {
-                                            (NSApp.delegate as? AppDelegate)?
-                                                .showMetalStreamingPermissionAlert(message: error.localizedDescription)
-                                        }
-                                    }
-                                } else {
-                                    localCast.stopHosting()
+                            if newValue {
+                                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                                    startMetalHosting()
                                 }
-                                await MainActor.run { isTogglingLocalCast = false }
+                            } else {
+                                localCast.stopHosting()
                             }
                         }
                     ))
@@ -193,57 +178,35 @@ struct MenuBarView: View {
         }
     }
 
-    /// Host-side authentication control. Surfaced in the dropdown (not buried in
-    /// the Settings sub-tab) so it is easy to find and to disable. Toggling it
-    /// restarts hosting so the change takes effect.
+    private func startMetalHosting() {
+        isTogglingLocalCast = true
+        Task { @MainActor in
+            defer { isTogglingLocalCast = false }
+            do {
+                try await localCast.startHostingInteractively()
+            } catch is CancellationError {
+                return
+            } catch LocalCastError.permissionDenied(let permission) {
+                let message = LocalCastError.permissionDenied(permission).localizedDescription
+                (NSApp.delegate as? AppDelegate)?.showMetalStreamingPermissionAlert(message: message)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Couldn’t start Metal Streaming"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
+    }
+
+    // Show the security state of the running session. Changes are made while
+    // stopped, so editing a password cannot accidentally widen the share.
     private var localCastAuthControl: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: requireLocalCastAuth ? "lock.fill" : "lock.open")
-                    .font(.system(size: 10))
-                    .foregroundColor(requireLocalCastAuth ? .secondary : .orange)
-                Text("Require password")
-                    .font(.system(size: 11))
-                Spacer()
-                Toggle("", isOn: $requireLocalCastAuth)
-                    .toggleStyle(.switch)
-                    .scaleEffect(0.55)
-                    .labelsHidden()
-            }
-            if requireLocalCastAuth {
-                SecureField("Host password", text: $localCastPassword)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11))
-            } else {
-                Text("Anyone on this network can view this Mac.")
-                    .font(.system(size: 9))
-                    .foregroundColor(.orange)
-            }
-        }
-        .padding(.leading, 20)
-        .padding(.trailing, 4)
-        .onAppear { loadLocalCastPasswordIfNeeded() }
-        .onChange(of: requireLocalCastAuth) { _ in restartHostingForAuthChange() }
-        .onChange(of: localCastPassword) { newValue in
-            LocalCastPasswordStore.save(newValue)
-        }
-    }
-
-    private func loadLocalCastPasswordIfNeeded() {
-        guard !didLoadLocalCastPassword else { return }
-        didLoadLocalCastPassword = true
-        localCastPassword = LocalCastPasswordStore.load() ?? ""
-    }
-
-    /// Restart the host so a changed auth setting takes effect (the host reads
-    /// requireAuthentication only when hosting starts).
-    private func restartHostingForAuthChange() {
-        guard localCast.isHosting else { return }
-        Task {
-            localCast.stopHosting()
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            try? await localCast.startHosting()
-        }
+        Label(localCast.isAuthEnabled ? "Password protected" : "Unencrypted · View only",
+              systemImage: localCast.isAuthEnabled ? "lock.fill" : "lock.open")
+            .font(.system(size: 11))
+            .foregroundColor(localCast.isAuthEnabled ? .secondary : .orange)
+            .padding(.leading, 20)
+            .help("Stop hosting to change the password in Metal Streaming settings.")
     }
 
     /// Host-side picker: choose whether to share the whole desktop or a single
@@ -320,7 +283,10 @@ struct MenuBarView: View {
     // MARK: - Devices
     
     private var devicesSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let index = DeviceMenuIndex(data: pinnedDevices)
+        let nearby = otherDevices
+        let results = index.devices(nearby, matching: deviceSearch)
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Nearby Devices")
                     .font(.system(size: 11, weight: .medium))
@@ -329,7 +295,7 @@ struct MenuBarView: View {
                 
                 Spacer()
                 
-                Text("\(otherDevices.count)")
+                Text("\(results.count)")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 6)
@@ -338,14 +304,32 @@ struct MenuBarView: View {
             }
             .padding(.bottom, 2)
             
-            if otherDevices.isEmpty {
+            if !nearby.isEmpty || !deviceSearch.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Name, IP address or service", text: $deviceSearch)
+                        .textFieldStyle(.plain)
+                        .accessibilityLabel("Search nearby devices")
+                    if !deviceSearch.isEmpty {
+                        Button { deviceSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear device search")
+                    }
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+            if results.isEmpty {
                 HStack {
                     Spacer()
                     VStack(spacing: 4) {
                         Image(systemName: "network.slash")
                             .font(.title3)
                             .foregroundColor(.secondary.opacity(0.5))
-                        Text("No devices found")
+                        Text(nearby.isEmpty ? "No devices found" : "No matching devices")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                     }
@@ -359,8 +343,12 @@ struct MenuBarView: View {
                 // nested fixed-height scroll here caused the total content to
                 // exceed the panel and clip the header off the top.
                 VStack(spacing: 2) {
-                    ForEach(otherDevices) { device in
-                        MenuBarDeviceRow(device: device)
+                    ForEach(results) { device in
+                        MenuBarDeviceRow(device: device, isPinned: index.isPinned(device)) {
+                            var updated = DeviceMenuIndex(data: pinnedDevices)
+                            updated.toggle(device)
+                            pinnedDevices = updated.data
+                        }
                     }
                 }
             }
@@ -506,6 +494,8 @@ struct MenuBarActionButton: View {
 
 struct MenuBarDeviceRow: View {
     let device: DiscoveredDevice
+    let isPinned: Bool
+    let togglePin: () -> Void
     @ObservedObject private var localCast = LocalCastService.shared
     @State private var isHovering = false
     
@@ -517,44 +507,39 @@ struct MenuBarDeviceRow: View {
     }
 
     private var rowTint: Color {
-        device.isTidalDriftPeer ? .red : .accentColor
+        .accentColor
     }
     
-    /// Non-prompting peek used to decide whether we have something to send.
-    /// Computed properties are evaluated on every SwiftUI re-render; calling
-    /// the auth-gated `getCredential` here would put up Touch ID on the main
-    /// thread and freeze the menu panel.
-    private var savedDevicePassword: String? {
-        guard let creds = KeychainService.shared.peekCredential(for: device) else {
-            return nil
-        }
-        return creds.password.isEmpty ? nil : creds.password
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: device.deviceIcon)
-                    .font(.system(size: 11))
-                    .foregroundColor(rowTint)
-                    .frame(width: 16)
-                
+                Button(action: togglePin) {
+                    Image(systemName: isPinned ? "pin.fill" : (isHovering ? "pin" : device.deviceIcon))
+                        .font(.system(size: 11))
+                        .foregroundColor(isPinned ? .orange : rowTint)
+                        .frame(width: 16, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPinned ? "Unpin \(device.displayName)" : "Pin \(device.displayName)")
+                .help(isPinned ? "Unpin from the top" : "Pin to the top")
+
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Text(device.displayName)
                             .font(.system(size: 12, weight: device.isTidalDriftPeer ? .bold : .medium))
-                            .foregroundColor(device.isTidalDriftPeer ? .red : .primary)
+                            .foregroundColor(.primary)
                             .lineLimit(1)
 
                         if device.isTidalDriftPeer {
                             Text("TD")
                                 .font(.system(size: 8, weight: .bold, design: .rounded))
-                                .foregroundColor(.red)
+                                .foregroundColor(.accentColor)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
                                 .background(
                                     Capsule()
-                                        .fill(Color.red.opacity(0.14))
+                                        .fill(Color.accentColor.opacity(0.12))
                                 )
                         }
                     }
@@ -627,7 +612,7 @@ struct MenuBarDeviceRow: View {
                         if device.isTidalDriftPeer {
                             Image(systemName: "wave.3.right")
                                 .font(.system(size: 8))
-                                .foregroundColor(.red)
+                                .foregroundColor(.accentColor)
                         }
                         Circle()
                             .fill(device.isOnline ? Color.green : Color.secondary.opacity(0.3))
@@ -639,48 +624,41 @@ struct MenuBarDeviceRow: View {
             .padding(.horizontal, 6)
             .background(
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(
-                        device.isTidalDriftPeer
-                            ? Color.red.opacity(isHovering ? 0.18 : 0.10)
-                            : (isHovering ? Color.accentColor.opacity(0.08) : Color.clear)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .stroke(
-                        device.isTidalDriftPeer ? Color.red.opacity(0.55) : Color.clear,
-                        lineWidth: 1
-                    )
-            )
-            .shadow(
-                color: device.isTidalDriftPeer ? Color.red.opacity(0.35) : Color.clear,
-                radius: device.isTidalDriftPeer ? 6 : 0
+                    .fill(Color.accentColor.opacity(isHovering ? 0.10 : 0))
             )
             .contentShape(Rectangle())
+            .contextMenu {
+                Button(isPinned ? "Unpin Device" : "Pin Device", action: togglePin)
+                Button("Copy IP Address") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(device.ipAddress, forType: .string)
+                }
+            }
             .onHover { hovering in
                 withAnimation(.easeInOut(duration: 0.15)) { isHovering = hovering }
             }
         }
     }
 
-    /// Opens the TidalDrift Metal-accelerated streaming viewer for the given
-    /// device. Uses the keychain password if one is saved; otherwise the
-    /// session connects without a password and the host auth flow decides
-    /// whether to reject it.
     private func startMetalStreaming() {
-        let password = device.localCastAuthRequired == true ? savedDevicePassword : nil
         Task {
             do {
                 await WakeOnLANService.shared.prepareForConnection(to: device, service: .localCast)
-                let controller = try await LocalCastService.shared.connect(to: device, password: password)
+                let controller = try await LocalCastService.shared.connect(to: device)
                 await MainActor.run {
                     controller.showWindow(nil)
                     controller.window?.orderFrontRegardless()
                 }
+            } catch is CancellationError {
+                return
             } catch {
-                print("MenuBar Metal streaming failed: \(error)")
                 await MainActor.run {
-                    (NSApp.delegate as? AppDelegate)?.showMetalStreamUnavailableAlert()
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.messageText = "Couldn’t connect to \(device.displayName)"
+                    alert.informativeText = error.localizedDescription
+                    alert.window.level = .modalPanel
+                    alert.runModal()
                 }
             }
         }

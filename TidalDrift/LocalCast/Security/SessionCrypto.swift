@@ -8,52 +8,27 @@ import OSLog
 enum SessionCrypto {
     private static let logger = Logger(subsystem: "com.tidaldrift", category: "SessionCrypto")
     
-    /// Domain separator prevents cross-protocol key reuse.
-    private static let pairingInfo = "LocalCast-Pairing-v1".data(using: .utf8)!
-
     /// Domain separator for the v2 (password-stretched) pairing key.
     private static let pairingInfoV2 = Data("LocalCast-Pairing-v2".utf8)
 
     /// Domain separator for the clipboard bulk channel subkey.
     private static let clipboardInfo = Data("LocalCast-Clipboard-v1".utf8)
 
-    /// Pairing handshake versions. The authRequest payload is the 32-byte
-    /// client nonce, optionally followed by a single version byte; a bare
-    /// 32-byte nonce is v1. The host derives the pairing key for whichever
-    /// version the request carries, so old and new builds interoperate:
-    /// a v2 client talking to a v1 host falls back to v1 in its retransmit
-    /// chain, and a v1 client talking to a v2 host is served v1.
+    /// Reject bare nonces and unrecognized versions. A retransmission must
+    /// never downgrade the password derivation to legacy, unstretched HKDF.
     enum PairingVersion: UInt8 {
-        /// Plain HKDF over the password. Fast, so a sniffed handshake can be
-        /// brute-forced offline at hash speed. Kept only for interop.
-        case v1 = 1
-        /// PBKDF2-HMAC-SHA256 stretch of the password (salted with both
-        /// nonces) before HKDF. Makes an offline guess cost ~150k hashes.
         case v2 = 2
-
         static let current: PairingVersion = .v2
     }
 
-    /// Payload of an authRequest for the given version.
     static func authRequestPayload(nonce: Data, version: PairingVersion) -> Data {
-        switch version {
-        case .v1: return nonce
-        case .v2: return nonce + Data([version.rawValue])
-        }
+        nonce + Data([version.rawValue])
     }
 
-    /// Parse an authRequest payload into (clientNonce, version). Nil for any
-    /// shape this build does not understand.
     static func parseAuthRequest(_ payload: Data) -> (nonce: Data, version: PairingVersion)? {
-        switch payload.count {
-        case 32:
-            return (payload, .v1)
-        case 33:
-            guard let version = PairingVersion(rawValue: payload[payload.startIndex + 32]), version != .v1 else { return nil }
-            return (payload.prefix(32), version)
-        default:
-            return nil
-        }
+        guard payload.count == 33, let byte = payload.last,
+              let version = PairingVersion(rawValue: byte) else { return nil }
+        return (payload.prefix(32), version)
     }
 
     /// PBKDF2-HMAC-SHA256 work factor for v2 (the OWASP 2023 floor). Measured
@@ -77,21 +52,11 @@ enum SessionCrypto {
     
     // MARK: - Key Derivation
     
-    /// Derive a pairing key from the PIN and both nonces using HKDF-SHA256.
-    /// The PIN never travels over the wire; both sides compute this independently.
     /// Derive a pairing key from the shared secret (password) and both nonces.
     /// The password never travels over the wire; both sides compute this independently.
-    static func derivePairingKey(password: String, clientNonce: Data, hostNonce: Data, version: PairingVersion = .v1) -> SymmetricKey {
+    static func derivePairingKey(password: String, clientNonce: Data, hostNonce: Data, version: PairingVersion = .current) -> SymmetricKey {
         let salt = clientNonce + hostNonce
         switch version {
-        case .v1:
-            let inputKey = SymmetricKey(data: Data(password.utf8))
-            return HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: inputKey,
-                salt: salt,
-                info: pairingInfo,
-                outputByteCount: 32
-            )
         case .v2:
             let stretched = pbkdf2(password: password, salt: salt, iterations: pbkdf2Iterations)
             return HKDF<SHA256>.deriveKey(

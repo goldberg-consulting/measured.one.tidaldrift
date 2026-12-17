@@ -8,7 +8,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "MetalRenderer")
     private let mtkView: MTKView
     private let device: MTLDevice
-    private let commandQueue: MTLCommandQueue
+    private var commandQueue: MTLCommandQueue
     private var pipelineState: MTLRenderPipelineState?
     private var nv12PipelineState: MTLRenderPipelineState?
     
@@ -102,54 +102,137 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    // MARK: - Region-aware canvas
-    //
-    // When the host streams region-aware (tile) updates, the client keeps a
-    // persistent canvas texture: full frames replace it, tiles patch sub-rects,
-    // and the canvas is presented every display tick. Activated on the first
-    // tileUpdate, so the default full-frame jitter-buffer path is unchanged.
-    // All canvas mutations and presentation happen on the main thread (the MTKView
-    // draw callback and the dispatched apply/update blocks), so blits and the
-    // present are committed to one queue in order (no GPU read/write race).
-    private var _canvasMode = false
-    /// Written on main (tile apply / canvas creation), read on the decoder
-    /// thread in `update(with:)`; guarded by `frameQueueLock`.
-    private var canvasMode: Bool {
-        get { frameQueueLock.lock(); defer { frameQueueLock.unlock() }; return _canvasMode }
-        set { frameQueueLock.lock(); _canvasMode = newValue; frameQueueLock.unlock() }
-    }
-    private var canvasTexture: MTLTexture?
+    // MARK: - Presentation and pause control
 
-    /// Set whenever the canvas contents change (tile blit, full-frame heal,
-    /// resize), cleared after the canvas is presented. Lets the draw loop skip
-    /// GPU passes on ticks where nothing changed. Main thread only, like all
-    /// canvas mutations.
-    private var canvasDirty = false
+    /// Both callbacks run on the main queue. The display clock is updated
+    /// only after successful GPU execution AND drawable presentation.
+    var onFramePresented: (() -> Void)?
+    var onRenderError: ((String) -> Void)?
+    private var presentation = MetalPresentation()
     private var presentationDirty = true
+    private var lastErrorTime: CFTimeInterval?
+    private var canvasTexture: MTLTexture? // Main thread only
 
-    // MARK: - Pause control
-    //
-    // The MTKView display link runs continuously while streaming (the jitter
-    // buffer paces against it), but there is no reason to keep it firing when
-    // the session is disconnected or the window is not visible. Reasons are
-    // independent so occlusion and disconnect cannot stomp each other's state.
-    // Main thread only.
+    // Decoder and display link share this small inbox, never the GPU canvas.
+    private var pendingTiles = PendingCanvasTiles() // frameQueueLock
+    private var streamGeneration: UInt64 = 0 // frameQueueLock
+
     enum PauseReason: Hashable {
         case disconnected
         case notVisible
     }
-    private var pauseReasons: Set<PauseReason> = []
+    private var pauseReasons: Set<PauseReason> = [] // frameQueueLock
 
-    /// Add or remove a pause reason; the view is paused while any reason holds.
+    var isPresentationPaused: Bool {
+        frameQueueLock.lock(); defer { frameQueueLock.unlock() }
+        return !pauseReasons.isEmpty
+    }
+
+    /// Only the session owner clears a disconnect. A late decode must never
+    /// restart a stopped display link. Visibility is independent of session state.
     func setPaused(_ paused: Bool, reason: PauseReason) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if paused {
-                self.pauseReasons.insert(reason)
-            } else {
-                self.pauseReasons.remove(reason)
-            }
-            self.mtkView.isPaused = !self.pauseReasons.isEmpty
+        if Thread.isMainThread {
+            applyPause(paused, reason: reason)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.applyPause(paused, reason: reason) }
+        }
+    }
+
+    private func applyPause(_ paused: Bool, reason: PauseReason) {
+        frameQueueLock.lock()
+        let wasPaused = !pauseReasons.isEmpty
+        if paused {
+            pauseReasons.insert(reason)
+        } else {
+            pauseReasons.remove(reason)
+        }
+        let isPaused = !pauseReasons.isEmpty
+        let disconnected = paused && reason == .disconnected
+        if wasPaused && !isPaused {
+            // Skip any frames buffered behind an occluded window.
+            if frameQueue.count > 1 { frameQueue.removeFirst(frameQueue.count - 1) }
+            primed = true
+            lastPresentTime = 0
+        }
+        frameQueueLock.unlock()
+
+        if disconnected { resetPresentation() }
+        if wasPaused != isPaused {
+            presentation.invalidateCallbacks()
+            presentationDirty = true
+            mtkView.isPaused = isPaused
+        }
+    }
+
+    /// Request a fresh drawable even on a static desktop. The retained image
+    /// keeps its original revision so a redraw cannot fake stream progress.
+    func retryPresentation() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isPresentationPaused else { return }
+            self.presentationDirty = true
+            self.mtkView.isPaused = true
+            self.mtkView.draw()
+            self.mtkView.isPaused = self.isPresentationPaused
+        }
+    }
+
+    /// Drop old decoded images, queued patches and late GPU callbacks together
+    /// when a transport session is rebuilt. Called on the main thread.
+    func resetPresentation() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        presentation.invalidateCallbacks()
+        presentationDirty = true
+        lastErrorTime = nil
+        canvasTexture = nil
+        sourceWidth = 0
+        sourceHeight = 0
+        lastDrawableSize = .zero
+        frameQueueLock.lock()
+        streamGeneration &+= 1
+        frameQueue.removeAll()
+        pendingTiles = PendingCanvasTiles()
+        lastPresentedFrame = nil
+        primed = false
+        lastPresentTime = 0
+        lastArrival = 0
+        arrivalIntervalEWMA = 1.0 / 60.0
+        jitterEWMA = 0
+        targetDepth = max(1, minDepth(for: _latencyMode))
+        frameQueueLock.unlock()
+    }
+
+    /// Escalation for an actual display stall, separate from ordinary
+    /// transport resets. Retire the old queue without blocking on its GPU work.
+    func rebuildPresentation() {
+        resetPresentation()
+        mtkView.releaseDrawables()
+        var cache: CVMetalTextureCache?
+        guard let queue = device.makeCommandQueue(),
+              CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess,
+              let cache else {
+            reportFailure("Metal could not rebuild the display resources.")
+            return
+        }
+        commandQueue = queue
+        frameQueueLock.lock()
+        textureCache = cache
+        frameQueueLock.unlock()
+        mtkView.isPaused = isPresentationPaused
+    }
+
+    private func reportFailure(_ message: String) {
+        guard !isPresentationPaused else { return }
+        let now = CACurrentMediaTime()
+        if let lastErrorTime, now - lastErrorTime < 1 { return }
+        lastErrorTime = now
+        logger.error("Metal rendering failed: \(message)")
+        onRenderError?(message)
+    }
+
+    private func reportDecodeFailure(_ message: String, generation: UInt64) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.streamGeneration == generation else { return }
+            self.reportFailure(message)
         }
     }
 
@@ -233,8 +316,6 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// Full-screen (-1..1) quad, used when converting an NV12 heal frame into
     /// the BGRA canvas (no letterboxing, the target is exactly source-sized).
     private var identityVertices: MTLBuffer?
-    
-    private var hasLoggedSuccess = false
     
     // Track source resolution for aspect-ratio-preserving scaling
     private var sourceWidth: Int = 0
@@ -412,7 +493,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         guard size.width > 0 && size.height > 0 else { return }
         
         // Skip if nothing changed
-        if size == lastDrawableSize { return }
+        if size == lastDrawableSize && vertices != nil { return }
         lastDrawableSize = size
         
         // Scale the clip-space quad by the same fit the input mapping uses.
@@ -433,20 +514,13 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     }
     
     func update(with imageBuffer: CVImageBuffer) {
-        guard let cache = textureCache else {
-            if !hasLoggedSuccess {
-                lcDebug("🖥️ MetalRenderer: ❌ No texture cache available")
-            }
-            return
-        }
-        
-        guard pipelineState != nil else {
-            if !hasLoggedSuccess {
-                lcDebug("🖥️ MetalRenderer: ❌ No valid pipeline state - cannot render")
-            }
-            return
-        }
-        
+        frameQueueLock.lock()
+        let generation = streamGeneration
+        let disconnected = pauseReasons.contains(.disconnected)
+        let cache = textureCache
+        frameQueueLock.unlock()
+        guard !disconnected, let cache else { return }
+
         let width = CVPixelBufferGetWidth(imageBuffer)
         let height = CVPixelBufferGetHeight(imageBuffer)
 
@@ -459,33 +533,14 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         guard isNV12 || pixelFormat == kCVPixelFormatType_32BGRA
                 || pixelFormat == kCVPixelFormatType_32RGBA else {
-            logger.error("Unsupported decoded pixel format: \(pixelFormat)")
+            reportDecodeFailure("Unsupported decoded pixel format: \(pixelFormat)", generation: generation)
             return
         }
 
         guard let frame = isNV12
             ? makeNV12Frame(imageBuffer, width: width, height: height, cache: cache)
             : makeBGRAFrame(imageBuffer, width: width, height: height, cache: cache, pixelFormat: pixelFormat) else {
-            return
-        }
-
-        // Region-aware: a full frame replaces the canvas (it's the periodic /
-        // on-request refresh that heals lost tiles). The canvas is BGRA (tiles
-        // arrive as BGRA), so an NV12 heal frame is converted to BGRA first. Done
-        // on the main thread so it orders correctly with tile blits and present.
-        setPaused(false, reason: .disconnected)
-        if canvasMode {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.ensureCanvas(width: width, height: height, seedFrom: nil)
-                if frame.isNV12 {
-                    if let bgra = self.renderNV12ToBGRA(frame) {
-                        self.blitIntoCanvas(bgra, atX: 0, y: 0, retain: bgra)
-                    }
-                } else {
-                    self.blitIntoCanvas(frame.texture, atX: 0, y: 0, retain: frame)
-                }
-            }
+            reportDecodeFailure("Could not create a Metal texture for the decoded frame.", generation: generation)
             return
         }
 
@@ -494,6 +549,13 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         // a clean link stays near one frame of latency.
         let now = CACurrentMediaTime()
         frameQueueLock.lock()
+        guard generation == streamGeneration, !pauseReasons.contains(.disconnected) else {
+            frameQueueLock.unlock()
+            return
+        }
+        // A new full picture supersedes earlier patches, including patches
+        // from the old resolution that have not been displayed yet.
+        pendingTiles = PendingCanvasTiles()
         let cap = maxDepth(for: _latencyMode)
         if lastArrival > 0 {
             // An idle desktop or settings transition is not arrival jitter.
@@ -517,13 +579,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         let count = frameCount
         frameQueueLock.unlock()
 
-        // A live frame means the stream is (back) up; clear any disconnect
-        // pause so the display link resumes presenting.
-        if !hasLoggedSuccess {
-            logger.info("🖥️ MetalRenderer: First frame received! \(width)x\(height)")
-            hasLoggedSuccess = true
-        }
-        if count % 120 == 0, let cache = textureCache {
+        if count % 120 == 0 {
             // Flush stale cache entries periodically to bound GPU memory.
             CVMetalTextureCacheFlush(cache, 0)
         }
@@ -552,76 +608,66 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     }
     
     func draw(in view: MTKView) {
-        guard pipelineState != nil else { return }
-
-        // A display tick only needs a GPU pass when there is something new: a
-        // freshly dequeued frame, a canvas update, or a drawable resize.
-        // Re-presenting the identical texture every tick ran a full render +
-        // present at up to 120 Hz on a static or disconnected stream, which was
-        // the client's dominant CPU/GPU heat source. The drawable retains its
-        // last contents between presents, so skipping is visually a no-op.
-        let sizeChanged = view.drawableSize != lastDrawableSize
-
-        // Region-aware: present the persistent canvas only when it changed.
-        if canvasMode {
-            guard let canvas = canvasTexture else { return }
-            if !canvasDirty && !sizeChanged && !presentationDirty { return }
-            if presentTexture(canvas, chroma: nil, srcWidth: canvas.width, srcHeight: canvas.height, in: view, retain: nil) {
-                canvasDirty = false
-                presentationDirty = false
-            }
-            return
-        }
-
-        // Pacing: release one buffered frame per measured source interval, after
-        // priming to the adaptive target depth.
         let now = CACurrentMediaTime()
         frameQueueLock.lock()
-        // A static desktop may produce only one frame. Never withhold the
-        // first picture waiting for a second frame that may not arrive.
-        let waitedLongEnough = lastArrival > 0 && now - lastArrival >= 1.0 / 30.0
-        if !primed, !frameQueue.isEmpty,
-           _latencyMode == .low || lastPresentedFrame == nil
-            || frameQueue.count >= targetDepth || waitedLongEnough {
-            primed = true
-        }
-        var dequeuedNewFrame = false
-        if primed {
-            let interval = max(arrivalIntervalEWMA, 1.0 / 120.0)
-            // Low latency: with at most one queued frame there is no backlog to
-            // pace through, so present it on this tick instead of waiting out
-            // the gate (saves up to a display interval per frame). Pacing still
-            // applies in .low when the queue is deeper, and always in the
-            // other modes.
-            let bypassPacing = _latencyMode == .low
-            let due = bypassPacing || (now - lastPresentTime) >= interval * 0.85
-            if due {
-                if frameQueue.isEmpty {
-                    if !bypassPacing {
-                        primed = false  // underrun: re-buffer before resuming
-                    }
-                } else {
-                    if _latencyMode == .low {
-                        if collectNetworkDetails { presentationSkips += max(0, frameQueue.count - 1) }
-                        lastPresentedFrame = frameQueue.last
-                        frameQueue.removeAll(keepingCapacity: true)
-                    } else {
-                        lastPresentedFrame = frameQueue.removeFirst()
-                    }
-                    lastPresentTime = now
-                    dequeuedNewFrame = true
-                }
-            }
-        }
+        guard pauseReasons.isEmpty else { frameQueueLock.unlock(); return }
+        let patches = pendingTiles
+        pendingTiles = PendingCanvasTiles()
+        // Tiles patch the most recently decoded picture, which may still be in
+        // the jitter queue. Drain through that picture in the same transaction.
+        let newest = !patches.tiles.isEmpty || canvasTexture != nil
+        let dequeued = dequeueFrame(now: now, newest: newest)
         let frame = lastPresentedFrame
         frameQueueLock.unlock()
 
-        guard let frame = frame else { return }
-        if dequeuedNewFrame || sizeChanged { presentationDirty = true }
-        guard presentationDirty else { return }
-        if presentTexture(frame.texture, chroma: frame.chromaTexture, srcWidth: frame.width, srcHeight: frame.height, in: view, retain: frame, colorConversion: frame.colorConversion) {
-            presentationDirty = false
+        if patches.needsFullPicture {
+            reportFailure("Too many queued screen patches. A fresh picture is required.")
         }
+        guard let frame else { return }
+        if dequeued { canvasTexture = nil }
+        let patched = !patches.tiles.isEmpty && composeCanvas(seed: frame, tiles: patches.tiles)
+        if dequeued || patched {
+            presentation.pictureChanged()
+            presentationDirty = true
+        }
+        // No GPU work on a static screen, except after a resize, recovery or
+        // visibility change. A failed submission leaves the picture dirty.
+        guard presentationDirty || view.drawableSize != lastDrawableSize else { return }
+        if let canvas = canvasTexture {
+            presentationDirty = !presentTexture(canvas, chroma: nil, srcWidth: canvas.width, srcHeight: canvas.height,
+                                                in: view, retain: nil)
+        } else {
+            presentationDirty = !presentTexture(frame.texture, chroma: frame.chromaTexture,
+                                                srcWidth: frame.width, srcHeight: frame.height,
+                                                in: view, retain: frame, colorConversion: frame.colorConversion)
+        }
+    }
+
+    /// Caller holds frameQueueLock. Release one frame per measured source
+    /// interval unless the low latency mode or a pending canvas needs the newest.
+    private func dequeueFrame(now: CFTimeInterval, newest: Bool) -> Bool {
+        let bypassPacing = newest || _latencyMode == .low
+        let interval = max(arrivalIntervalEWMA, 1.0 / 120.0)
+        let due = now - lastPresentTime >= interval * 0.85
+        guard !frameQueue.isEmpty else {
+            if !bypassPacing && due { primed = false }
+            return false
+        }
+        // An idle desktop might only ever produce a single picture.
+        let waitedLongEnough = lastArrival > 0 && now - lastArrival >= 1.0 / 30.0
+        guard primed || bypassPacing || lastPresentedFrame == nil ||
+                frameQueue.count >= targetDepth || waitedLongEnough else { return false }
+        primed = true
+        guard bypassPacing || due else { return false }
+        if bypassPacing {
+            if collectNetworkDetails { presentationSkips += frameQueue.count - 1 }
+            lastPresentedFrame = frameQueue.last
+            frameQueue.removeAll(keepingCapacity: true)
+        } else {
+            lastPresentedFrame = frameQueue.removeFirst()
+        }
+        lastPresentTime = now
+        return true
     }
 
     /// Draw a texture to the view's drawable with aspect-ratio letterboxing.
@@ -629,7 +675,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// (luma at index 0, chroma at index 1); otherwise the BGRA pipeline samples
     /// `texture` directly. `retain` is held until the GPU finishes so a recycled
     /// IOSurface can't be overwritten mid-read.
-    private func presentTexture(_ texture: MTLTexture, chroma: MTLTexture?, srcWidth: Int, srcHeight: Int, in view: MTKView, retain: Any?, colorConversion: VideoColorConversion? = nil) -> Bool {
+    private func presentTexture(_ texture: MTLTexture, chroma: MTLTexture?, srcWidth: Int, srcHeight: Int,
+                                in view: MTKView, retain: DecodedFrame?, colorConversion: VideoColorConversion? = nil) -> Bool {
         let pipeline = chroma != nil ? nv12PipelineState : pipelineState
         guard let pipeline,
               let drawable = view.currentDrawable,
@@ -645,14 +692,20 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             logger.info("🖥️ MetalRenderer: Source resolution changed to \(srcWidth)x\(srcHeight)")
         }
         let currentSize = view.drawableSize
-        if currentSize != lastDrawableSize {
+        if currentSize != lastDrawableSize || vertices == nil {
             updateVertexBufferForAspectRatio(viewSize: currentSize)
         }
 
-        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+        guard let commandBuffer = commandQueue.makeCommandBuffer(), let vertices else {
+            reportFailure("Metal could not prepare a display command.")
+            return false
+        }
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
-        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return false }
+        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            reportFailure("Metal could not create a display encoder.")
+            return false
+        }
 
         renderEncoder.setRenderPipelineState(pipeline)
         renderEncoder.setVertexBuffer(vertices, offset: 0, index: 0)
@@ -665,10 +718,46 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         renderEncoder.endEncoding()
 
-        if let retain { commandBuffer.addCompletedHandler { _ in withExtendedLifetime(retain) {} } }
+        observePresentation(commandBuffer, drawable: drawable, retaining: retain)
         commandBuffer.present(drawable)
         commandBuffer.commit()
         return true
+    }
+
+    private func observePresentation(_ commandBuffer: MTLCommandBuffer, drawable: MTLDrawable, retaining frame: DecodedFrame?) {
+        let ticket = presentation.current
+        let receipt = MetalPresentation.Receipt()
+        commandBuffer.addCompletedHandler { [weak self] buffer in
+            withExtendedLifetime(frame) {}
+            let error = buffer.status == .completed ? nil : buffer.error?.localizedDescription ?? "Metal display command failed."
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let error {
+                    if ticket == self.presentation.current { self.presentationDirty = true }
+                    if self.presentation.isPending(ticket) { self.reportFailure(error) }
+                } else {
+                    self.receive(.completed, receipt: receipt, ticket: ticket)
+                }
+            }
+        }
+        drawable.addPresentedHandler { [weak self] drawable in
+            let time = drawable.presentedTime
+            DispatchQueue.main.async { [weak self] in
+                self?.receive(.presented(at: time), receipt: receipt, ticket: ticket)
+            }
+        }
+    }
+
+    private func receive(_ event: MetalPresentation.Receipt.Event, receipt: MetalPresentation.Receipt,
+                         ticket: MetalPresentation.Ticket) {
+        // A skipped last drawable on a static screen has no successor to
+        // repaint it. Ask the next visible tick to try again.
+        if case .presented(let time) = event, time == 0, ticket == presentation.current {
+            presentationDirty = true
+        }
+        if receipt.record(event), presentation.confirm(ticket) {
+            onFramePresented?()
+        }
     }
 
     /// Wrap an NV12 image buffer as two Metal textures: plane 0 luma as `.r8Unorm`
@@ -732,130 +821,98 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         )
     }
 
-    /// Convert an NV12 frame to a BGRA texture via the YUV->RGB pipeline so it can
-    /// patch the BGRA canvas. The dest is exactly source-sized, so a full-screen
-    /// quad fills it 1:1. Committed on the same queue as the canvas blit, so the
-    /// render completes before the blit reads it. Main thread only.
-    private func renderNV12ToBGRA(_ frame: DecodedFrame) -> MTLTexture? {
-        guard frame.isNV12,
-              let chroma = frame.chromaTexture,
-              let nv12Pipeline = nv12PipelineState,
-              let identityVertices, let texCoords else {
-            return nil
-        }
+    // MARK: - Region-aware tiles
 
+    /// Called from the serial decode worker. The display link is the only
+    /// writer of the canvas, so an old tile cannot race a full-frame heal.
+    func applyTile(x: Int, y: Int, width: Int, height: Int, bgra: Data) {
+        guard x >= 0, y >= 0, width > 0, height > 0, width <= 16_384, height <= 16_384,
+              bgra.count == width * height * 4 else { return }
+        frameQueueLock.lock()
+        defer { frameQueueLock.unlock() }
+        guard !pauseReasons.contains(.disconnected), let seed = frameQueue.last ?? lastPresentedFrame,
+              x <= seed.width - width, y <= seed.height - height else { return }
+        pendingTiles.append(.init(x: x, y: y, width: width, height: height, bgra: bgra))
+    }
+
+    /// One command buffer per batch on the same queue as the display pass.
+    /// The first batch renders the full decoded picture into the canvas before
+    /// patching it. Later batches only copy changed regions.
+    private func composeCanvas(seed: DecodedFrame, tiles: [TileCodec.Tile]) -> Bool {
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let canvas = canvasTexture ?? makeCanvas(seed: seed, on: commandBuffer),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
+            reportFailure("Metal could not prepare the screen canvas.")
+            return false
+        }
+        for tile in tiles {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: tile.width, height: tile.height, mipmapped: false)
+            descriptor.storageMode = .shared
+            guard let patch = device.makeTexture(descriptor: descriptor) else {
+                blit.endEncoding()
+                reportFailure("Metal could not allocate a screen patch.")
+                return false
+            }
+            tile.bgra.withUnsafeBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                patch.replace(region: MTLRegionMake2D(0, 0, tile.width, tile.height),
+                              mipmapLevel: 0, withBytes: base, bytesPerRow: tile.width * 4)
+            }
+            blit.copy(from: patch, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: tile.width, height: tile.height, depth: 1),
+                      to: canvas, destinationSlice: 0, destinationLevel: 0,
+                      destinationOrigin: MTLOrigin(x: tile.x, y: tile.y, z: 0))
+        }
+        blit.endEncoding()
+        canvasTexture = canvas
+        commandBuffer.addCompletedHandler { [weak self] buffer in
+            withExtendedLifetime(seed) {}
+            guard buffer.status != .completed else { return }
+            let message = buffer.error?.localizedDescription ?? "Metal failed to update the screen canvas."
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canvasTexture === canvas else { return }
+                self.canvasTexture = nil
+                self.presentation.invalidateCallbacks()
+                // The old full-frame seed predates these changes. A retry
+                // showing that seed must not count as a successful repair.
+                self.frameQueueLock.lock()
+                self.lastPresentedFrame = nil
+                if self.frameQueue.isEmpty { self.pendingTiles = PendingCanvasTiles() }
+                self.frameQueueLock.unlock()
+                self.reportFailure(message)
+            }
+        }
+        commandBuffer.commit()
+        return true
+    }
+
+    private func makeCanvas(seed: DecodedFrame, on commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        guard let pipeline = seed.isNV12 ? nv12PipelineState : pipelineState,
+              let identityVertices, let texCoords else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: frame.width, height: frame.height, mipmapped: false)
+            pixelFormat: .bgra8Unorm, width: seed.width, height: seed.height, mipmapped: false)
         desc.usage = [.shaderRead, .renderTarget]
         desc.storageMode = .private
-        guard let dest = device.makeTexture(descriptor: desc),
-              let commandBuffer = commandQueue.makeCommandBuffer() else {
-            return nil
-        }
+        guard let canvas = device.makeTexture(descriptor: desc) else { return nil }
 
-        let passDescriptor = MTLRenderPassDescriptor()
-        passDescriptor.colorAttachments[0].texture = dest
-        passDescriptor.colorAttachments[0].loadAction = .dontCare
-        passDescriptor.colorAttachments[0].storeAction = .store
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else { return nil }
-
-        encoder.setRenderPipelineState(nv12Pipeline)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = canvas
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBuffer(identityVertices, offset: 0, index: 0)
         encoder.setVertexBuffer(texCoords, offset: 0, index: 1)
-        encoder.setFragmentTexture(frame.texture, index: 0)
-        encoder.setFragmentTexture(chroma, index: 1)
-        var conversion = frame.colorConversion
-        encoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
+        encoder.setFragmentTexture(seed.texture, index: 0)
+        if let chroma = seed.chromaTexture {
+            encoder.setFragmentTexture(chroma, index: 1)
+            var conversion = seed.colorConversion
+            encoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
+        }
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
-
-        let retain = frame
-        commandBuffer.addCompletedHandler { _ in withExtendedLifetime(retain) {} }
-        commandBuffer.commit()
-        return dest
-    }
-
-    // MARK: - Region-aware tiles (main thread)
-
-    /// Apply a changed screen region into the persistent canvas. Called off the
-    /// transport thread; hops to main so it serializes with the present.
-    func applyTile(x: Int, y: Int, width: Int, height: Int, bgra: Data) {
-        guard width > 0, height > 0, width <= 16_384, height <= 16_384,
-              bgra.count == width * height * 4 else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if self.canvasTexture == nil {
-                // Need a base canvas sized to the stream; seed from the last
-                // full frame so we don't start from black.
-                guard self.sourceWidth > 0, self.sourceHeight > 0 else { return }
-                self.ensureCanvas(width: self.sourceWidth, height: self.sourceHeight, seedFrom: self.lastPresentedFrame)
-            }
-            guard let canvas = self.canvasTexture,
-                  x >= 0, y >= 0, x <= canvas.width - width, y <= canvas.height - height,
-                  let tileTex = self.makeSharedTexture(width: width, height: height) else {
-                return
-            }
-            bgra.withUnsafeBytes { ptr in
-                guard let base = ptr.baseAddress else { return }
-                tileTex.replace(region: MTLRegionMake2D(0, 0, width, height),
-                                mipmapLevel: 0, withBytes: base, bytesPerRow: width * 4)
-            }
-            self.canvasMode = true
-            self.blitIntoCanvas(tileTex, atX: x, y: y, retain: tileTex)
-        }
-    }
-
-    /// Create or resize the canvas, optionally seeding it from a prior frame.
-    /// Main thread only.
-    private func ensureCanvas(width: Int, height: Int, seedFrom: DecodedFrame?) {
-        canvasMode = true
-        if let c = canvasTexture, c.width == width, c.height == height { return }
-        guard let tex = makeSharedTexture(width: width, height: height) else { return }
-        canvasTexture = tex
-        sourceWidth = width
-        sourceHeight = height
-        lastDrawableSize = .zero
-        canvasDirty = true
-        if let seed = seedFrom, seed.width == width, seed.height == height {
-            // The canvas is BGRA; an NV12 seed must be converted first, otherwise
-            // the blit copies an r8 luma plane into a bgra8 target (incompatible
-            // bytes-per-pixel).
-            if seed.isNV12 {
-                if let bgra = renderNV12ToBGRA(seed) {
-                    blitIntoCanvas(bgra, atX: 0, y: 0, retain: bgra)
-                }
-            } else {
-                blitIntoCanvas(seed.texture, atX: 0, y: 0, retain: seed)
-            }
-        }
-    }
-
-    private func makeSharedTexture(width: Int, height: Int) -> MTLTexture? {
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-        desc.usage = [.shaderRead]
-        desc.storageMode = .shared
-        return device.makeTexture(descriptor: desc)
-    }
-
-    /// Copy a source texture into the canvas at (x, y). Main thread only.
-    private func blitIntoCanvas(_ src: MTLTexture, atX x: Int, y: Int, retain: Any?) {
-        guard let canvas = canvasTexture else { return }
-        let w = min(src.width, canvas.width - x)
-        let h = min(src.height, canvas.height - y)
-        guard w > 0, h > 0,
-              let cb = commandQueue.makeCommandBuffer(),
-              let blit = cb.makeBlitCommandEncoder() else {
-            return
-        }
-        blit.copy(from: src, sourceSlice: 0, sourceLevel: 0,
-                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                  sourceSize: MTLSize(width: w, height: h, depth: 1),
-                  to: canvas, destinationSlice: 0, destinationLevel: 0,
-                  destinationOrigin: MTLOrigin(x: x, y: y, z: 0))
-        blit.endEncoding()
-        if let retain { cb.addCompletedHandler { _ in withExtendedLifetime(retain) {} } }
-        cb.commit()
-        canvasDirty = true
+        return canvas
     }
 }

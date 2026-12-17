@@ -72,6 +72,16 @@ class VideoEncoder {
         }
     }
     
+    /// Use the live dimensions and tuning, including changes since capture
+    /// started. setup() keeps the HEVC session if H.264 preparation fails.
+    func switchToH264() -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard session != nil else { return false }
+        return currentCodec == .h264 || setup(width: currentWidth, height: currentHeight,
+            codec: .h264, bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality)
+    }
+
     /// Creates a hardware session, retaining the working session if replacement fails.
     /// HEVC may fall back to hardware H.264 at the requested dimensions.
     @discardableResult

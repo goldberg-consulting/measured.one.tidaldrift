@@ -22,9 +22,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     let logger = Logger(subsystem: "com.tidaldrift", category: "HostSession")
 
     let captureManager = ScreenCaptureManager()
-    let encoder = VideoEncoder()
+    let encoder: VideoEncoder
     let inputInjector = InputInjector()
-    let transport = UDPTransport()
+    let transport: UDPTransport
     var networkDiagnostics: UDPTransport.SendDiagnostics? { transport.sendDiagnostics }
 
     /// Clipboard sync over the session (see HostSession+Clipboard.swift).
@@ -104,17 +104,64 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         set { sessionStateLock.lock(); _authState = newValue; sessionStateLock.unlock() }
     }
 
-    /// The session key shared with the authenticated client (AES-256-GCM).
-    var sessionKey: SymmetricKey?
-
-    /// Host password used for HKDF key derivation (never sent over the wire).
+    /// Never rely on the legacy "authenticated" streaming state alone:
+    /// view-only hosts also use that state to authorize capture.
+    var sessionKey: SymmetricKey? { transport.sessionKey }
     private(set) var hostPassword: String?
+    private var pendingPairing: HostPairing?
+    var pairing: HostPairing? {
+        get { sessionStateLock.withLock { pendingPairing } }
+        set { sessionStateLock.withLock { pendingPairing = newValue } }
+    }
 
-    /// Our 32-byte nonce used during the auth handshake.
-    var hostNonce: Data?
+    var access: HostAccess {
+        guard configuration.requireAuthentication else { return .viewOnly }
+        return authState == .authenticated && sessionKey != nil ? .authenticated : .pairing
+    }
 
-    /// Client's 32-byte nonce received in authRequest.
-    var clientNonce: Data?
+    private var replayWindow = HostReplayWindow()
+    private var fallbackRequested = false
+    private var fallbackActive = false
+    var effectiveCodec: LocalCastConfiguration.Codec {
+        sessionStateLock.withLock { fallbackActive ? .h264 : storedConfiguration.codec }
+    }
+
+    /// Rebuild only the encoder. Keep the host preference intact for the next
+    /// connection and allow at most one replacement attempt per session key.
+    func requestH264Fallback() {
+        guard let key = sessionKey, access == .authenticated else { return }
+        let shouldSwitch = sessionStateLock.withLock {
+            guard running, _clientEndpoint != nil, storedConfiguration.codec == .hevc, !fallbackRequested else { return false }
+            fallbackRequested = true
+            return true
+        }
+        guard shouldSwitch else { return }
+        captureTransitions.enqueue { [weak self] in
+            guard let self, self.isRunning, self.hasActiveClient, self.sessionKey == key,
+                  self.configuration.codec == .hevc, !self.isCapturePaused else { return }
+            guard self.encoder.switchToH264() else {
+                if let peer = self.clientEndpoint, self.sessionKey == key {
+                    self.sendStreamError("H.264 fallback unavailable. Try a lower resolution.", to: peer)
+                }
+                return
+            }
+            self.didSwitchToH264(for: key)
+        }
+    }
+
+    private func didSwitchToH264(for key: SymmetricKey) {
+        sessionStateLock.lock()
+        guard running, _clientEndpoint != nil, sessionKey == key else {
+            sessionStateLock.unlock()
+            return
+        }
+        fallbackActive = true
+        _pendingFullRefresh = true
+        sessionStateLock.unlock()
+        transport.resetMediaPacing()
+        forceInitialKeyframes()
+        logger.info("Switched this viewer to H.264 after a decode stall")
+    }
 
     // MARK: - Rate limiter
 
@@ -639,26 +686,6 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     private static let regionLowStreakNeeded = 3
     private static let regionFullRefreshInterval: TimeInterval = 4.0
 
-    // MARK: - Input dedup (reliability)
-    //
-    // The client sends clicks/keys multiple times so a dropped UDP packet
-    // doesn't lose the event. Dedup by sequence number so each fires once.
-    private var recentInputSeqs: Set<UInt32> = []
-    private var recentInputSeqOrder: [UInt32] = []
-    private let recentInputSeqCap = 600
-
-    /// Returns true if this sequence number is new (should be processed).
-    private func markInputSeqSeen(_ seq: UInt32) -> Bool {
-        if recentInputSeqs.contains(seq) { return false }
-        recentInputSeqs.insert(seq)
-        recentInputSeqOrder.append(seq)
-        if recentInputSeqOrder.count > recentInputSeqCap {
-            let old = recentInputSeqOrder.removeFirst()
-            recentInputSeqs.remove(old)
-        }
-        return true
-    }
-
     /// Run `body` while holding the capture-state lock. Synchronous generic so
     /// it is callable from async contexts (stop, stream-request handling)
     /// without the "NSLock used from async context" warning; the lock is never
@@ -697,7 +724,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         inputInjector.restoreApps()
     }
 
-    init(configuration: LocalCastConfiguration, password: String? = nil) {
+    init(configuration: LocalCastConfiguration, password: String? = nil, encoder: VideoEncoder = VideoEncoder()) {
+        self.encoder = encoder
+        self.transport = UDPTransport(plaintextMode: configuration.requireAuthentication ? .protectedHost : .viewOnlyHost)
         self.storedConfiguration = configuration
         self.lastRequestedFps = configuration.targetFrameRate
         captureManager.delegate = self
@@ -711,15 +740,14 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
 
         // Configure auth
-        if configuration.requireAuthentication, let password = password, !password.isEmpty {
-            self.hostPassword = password
-            self.sessionKey = SessionCrypto.generateSessionKey()
+        if configuration.requireAuthentication {
+            self.hostPassword = password.flatMap { $0.isEmpty ? nil : $0 }
             self.authState = .waitingForAuth
             logger.info("🔐 Auth enabled — waiting for client")
         } else {
-            // No auth required — go straight to authenticated
+            // Capture only. HostAccess refuses all remote controls.
             self.authState = .authenticated
-            logger.info("🔓 Auth disabled — accepting all connections")
+            logger.info("🔓 Password disabled — view-only casting")
         }
 
         // Configure rate limiter
@@ -1047,7 +1075,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
         encoder.invalidate()
         transport.stopListening()
-        transport.sessionKey = nil
+        resetAuthForNewClient()
 
         // Clear input bounds
         inputInjector.captureBounds = nil
@@ -1055,10 +1083,6 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         clearActiveClient()
         isRunning = false
         logger.info("Host session stopped")
-    }
-
-    func handleRemoteInput(_ input: InputInjector.RemoteInput) {
-        inputInjector.inject(input)
     }
 
     // MARK: - ScreenCaptureManagerDelegate
@@ -1396,9 +1420,6 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             // is owned by the capture thread; _pendingFullRefresh (set above
             // under the lock) makes handleRegionAware reset it to VIDEO on the
             // next frame, so it is not touched from this queue.
-            // Fresh input stream: clear dedup history (client seq restarts at 1).
-            recentInputSeqs.removeAll()
-            recentInputSeqOrder.removeAll()
             logger.info("👤 Active viewer → \(String(describing: endpoint)) (loopback: \(loopback))")
         }
     }
@@ -1410,13 +1431,26 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         return _clientEndpoint != nil || _clientConnection != nil
     }
 
-    /// Atomically clear the active client and its per-client send state.
-    private func clearActiveClient() {
-        sessionStateLock.lock()
+    /// Peer identity follows the session key across address changes. Clear
+    /// replay history, permissions and codec overrides only on actual teardown.
+    private func forgetViewerLocked() {
         _clientEndpoint = nil
         _clientConnection = nil
         _lastClientPacketAt = nil
         _hasSentFirstVideoPacket = false
+        _allowedAppPIDs = []
+        _allowedWindowIDs = []
+        pendingPairing = nil
+        replayWindow = HostReplayWindow()
+        fallbackActive = false
+        fallbackRequested = false
+        if storedConfiguration.requireAuthentication { _authState = .waitingForAuth }
+    }
+
+    /// Atomically clear the active client and its per-client send state.
+    private func clearActiveClient() {
+        sessionStateLock.lock()
+        forgetViewerLocked()
         sessionStateLock.unlock()
 
         // UDP offers no delivery guarantee, so a key or button release can be
@@ -1446,10 +1480,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             sessionStateLock.unlock()
             return false
         }
-        _clientEndpoint = nil
-        _clientConnection = nil
-        _lastClientPacketAt = nil
-        _hasSentFirstVideoPacket = false
+        forgetViewerLocked()
         sessionStateLock.unlock()
 
         logger.info("🛑 LocalCast: client idle > \(Self.clientIdleTimeout)s, dropping endpoint")
@@ -1611,55 +1642,21 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
     }
 
-    func udpTransport(_ transport: UDPTransport, clientDidConnect endpoint: NWEndpoint, connection: NWConnection) {
-        // On a password-protected host, the active-viewer slot is claimed only
-        // by a completed handshake (handleAuthComplete). A bare UDP "connect"
-        // is any datagram from a new source address, so letting it take over
-        // here meant one unauthenticated packet from any LAN peer redirected
-        // the encrypted video away from the real viewer, which then sat
-        // frozen with live pongs. Keyless hosts keep newest-wins takeover.
-        if hostPassword != nil, authState == .authenticated, hasActiveClient {
-            logger.info("🔐 Ignoring new connection from \(String(describing: endpoint)) while an authenticated viewer is active")
-            return
+    /// A new UDP socket is not proof of identity or a request to share.
+    /// Pairing claims a protected slot. For view-only sessions wait for a
+    /// valid heartbeat or refresh request before starting capture.
+    private func admitViewOnly(_ packet: LocalCastPacket, from endpoint: NWEndpoint) -> Bool {
+        if let active = clientEndpoint {
+            if active == endpoint { return true }
+            if isCapturePaused || lastClientPacketAt.map({ Date().timeIntervalSince($0) < Self.keylessTakeoverGrace }) == true {
+                if packet.type == .heartbeat { sendPong(for: packet, to: endpoint) }
+                return false
+            }
         }
-
-        // Keyless hosts cannot tell a viewer whose socket moved from a
-        // stranger, so newest wins, but not while the current viewer is
-        // demonstrably alive: a live viewer sends heartbeats every second, and
-        // a dead socket stops. This keeps a single stray datagram from
-        // redirecting the stream (and the input slot) mid-session.
-        if hostPassword == nil, let active = clientEndpoint,
-           String(describing: active) != String(describing: endpoint),
-           isCapturePaused || lastClientPacketAt.map({ Date().timeIntervalSince($0) < Self.keylessTakeoverGrace }) == true {
-            logger.info("🔌 Ignoring new connection from \(String(describing: endpoint)); current viewer is live")
-            return
-        }
-
-        // Newest viewer takes over as the single active client.
-        setActiveClient(endpoint: endpoint, connection: connection)
-
-        let localIP = NetworkUtils.getLocalIPAddress() ?? "unknown"
-        logger.info("LocalCast: Client connected from \(String(describing: endpoint)) (loopback: \(self.isLoopbackConnection))")
-        lcDebug("[INPUT-DIAG] 🔌 CLIENT CONNECTED from \(endpoint)")
-        lcDebug("[INPUT-DIAG]    isLoopback=\(isLoopbackConnection), localIP=\(localIP)")
-        lcDebug("[INPUT-DIAG]    Accessibility=\(inputInjector.hasAccessibilityPermission)")
-        if isLoopbackConnection {
-            lcDebug("[INPUT-DIAG] ⚠️ LOOPBACK DETECTED — all input injection will be SKIPPED")
-        }
-
-        // If auth is still pending, don't prime any keyframes. The encoder
-        // delegate already drops frames while waiting for auth; forcing a
-        // keyframe here would just burn a VT session encode cycle for
-        // nothing. forceInitialKeyframes() is invoked from handleAuthComplete
-        // once the session is authenticated.
-        guard authState == .authenticated else {
-            logger.info("🔐 Deferring capture and keyframes until auth completes")
-            return
-        }
-
-        beginCaptureForClient()
+        guard packet.type == .heartbeat || packet.type == .keyframeRequest else { return false }
+        setActiveClient(endpoint: endpoint, connection: nil)
         forceInitialKeyframes()
-        startClipboardSyncIfEligible()
+        return true
     }
 
     /// Reply to a client heartbeat. The pong echoes the ping's sequence number
@@ -1672,8 +1669,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         var flags: UInt8 = _fastLANActive ? Self.pongFlagFastLAN : 0
         profileLock.unlock()
         if isCapturePaused, clientEndpoint == endpoint { flags |= Self.pongFlagCapturePaused }
-        let inputPermission: UInt8 = inputInjector.hasAccessibilityPermission ? 0x01 : 0
-        let capabilities: UInt8 = inputPermission | 0x02 | 0x04 | 0x08
+        let capabilities = access.capabilities(accessibility: inputInjector.hasAccessibilityPermission)
         let pong = LocalCastPacket(
             type: .heartbeat,
             sequenceNumber: ping.sequenceNumber,
@@ -1723,49 +1719,41 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     // swiftlint:disable cyclomatic_complexity function_body_length
     func udpTransport(_ transport: UDPTransport, didReceivePacket packet: LocalCastPacket, wasAuthenticated: Bool, from endpoint: NWEndpoint) {
-        // Once the session key is established, only packets decrypted under it
-        // are trusted; a plaintext packet must never reach input injection or
-        // any other post-auth handler. Sessions without a key (auth disabled)
-        // legitimately run in plaintext and are unaffected.
-        if transport.sessionKey != nil, !wasAuthenticated {
-            return
-        }
+        guard isRunning, transport === self.transport else { return }
+        let mode = access
+        guard mode.allows(packet.type, authenticated: wasAuthenticated) else { return }
+        // Pongs carry flags and clipboard announcements from this host use a
+        // reserved sequence. Neither is a valid request in the other direction.
+        if packet.type == .heartbeat && !packet.payload.isEmpty { return }
+        if packet.type == .clipboardUpdate && packet.sequenceNumber == .max { return }
 
-        // Any legitimate client packet counts as remote user presence. This
-        // must happen before the auth gate: on a lid-closed, network-woken
-        // host the very first packets (authRequest, pre-auth heartbeats)
-        // can arrive during DarkWake. Request graphics availability as early
-        // as possible; system power policy still decides whether to grant it.
-        // Rate-limited inside.
-        declareRemoteUserActivity()
-
-        // Update client endpoint if not already set
-        if clientEndpoint == nil {
-            clientEndpoint = endpoint
-            logger.info("LocalCast: Client connected from \(String(describing: endpoint))")
-            lcDebug("🔌 HostSession: Client connected from \(endpoint)")
-        } else if wasAuthenticated, authState == .authenticated,
-                  let active = clientEndpoint,
-                  String(describing: active) != String(describing: endpoint) {
-            // A packet decrypted under the session key from a new address is
-            // the real viewer whose socket moved (its outgoing UDP connection
-            // failed and was re-created on a fresh ephemeral port). Follow it;
-            // clientDidConnect no longer does this for keyed hosts because a
-            // bare datagram proves nothing.
-            logger.info("🔐 Authenticated viewer moved to \(String(describing: endpoint)) — following")
-            setActiveClient(endpoint: endpoint, connection: nil)
-            forceInitialKeyframes()
-        } else if hostPassword == nil, let active = clientEndpoint,
-                  String(describing: active) != String(describing: endpoint) {
-            // Keyless sessions have no cryptographic gate, so the source
-            // address is the only tie to the viewer. Input, control and
-            // clipboard packets from any other endpoint are dropped before
-            // they can count as viewer activity; heartbeats still get a pong
-            // so a second viewer can tell the host is reachable but busy.
-            if packet.type == .heartbeat { sendPong(for: packet, to: endpoint) }
+        switch mode {
+        case .pairing:
+            switch packet.type {
+            case .authRequest: handleAuthRequest(payload: packet.payload, from: endpoint)
+            case .authComplete: handleAuthComplete(payload: packet.payload, from: endpoint)
+            case .heartbeat: sendPong(for: packet, to: endpoint)
+            default: break
+            }
             return
+        case .viewOnly:
+            guard admitViewOnly(packet, from: endpoint) else { return }
+            lastClientPacketAt = Date()
+        case .authenticated:
+            // Reject duplicates before they can redirect video, extend the
+            // idle timer, acquire power assertions, or act on the remote Mac.
+            guard sessionStateLock.withLock({
+                guard _authState == .authenticated, _clientEndpoint != nil,
+                      replayWindow.admit(packet) else { return false }
+                _lastClientPacketAt = Date()
+                return true
+            }) else { return }
+            if clientEndpoint != endpoint {
+                setActiveClient(endpoint: endpoint, connection: nil)
+                forceInitialKeyframes()
+            }
+            if packet.type != .disconnect { declareRemoteUserActivity() }
         }
-        lastClientPacketAt = Date()
         if isCapturePaused, packet.type != .disconnect {
             if packet.type == .heartbeat { sendPong(for: packet, to: endpoint) }
             return
@@ -1777,51 +1765,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             beginCaptureForClient()
         }
 
-        // --- Auth gate ---
-        // While waiting for auth, only auth packets are allowed through.
-        if authState == .waitingForAuth {
-            switch packet.type {
-            case .authRequest:
-                handleAuthRequest(payload: packet.payload, from: endpoint)
-                return
-            case .authComplete:
-                handleAuthComplete(payload: packet.payload, from: endpoint)
-                return
-            case .heartbeat:
-                // Answer heartbeats even before authentication so the client
-                // knows the host is reachable. Without this, an auth-required
-                // host looks identical to an unreachable/firewalled one and the
-                // client shows a misleading "no response from host" when it
-                // really just needs to authenticate. No video is sent until
-                // auth completes (the encoder delegate still gates on authState).
-                sendPong(for: packet, to: endpoint)
-                return
-            default:
-                // Drop all other non-auth packets until authenticated
-                return
-            }
-        }
-
-        // Post-auth re-auth: for keyed sessions this path is unreachable, since
-        // the transport drops plaintext packets once a key is installed. A new
-        // client can authenticate only after resetAuthForNewClient re-arms the
-        // handshake (idle timeout or session stop). Kept for keyless sessions
-        // and as the dispatch point once re-arming has cleared the key.
-        if packet.type == .authRequest {
-            handleAuthRequest(payload: packet.payload, from: endpoint)
-            return
-        }
-        if packet.type == .authComplete {
-            handleAuthComplete(payload: packet.payload, from: endpoint)
-            return
-        }
-
         switch packet.type {
         case .inputEvent:
             receivedInputCount += 1
-
-            // Drop redundant (reliability) copies so a click/key fires once.
-            guard markInputSeqSeen(packet.sequenceNumber) else { return }
 
             // Rate limit check
             if let limiter = inputRateLimiter, !limiter.shouldAllow() {
@@ -1842,7 +1788,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                 }
 
                 if isSignificant {
-                    lcDebug("[INPUT-DIAG] 📥 RECEIVED input #\(receivedInputCount) from \(endpoint): \(input)")
+                    lcDebug("[INPUT-DIAG] 📥 RECEIVED input #\(receivedInputCount) from \(endpoint)")
                     lcDebug("[INPUT-DIAG]    isLoopback=\(isLoopbackConnection), hasAccessibility=\(inputInjector.hasAccessibilityPermission)")
                 }
 
@@ -1869,19 +1815,23 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             lcDebug("🔑 HostSession: Received keyframe request")
             encoder.forceKeyFrame()
             pendingFullRefresh = true  // region-aware: send a full frame to heal
-            noteClientLossSignal()
+            if mode == .authenticated { noteClientLossSignal() }
 
         case .appListRequest:
             // Client wants to know what apps are available to stream
             lcDebug("📋 HostSession: Received app list request from client")
+            guard let key = sessionKey else { return }
             Task {
+                guard self.sessionKey == key, self.isRunning else { return }
                 await handleAppListRequest(replyTo: endpoint)
             }
 
         case .streamAppRequest:
             // Client wants to stream a specific app/window
             lcDebug("🎬 HostSession: Received stream request from client")
+            guard let key = sessionKey else { return }
             Task {
+                guard self.sessionKey == key, self.isRunning else { return }
                 await handleStreamRequest(payload: packet.payload, replyTo: endpoint)
             }
 
@@ -1897,14 +1847,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         case .restoreAppsRequest:
             handleRestoreAppsRequest()
 
+        case .requestH264:
+            guard packet.payload.isEmpty else { return }
+            requestH264Fallback()
+
         case .qualityUpdate:
             handleQualityUpdate(payload: packet.payload)
 
         case .clipboardUpdate:
-            guard packet.payload.count <= LocalCastConfiguration.clipboardInlinePacketCap,
+            guard let key = sessionKey, packet.payload.count <= LocalCastConfiguration.clipboardInlinePacketCap,
                   let payload = try? JSONDecoder().decode(ClipboardUpdatePayload.self, from: packet.payload) else { return }
             DispatchQueue.main.async { [weak self] in
-                self?.clipboardEngine?.handleRemoteUpdate(payload)
+                guard let self, self.isRunning, self.sessionKey == key, self.hasActiveClient else { return }
+                self.clipboardEngine?.handleRemoteUpdate(payload)
             }
 
         case .stats:

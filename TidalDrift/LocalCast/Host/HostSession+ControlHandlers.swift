@@ -18,97 +18,51 @@ extension HostSession {
     /// reset a new client's authRequest could never be processed.
     func resetAuthForNewClient() {
         guard hostPassword != nil else { return }
-        sessionKey = SessionCrypto.generateSessionKey()
-        transport.sessionKey = nil
-        clientNonce = nil
-        hostNonce = nil
         authState = .waitingForAuth
+        pairing = nil
+        transport.sessionKey = nil
         logger.info("🔐 Auth re-armed, waiting for new client")
     }
 
-    /// Handle authRequest from client: generate hostNonce, derive pairingKey, encrypt sessionKey, reply with authChallenge.
     func handleAuthRequest(payload: Data, from endpoint: NWEndpoint) {
-        guard let (nonce, version) = SessionCrypto.parseAuthRequest(payload) else {
-            logger.warning("🔐 authRequest: unrecognized payload (\(payload.count) bytes)")
-            return
+        guard let password = hostPassword, authState == .waitingForAuth,
+              let (nonce, _) = SessionCrypto.parseAuthRequest(payload),
+              authAttemptsAllowed(), authRequestLimiter.shouldAllow() else { return }
+        let challenge: HostPairing
+        if let active = pairing, active.isCurrent(for: endpoint), active.clientNonce == nonce {
+            challenge = active
+        } else {
+            guard let fresh = HostPairing(request: payload, password: password, from: endpoint),
+                  isRunning, authState == .waitingForAuth else { return }
+            pairing = fresh
+            challenge = fresh
         }
-        guard let password = hostPassword, let sessionKey = sessionKey else {
-            logger.warning("🔐 authRequest received but no password/session key (auth disabled?)")
-            return
-        }
-        guard authAttemptsAllowed() else {
-            logger.warning("🔐 authRequest ignored: too many failed attempts, cooling down")
-            return
-        }
-        guard authRequestLimiter.shouldAllow() else {
-            logger.warning("🔐 authRequest ignored: rate limit")
-            return
-        }
-
-        // Store client nonce
-        clientNonce = nonce
-
-        // Generate our nonce
-        let hNonce = SessionCrypto.generateNonce()
-        hostNonce = hNonce
-
-        // Derive pairing key from password + nonces
-        let pairingKey = SessionCrypto.derivePairingKey(password: password, clientNonce: nonce, hostNonce: hNonce, version: version)
-
-        // Encrypt the real session key with the pairing key
-        let sessionKeyData = SessionCrypto.exportKey(sessionKey)
-        guard let encryptedSessionKey = SessionCrypto.encrypt(sessionKeyData, using: pairingKey) else {
-            logger.error("🔐 Failed to encrypt session key for authChallenge")
-            return
-        }
-
-        // Build challenge payload: hostNonce (32) + encryptedSessionKey
-        var challengePayload = Data()
-        challengePayload.append(hNonce)
-        challengePayload.append(encryptedSessionKey)
-
-        let challenge = LocalCastPacket(
-            type: .authChallenge,
-            sequenceNumber: 0,
-            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
-            payload: challengePayload
-        )
-        transport.send(packet: challenge, to: endpoint)
-        logger.info("🔐 Sent authChallenge to client (\(challengePayload.count) bytes, pairing v\(version.rawValue))")
-
-        // authChallenge is a single plaintext datagram with no retransmit
-        // layer; if it is lost the client re-sends authRequest, but resending
-        // the challenge proactively converges faster. Stop once the handshake
-        // completes or a newer authRequest replaced the nonces.
+        let packet = LocalCastPacket(type: .authChallenge, sequenceNumber: 0,
+                                     timestamp: Date().timeIntervalSince1970, payload: challenge.payload)
+        transport.send(packet: packet, to: endpoint)
         for delay in [0.4, 1.0] {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.isRunning,
-                      self.authState == .waitingForAuth,
-                      self.hostNonce == hNonce else { return }
-                self.transport.send(packet: challenge, to: endpoint)
-                self.logger.info("🔐 Resent authChallenge (+\(delay)s)")
+                guard let self, self.isRunning, self.authState == .waitingForAuth,
+                      self.pairing?.key == challenge.key else { return }
+                self.transport.send(packet: packet, to: endpoint)
             }
         }
     }
 
-    /// Handle authComplete from client: verify proof, activate encryption, send authSuccess.
     func handleAuthComplete(payload: Data, from endpoint: NWEndpoint) {
-        guard let sessionKey = sessionKey else { return }
-        guard authAttemptsAllowed() else { return }
-
-        // The client sends AES-GCM(sessionKey, "AUTH-OK") as proof it derived the correct key.
-        guard let proof = SessionCrypto.decrypt(payload, using: sessionKey),
-              String(data: proof, encoding: .utf8) == "AUTH-OK" else {
-            logger.warning("🔐 authComplete: proof rejected — wrong password?")
+        guard isRunning, authState == .waitingForAuth, authAttemptsAllowed(),
+              let challenge = pairing, challenge.isCurrent(for: endpoint) else { return }
+        guard challenge.verifies(payload) else {
             noteAuthFailure()
             return
         }
-
-        // Auth succeeded — enable encryption on the transport
         resetAuthFailures()
+        pairing = nil
+        transport.sessionKey = challenge.key
+        setActiveClient(endpoint: endpoint, connection: nil)
         authState = .authenticated
-        transport.sessionKey = sessionKey
-        logger.info("🔐 ✅ Client authenticated — encryption enabled")
+        declareRemoteUserActivity()
+        logger.info("🔐 Client authenticated, encryption enabled")
 
         // Send authSuccess (encrypted with session key now that transport has the key)
         let successPacket = LocalCastPacket(
@@ -128,15 +82,12 @@ extension HostSession {
         // of times; the client ignores duplicates.
         for delay in [0.4, 1.2] {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.isRunning, self.authState == .authenticated else { return }
+                guard let self, self.isRunning, self.authState == .authenticated,
+                      self.sessionKey == challenge.key else { return }
                 self.transport.send(packet: successPacket, to: endpoint)
             }
         }
 
-        // The just-authenticated client becomes the active viewer (takeover).
-        // Route by endpoint (connection: nil) so video can't go to a stale
-        // previous client's connection.
-        setActiveClient(endpoint: endpoint, connection: nil)
         beginCaptureForClient()
         forceInitialKeyframes()
         startClipboardSyncIfEligible()

@@ -7,6 +7,11 @@ final class ClipboardActionTests: XCTestCase {
     private let command = CGEventFlags.maskCommand.rawValue
 
     @MainActor
+    func test_missingSystemPasteboardDisablesSync() {
+        XCTAssertNil(ClipboardSyncEngine(systemPasteboard: nil))
+    }
+
+    @MainActor
     private func pastePayload(_ text: String, bulk: ClipboardBulkOffer? = nil) -> ClipboardUpdatePayload {
         ClipboardUpdatePayload(updateId: UUID(), kind: .text, text: bulk == nil ? text : nil,
             rtf: nil, png: nil, bulk: bulk,
@@ -15,8 +20,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_explicitPasteIncludesPreconnectionCopyWithoutAutomaticDisclosure() throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("copied before connection", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         var sent: [ClipboardUpdatePayload] = []
@@ -33,9 +37,8 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_explicitPasteNeverExposesConcealedContent() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        board.declareTypes([.string, NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")], owner: nil)
+        let board = MemoryClipboard()
+        board.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
         board.setString("private", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.sendUpdate = { _ in XCTFail("Private clipboard content must not be sent") }
@@ -46,8 +49,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_folderCopyDoesNotPasteFinderFilenameText() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.writeObjects([FileManager.default.temporaryDirectory as NSURL])
         board.setString("folder name", forType: .string)
         XCTAssertNil(ClipboardPasteboard.capture(from: board))
@@ -55,8 +57,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_duplicatePasteReplaysReceiptWithoutPastingTwiceButNewGesturePastesAgain() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         var pastes = 0
         var results: [ClipboardActionResult] = []
@@ -74,15 +75,14 @@ final class ClipboardActionTests: XCTestCase {
         XCTAssertEqual(pastes, 1)
         XCTAssertEqual(results.count, 2)
         XCTAssertTrue(results.allSatisfy(\.success))
-        XCTAssertEqual(results[0].updateId, results[1].updateId)
+        XCTAssertEqual(results.first?.updateId, results.last?.updateId)
         engine.handleRemoteUpdate(pastePayload("ready first"))
         XCTAssertEqual(pastes, 2, "The content digest must not swallow an intentional repeated paste")
     }
 
     @MainActor
     func test_bulkPasteWaitsForVerifiedClipboardBeforeInjectingKey() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("old clipboard", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
@@ -109,8 +109,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_bulkPasteFailureReportsFailureAndNeverPastesOldContent() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("old clipboard", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
@@ -134,8 +133,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_peerClipboardMarkerStopsMatchingAsSoonAsLocalUserCopies() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.start()
         defer { engine.stop() }
@@ -150,8 +148,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_targetResolutionFailureReportsFailureWithoutFetchingOrChangingClipboard() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("keep", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
@@ -172,8 +169,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_targetedDropResolvesBeforeDownloadAndLeavesClipboardAlone() async {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("keep clipboard", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
@@ -235,8 +231,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_unseenOlderRevisionCannotReplaceNewerClipboardOrCancelPaste() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         var pasted: [String] = []
         engine.performPaste = { _ in pasted.append(board.string(forType: .string) ?? "") }
@@ -263,8 +258,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_retiredSenderEpochCannotReviveOldClipboard() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.start()
         defer { engine.stop() }
@@ -293,8 +287,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_delayedOlderAnnouncementCannotCancelNewerBulkPaste() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
         var finish: ((Result<ClipboardBulkReceived, Error>) -> Void)?
@@ -326,8 +319,7 @@ final class ClipboardActionTests: XCTestCase {
 
     @MainActor
     func test_outboundCopiesShareAnEpochAndIncreaseRevision() throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("first", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         var sent: [ClipboardUpdatePayload] = []
@@ -339,20 +331,20 @@ final class ClipboardActionTests: XCTestCase {
         board.setString("second", forType: .string)
         XCTAssertTrue(engine.sendPaste(modifiers: command))
         XCTAssertEqual(sent.map(\.revision), [1, 2])
-        XCTAssertNotNil(sent[0].senderID)
-        XCTAssertEqual(sent[0].senderID, sent[1].senderID)
-        var partial = sent[0]
+        let first = try XCTUnwrap(sent.first)
+        let senderID = try XCTUnwrap(first.senderID)
+        XCTAssertEqual(senderID, sent.last?.senderID)
+        var partial = first
         partial.senderID = nil
         XCTAssertFalse(ClipboardSyncEngine.isValid(partial))
-        partial.senderID = sent[0].senderID
+        partial.senderID = senderID
         partial.revision = 0
         XCTAssertFalse(ClipboardSyncEngine.isValid(partial))
     }
 
     @MainActor
     func test_bulkPasteCancelsBeforeClipboardMutationWhenTargetChanges() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("keep", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         engine.isBulkSyncAllowed = { true }
@@ -424,15 +416,14 @@ final class ClipboardActionTests: XCTestCase {
             hasSessionKey: true, isAuthenticating: false, isRecovering: true))
         XCTAssertTrue(ClientSession.clipboardTransportReady(requiresAuthentication: true,
             hasSessionKey: true, isAuthenticating: false, isRecovering: false))
-        XCTAssertTrue(ClientSession.clipboardTransportReady(requiresAuthentication: false,
+        XCTAssertFalse(ClientSession.clipboardTransportReady(requiresAuthentication: false,
             hasSessionKey: false, isAuthenticating: false, isRecovering: false),
-            "Sessions explicitly configured without authentication retain inline clipboard support")
+            "Unauthenticated sessions are view-only")
     }
 
     @MainActor
     func test_stoppedClipboardEpochDoesNotRetryOldPasteAfterRestart() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let board = MemoryClipboard()
         board.setString("old action", forType: .string)
         let engine = ClipboardSyncEngine(pasteboard: board, isSyncEnabled: { true })
         var sent: [ClipboardUpdatePayload] = []

@@ -11,6 +11,7 @@ final class TidalTransferInbox: ObservableObject {
         let peer: String
         let count: Int
         let bytes: Int64
+        let code: String
     }
     @Published var enabled = false {
         didSet {
@@ -52,8 +53,8 @@ final class TidalTransferInbox: ObservableObject {
             do {
                 let updates = TidalTransferByteUpdates()
                 let url = try await withTaskCancellationHandler {
-                    try await channel.receive(authorize: { count, bytes in
-                        await self.approve(.init(id: id, peer: peer, count: count, bytes: bytes))
+                    try await channel.receive(authorize: { count, bytes, code in
+                        await self.approve(.init(id: id, peer: peer, count: count, bytes: bytes, code: code))
                     }, progress: { bytes, total in
                         guard updates.shouldReport() else { return }
                         Task { @MainActor in
@@ -64,7 +65,6 @@ final class TidalTransferInbox: ObservableObject {
                 } onCancel: { channel.cancel() }
                 status = "Saved to \(url.path)"
             } catch {
-                if !Task.isCancelled { try? await channel.reply(.failed) }
                 status = Task.isCancelled ? "Receiving stopped." : error.localizedDescription
             }
         }
@@ -72,17 +72,23 @@ final class TidalTransferInbox: ObservableObject {
 
     private func approve(_ incoming: Offer) async -> URL? {
         guard enabled, !Task.isCancelled, activeID == incoming.id else { return nil }
-        let approved = await withCheckedContinuation { continuation in
-            decision = continuation
-            offer = incoming
-            status = nil
-            offerExpiry = Task {
-                do { try await Task.sleep(for: .seconds(75)) } catch { return }
+        let approved = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                decision = continuation
+                offer = incoming
+                status = nil
+                offerExpiry = Task {
+                    do { try await Task.sleep(for: .seconds(75)) } catch { return }
+                    if self.offer?.id == incoming.id { self.respond(accept: false) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
                 if self.offer?.id == incoming.id { self.respond(accept: false) }
             }
         }
         guard approved, enabled, !Task.isCancelled else { return nil }
-        status = "Receiving from \(incoming.peer)…"
+        status = "Waiting for the sender · \(incoming.code)"
         return destination()
     }
 

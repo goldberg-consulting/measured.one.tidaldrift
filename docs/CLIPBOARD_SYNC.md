@@ -10,7 +10,7 @@ Connect with [LocalCast](LOCALCAST.md), then make a new copy for automatic synch
 
 Install the updated build on **both Macs** for synchronized viewer Paste and file drops at a remote destination. An older host cannot perform these actions; the viewer requests an upgrade or refuses the unsupported drop.
 
-For files and large content, use a password-protected session. With authentication disabled, only small inline content can sync; it travels without session encryption.
+All clipboard content requires password authentication. Both Macs need a build supporting v2 pairing. A view-only session with authentication disabled cannot sync even small text or images.
 
 ## What you can copy
 
@@ -65,7 +65,7 @@ Received files are staged in temporary storage. Successful ordinary file promise
 ## If a paste does not work
 
 1. Confirm both Macs have the updated build, LocalCast is connected, Clipboard Sync is enabled, and Remote Control is active in the viewer. For automatic sync outside the viewer, make a fresh copy after connecting.
-2. For files or large content, confirm the session uses the host password and that TCP **5906** can reach the host.
+2. Confirm that the session is authenticated with the host password. For files or large content, also check that TCP **5906** can reach the host.
 3. Try one small regular file. For background sync, use a receiving app that supports file promises. For a viewer drop, use an open Finder folder and grant host Accessibility. Check the original still exists.
 4. Wait for the transfer before copying something else. New copies cancel older offers.
 5. Read the viewer's result. After an unconfirmed action, inspect the remote destination before retrying; the operation may have completed while its acknowledgment was lost. For a missing automatic text/image update, copy again.
@@ -127,6 +127,6 @@ Before shipping clipboard changes, run these checks on two Macs with the same bu
 5. Cover a streamed Finder window with another Finder window on the host before dropping: the drop must fail without saving into the covering window. During a slowed accepted drop, focus another Finder window: delivery must retain the original folder. Move or replace that destination during transfer and check the failure. During a slowed Paste, change the host app, window, or focused field: no Paste command should reach the new focus.
 6. Copy B while A downloads, disable sync, disconnect, and force reauthentication in separate runs. Confirm obsolete content cannot replace B or dispatch a delayed Paste after recovery. Inspect the destination for any files saved before a drop failed; partial results must match the receipt.
 7. Drop or delay announcements and receipts. A retry with the same action ID must not duplicate delivery or Paste; after an unconfirmed result, inspect the destination before manually retrying. Check exactly-at-limit and over-limit content, 64 and 65 files, unreadable sources, and changed source sizes.
-8. Use an older host, authentication disabled, and a loopback session. Confirm unsupported Paste/drop actions are rejected or identify the required upgrade, files cannot transfer without a password, and loopback sync stays disabled. Test text/image drops separately: they offer clipboard content and do not insert it automatically.
+8. Use an older host, authentication disabled, and a loopback session. Confirm unsupported Paste/drop actions are rejected or identify the required upgrade, no clipboard content passes without authentication, and loopback sync stays disabled. Test text/image drops separately: they offer clipboard content and do not insert it automatically.
 
 [LocalCast guide](LOCALCAST.md) · [Documentation index](README.md)

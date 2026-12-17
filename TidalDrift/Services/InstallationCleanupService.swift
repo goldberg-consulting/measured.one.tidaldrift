@@ -37,7 +37,8 @@ class InstallationCleanupService {
                 // Match TidalDrift*.app patterns
                 if name.hasPrefix("TidalDrift") && name.hasSuffix(".app") {
                     // Don't include the currently running app
-                    if item.path != currentAppPath {
+                    if item.path != currentAppPath,
+                       Bundle(url: item)?.bundleIdentifier == AppIdentity.bundleID {
                         installations.append(item)
                     }
                 }

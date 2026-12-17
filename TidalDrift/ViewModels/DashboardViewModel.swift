@@ -117,7 +117,11 @@ class DashboardViewModel: ObservableObject {
                 }
             case .localCast:
                 let viewer = try await LocalCastService.shared.connect(to: device)
-                await MainActor.run { viewer.showWindow(nil) }
+                await MainActor.run {
+                    viewer.showWindow(nil)
+                    isConnecting = false
+                }
+                return
             }
 
             let record = ConnectionRecord(
@@ -132,6 +136,8 @@ class DashboardViewModel: ObservableObject {
                 AppState.shared.addConnectionRecord(record)
                 isConnecting = false
             }
+        } catch is CancellationError {
+            await MainActor.run { isConnecting = false }
         } catch {
             await MainActor.run {
                 connectionError = error.localizedDescription

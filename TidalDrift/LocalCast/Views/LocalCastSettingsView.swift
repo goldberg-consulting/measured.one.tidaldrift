@@ -18,7 +18,7 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastTransportProfile") var transportProfile: LocalCastConfiguration.TransportProfile = .auto
     @AppStorage("localCastThermalThrottle") var thermalThrottle = true
     
-    @State private var hostPassword = ""
+    @State private var passwordSaved = false
     
     @StateObject private var permissions = LocalCastPermissions()
     @ObservedObject private var service = LocalCastService.shared
@@ -47,7 +47,8 @@ struct LocalCastSettingsView: View {
                         set: { newValue in
                             Task {
                                 if newValue {
-                                    do { try await service.startHosting() }
+                                    do { try await service.startHostingInteractively() }
+                                    catch is CancellationError { return }
                                     catch { service.hostingError = error.localizedDescription }
                                 } else {
                                     service.stopHosting()
@@ -196,25 +197,40 @@ struct LocalCastSettingsView: View {
                         .foregroundColor(.secondary)
                     
                     Toggle("Require authentication", isOn: $requireAuth)
-                        .help("When enabled, a host password is required before hosting can start. Security changes apply after stopping and starting hosting.")
-                    
+                        .disabled(service.isHosting || service.isStartingHosting)
+                        .help("Stop hosting to change authentication or set a new password.")
+
                     if requireAuth {
                         HStack {
-                            Text("Host password")
-                            Spacer()
-                            SecureField("Set a password", text: $hostPassword)
-                                .frame(width: 160)
-                                .textFieldStyle(.roundedBorder)
+                            Button("Set Host Password…") {
+                                do {
+                                    try service.setHostPassword()
+                                    passwordSaved = true
+                                } catch is CancellationError {
+                                    return
+                                } catch {
+                                    passwordSaved = false
+                                    service.hostingError = error.localizedDescription
+                                }
+                            }
+                            .disabled(service.isHosting || service.isStartingHosting)
+                            if passwordSaved {
+                                Label("Saved in Keychain", systemImage: "checkmark.circle.fill")
+                                    .foregroundColor(.green)
+                                    .font(.caption)
+                            }
                         }
-                        .help("Clients use this password (or their saved device credentials) to connect. Enter this host password when connecting from the viewer. Changes apply after stopping and starting hosting.")
-                        
-                        if hostPassword.isEmpty {
-                            Text("Set a password above to enable encrypted connections.")
-                                .font(.caption)
-                                .foregroundColor(.orange)
-                        }
+                        Text(service.isHosting
+                             ? "Stop hosting before changing the password."
+                             : "Use a separate password for Metal Streaming. Viewers can save it in their own Keychain.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("Anyone on this network can view this Mac without encryption. Input, clipboard, app controls and remote quality changes are disabled.")
+                            .font(.caption)
+                            .foregroundColor(.orange)
                     }
-                    
+
                     Picker("Input rate limit", selection: $inputRateLimit) {
                         Text("60 / sec").tag(60)
                         Text("120 / sec (default)").tag(120)
@@ -223,8 +239,9 @@ struct LocalCastSettingsView: View {
                         Text("Unlimited").tag(0)
                     }
                     .help("Maximum input events per second from the client. Applies after stopping and starting hosting.")
-                    
-                    Text("Authentication encrypts all traffic with AES-256-GCM. Clients can connect using their saved device credentials or by entering the host password. Rate limiting protects against input flooding.")
+                    .disabled(!requireAuth)
+
+                    Text("Authenticated sessions encrypt Metal Streaming traffic with AES-256-GCM.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -277,10 +294,6 @@ struct LocalCastSettingsView: View {
         }
         .task {
             await permissions.checkPermissions()
-            hostPassword = LocalCastPasswordStore.load() ?? ""
-        }
-        .onChange(of: hostPassword) { newValue in
-            LocalCastPasswordStore.save(newValue)
         }
         .onChange(of: adaptiveQuality) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: forwardErrorCorrection) { _ in service.applyLiveResilienceSettingsFromDefaults() }
