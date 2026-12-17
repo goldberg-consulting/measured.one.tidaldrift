@@ -330,12 +330,10 @@ struct TrustedNetworkControls: View {
             ForEach(trust.saved, id: \.self) { network in
                 TrustedNetworkRow(network: network)
             }
-            ForEach(trust.inventory.home, id: \.interface) { link in
-                if !trust.saved.contains(where: { $0.matches(link.network) }),
-                   trust.inventory.home.first(where: { $0.network == link.network }) == link {
-                    Button("Trust this LAN · \(link.network.gateway) · \(link.network.mac)") {
-                        trust.save(link.network)
-                    }
+            ForEach(trust.inventory.networks) { lan in
+                if !trust.saved.contains(where: { $0.matches(lan.network) }) {
+                    Button("Trust \(lan.title) · \(lan.network.mac)") { trust.trust(lan) }
+                        .disabled(trust.checking)
                 }
             }
             if trust.inventory.home.isEmpty && trust.active == nil {
@@ -350,11 +348,28 @@ private struct TrustedNetworkRow: View {
     let network: TrustedNetwork
     @ObservedObject private var trust = TrustedNetworks.shared
     @State private var range = ""
+    @State private var label = ""
+    @State private var renaming = false
     var body: some View {
         VStack(alignment: .leading) {
             HStack {
-                Text("\(network.displayName) · \(network.mac)").monospacedDigit()
-                    .help(network.gateway)
+                if renaming {
+                    TextField("Network name", text: $label)
+                    Button("Save") {
+                        var edited = network
+                        edited.name = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+                        trust.save(edited)
+                        renaming = false
+                    }
+                    Button("Cancel") { renaming = false }
+                } else {
+                    Text("\(network.displayName) · \(network.mac)").monospacedDigit()
+                        .help(network.gateway)
+                    Button("Rename") {
+                        label = network.name ?? ""
+                        renaming = true
+                    }
+                }
                 Button("Forget", role: .destructive) { trust.save(network, remove: true) }
             }
             HStack {

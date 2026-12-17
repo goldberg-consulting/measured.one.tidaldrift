@@ -77,4 +77,48 @@ final class TrustedNetworksTests: XCTestCase {
         saved.save(profile, remove: true)
         XCTAssertTrue(reload().saved.isEmpty)
     }
+
+    func testSharedGatewayCombinesEthernetAndMultipleWiFiNames() throws {
+        let lan = TrustedNetwork(gateway: home.gateway, mac: home.mac, mask: home.mask)
+        var state = NetworkInventory()
+        state.home = ["en15", "en0", "en2", "en3"].map {
+            MetalRoute(network: lan, source: "192.168.1.20", interface: $0)
+        }
+        state.wifiInterfaces = ["en0", "en2", "en3"]
+        state.ssids = ["en0": "Studio", "en2": "Office", "en3": "Studio"]
+        XCTAssertEqual(state.networks.count, 1)
+        let choice = try XCTUnwrap(state.networks.first)
+        XCTAssertEqual(choice.names, ["Studio", "Office"])
+        XCTAssertEqual(choice.media, "Wi-Fi + Ethernet")
+        let profile = try XCTUnwrap(state.profileForTrust(choice, saved: []))
+        XCTAssertEqual(profile.name, "Studio")
+        XCTAssertNil(state.profileForTrust(choice, saved: [profile]))
+        XCTAssertEqual(state.select([profile])?.interface, "en15")
+    }
+
+    func testRepeatedSSIDCannotGrantTrustToAnotherGateway() throws {
+        let other = TrustedNetwork(gateway: home.gateway, mac: "02:aa:bb:cc:dd:ee", mask: home.mask)
+        var state = NetworkInventory()
+        state.wifiInterfaces = ["en0", "en1"]
+        state.ssids = ["en0": "Studio", "en1": "Studio"]
+        state.home = [.init(network: home, source: "192.168.1.20", interface: "en0"),
+                      .init(network: other, source: "192.168.1.21", interface: "en1")]
+        XCTAssertEqual(state.networks.count, 2)
+        let choice = try XCTUnwrap(state.networks.first)
+        state.home.removeFirst()
+        XCTAssertNil(state.profileForTrust(choice, saved: []))
+        XCTAssertNil(state.select([choice.profile]))
+    }
+
+    func testHiddenSSIDAndWiredFallback() throws {
+        var state = NetworkInventory()
+        state.home = [.init(network: home, source: "192.168.1.20", interface: "en0")]
+        XCTAssertEqual(state.networks.first?.title, "Ethernet · 192.168.1.1")
+        state.wifiInterfaces = ["en0"]
+        let hidden = try XCTUnwrap(state.networks.first)
+        XCTAssertEqual(hidden.title, "Wi-Fi · 192.168.1.1")
+        XCTAssertNil(hidden.profile.name)
+        state.ssids = ["en0": "Studio"]
+        XCTAssertNil(state.profileForTrust(hidden, saved: []))
+    }
 }
