@@ -17,13 +17,15 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
 <key>CFBundleShortVersionString</key>
-	<string>1.11.0</string>
+	<string>1.11.1</string>
 	<key>CFBundleVersion</key>
-	<string>11100</string>
+	<string>11101</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSLocationUsageDescription</key><string>TidalDrift uses this permission to display connected Wi-Fi names in Trusted Networks.</string>
+    <key>NSLocationWhenInUseUsageDescription</key><string>TidalDrift uses this permission to display connected Wi-Fi names in Trusted Networks.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>TidalDrift needs to discover other Macs on your local network for screen sharing and file sharing.</string>
     <key>NSBonjourServices</key>

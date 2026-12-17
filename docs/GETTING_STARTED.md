@@ -65,7 +65,7 @@ Linux VNC servers can use a separate VNC password. Follow the [Raspberry Pi guid
 
 LocalCast opens TidalDrift’s own streaming viewer. The **host** shares its display or app; the **viewer** connects to it.
 
-1. On both Macs, open **Settings → Security** at home and choose **Trust this LAN**. On the host, click **Set Host Password…**.
+1. On both Macs, open **Settings → Security** at home and choose **Trust** next to your network. On the host, click **Set Host Password…**.
 2. Grant Screen Recording, then enable **Host this Mac**. You can also control hosting with **Metal Streaming Host** in the menu bar.
 3. On the viewer, click **Start Cast**, the purple lightning bolt on the host’s device row.
 4. Enter the Metal Streaming password. Select **Remember in Keychain** if desired and click **Connect**.

@@ -1,6 +1,8 @@
 import Foundation
 import Network
 import Combine
+import CoreWLAN
+import CoreLocation
 
 struct TrustedNetwork: Codable, Equatable, Hashable {
     let gateway: String
@@ -53,10 +55,62 @@ struct MetalRoute: Equatable {
     }
 }
 
+/// Group only identical gateway fingerprints. Names never grant access.
+struct DetectedLAN: Identifiable, Equatable {
+    let network: TrustedNetwork
+    var names: [String] = []
+    var wifi = false
+    var ethernet = false
+    var id: TrustedNetwork { network }
+
+    var media: String {
+        [wifi ? "Wi-Fi" : nil, ethernet ? "Ethernet" : nil].compactMap { $0 }.joined(separator: " + ")
+    }
+
+    var title: String {
+        names.isEmpty ? "\(media) · \(network.gateway)" : names.joined(separator: " / ")
+    }
+
+    var profile: TrustedNetwork {
+        var value = network
+        value.name = names.first
+        return value
+    }
+}
+
 struct NetworkInventory: Equatable {
+    var wifiInterfaces: Set<String> = []
+    var ssids: [String: String] = [:]
+
+    var networks: [DetectedLAN] {
+        var groups: [DetectedLAN] = []
+        for link in home {
+            if !groups.contains(where: { $0.network.matches(link.network) }) {
+                groups.append(DetectedLAN(network: link.network))
+            }
+            guard let i = groups.firstIndex(where: { $0.network.matches(link.network) }) else { continue }
+            if wifiInterfaces.contains(link.interface) {
+                groups[i].wifi = true
+                guard let raw = ssids[link.interface] else { continue }
+                let name = raw.components(separatedBy: .controlCharacters).joined()
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty && !groups[i].names.contains(name) { groups[i].names.append(name) }
+            } else {
+                groups[i].ethernet = true
+            }
+        }
+        return groups
+    }
+
     var home: [MetalRoute] = []
     var tunnels: [String: String] = [:]
     var routes: [String: String] = [:]
+
+    func profileForTrust(_ selection: DetectedLAN, saved: [TrustedNetwork]) -> TrustedNetwork? {
+        guard networks.contains(selection),
+              !saved.contains(where: { $0.matches(selection.network) }) else { return nil }
+        return selection.profile
+    }
 
     func select(_ saved: [TrustedNetwork]) -> MetalRoute? {
         for link in home {
@@ -97,6 +151,11 @@ struct NetworkInventory: Equatable {
             guard let link = addresses[name], link.contains(ip) else { continue }
             let network = TrustedNetwork(gateway: ip, mac: mac, mask: link.mask, vpn: nil)
             result.home.append(.init(network: network, source: link.address, interface: name))
+        }
+        for wifi in CWWiFiClient.shared().interfaces() ?? [] {
+            guard let name = wifi.interfaceName, addresses[name] != nil else { continue }
+            result.wifiInterfaces.insert(name)
+            result.ssids[name] = wifi.ssid()
         }
         result.tunnels = addresses.filter { $0.key.hasPrefix("utun") }.mapValues(\.address)
         for network in saved where network.vpn != nil && !result.tunnels.isEmpty {
@@ -157,6 +216,16 @@ final class TrustedNetworks: ObservableObject {
         if monitorChanges { Task { await refresh() } }
     }
 
+    func trust(_ selected: DetectedLAN) {
+        guard !checking else { return }
+        checking = true
+        Task {
+            await refresh()
+            guard let profile = inventory.profileForTrust(selected, saved: saved) else { return }
+            save(profile)
+        }
+    }
+
     func refreshForMenu() {
         checking = true
         Task { await refresh() }
@@ -195,6 +264,30 @@ final class TrustedNetworks: ObservableObject {
                 }
                 polling = nil
             }
+        }
+    }
+}
+
+/// Request permission only on a direct click. No location updates are started.
+@MainActor
+final class WiFiNamePermission: NSObject, CLLocationManagerDelegate, ObservableObject {
+    private let manager = CLLocationManager()
+    @Published private(set) var denied = false
+
+    override init() {
+        super.init()
+        manager.delegate = self
+    }
+
+    func request() {
+        manager.requestWhenInUseAuthorization()
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor in
+            let status = self.manager.authorizationStatus
+            self.denied = status == .denied || status == .restricted
+            if status != .notDetermined { await TrustedNetworks.shared.refresh() }
         }
     }
 }

@@ -33,7 +33,7 @@ LocalCast is TidalDrift’s native streaming engine, labeled **Metal Streaming**
 
 **Built for speed.** ScreenCaptureKit captures the host, VideoToolbox uses hardware H.264/HEVC encoding and decoding, and Metal renders the viewer. Direct UDP transport, adaptive bitrate, and optional forward error correction help balance responsiveness, image quality, and uneven network conditions. Actual frame rate and latency depend on the Macs, resolution, content, and network.
 
-**Metal Streaming requires a password.** Set it in **Settings → Security** and choose **Remember in Keychain** on the viewer. Media and control use AES-256-GCM. On both Macs, choose **Trust this LAN** while home. For UniFi VPN access, save the VPN client subnet on each Mac. See [Trusted Networks](docs/LOCALCAST.md#trusted-networks).
+**Metal Streaming requires a password.** Set it in **Settings → Security** and choose **Remember in Keychain** on the viewer. Media and control use AES-256-GCM. On both Macs, choose **Trust** next to your network while home. For UniFi VPN access, save the VPN client subnet on each Mac. See [Trusted Networks](docs/LOCALCAST.md#trusted-networks).
 
 **Still improving.** LocalCast is under active development and can still be unstable at times. If a stream stalls or needs reconnecting, the [troubleshooting guide](docs/TROUBLESHOOTING.md) can help; reproducible reports help improve recovery and reliability.
 

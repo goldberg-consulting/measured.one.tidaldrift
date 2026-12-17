@@ -82,6 +82,8 @@ cat > "$APP_NAME.app/Contents/Info.plist" << EOF
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocationUsageDescription</key><string>TidalDrift uses this permission to display connected Wi-Fi names in Trusted Networks.</string>
+    <key>NSLocationWhenInUseUsageDescription</key><string>TidalDrift uses this permission to display connected Wi-Fi names in Trusted Networks.</string>
     <key>NSLocalNetworkUsageDescription</key><string>TidalDrift discovers Macs on your network.</string>
     <key>NSBonjourServices</key><array><string>_rfb._tcp</string><string>_smb._tcp</string><string>_afpovertcp._tcp</string><string>_ssh._tcp</string><string>_tidaldrift._tcp</string><string>_tidaldrop._tcp</string><string>_tidaldrift-cast._udp</string><string>_tidalstream._tcp</string></array>
 </dict></plist>

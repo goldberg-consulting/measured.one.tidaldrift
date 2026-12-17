@@ -682,69 +682,81 @@ struct MenuBarView_Previews: PreviewProvider {
 
 private struct MetalNetworkStatus: View {
     @ObservedObject private var trust = TrustedNetworks.shared
-    @State private var editing: TrustedNetwork?
-    @State private var name = ""
+    @StateObject private var permission = WiFiNamePermission()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             if trust.checking {
-                Label("Checking network…", systemImage: "shield")
-                    .foregroundStyle(.secondary)
-            } else if let route = trust.active {
-                HStack {
-                    Label("Trusted · \(route.network.displayName)", systemImage: "checkmark.shield.fill")
-                        .foregroundStyle(.green).lineLimit(1)
-                    Spacer()
-                    Button("Manage") {
-                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                            UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
-                            (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
-                        }
-                    }
-                }
-                Text("Metal allowed · \(route.source)").foregroundStyle(.secondary)
-            } else if let link = trust.inventory.home.first {
-                HStack {
-                    Label("Untrusted · Metal blocked", systemImage: "exclamationmark.shield.fill")
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    if editing != link.network {
-                        Button("Trust…") {
-                            name = ""
-                            editing = link.network
-                        }
-                    }
-                }
-                Text("\(link.network.gateway) · \(link.network.mac)")
-                    .monospacedDigit().foregroundStyle(.secondary)
-                if editing == link.network {
-                    HStack {
-                        TextField("Network name, e.g. Home", text: $name)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Cancel") { editing = nil }
-                        Button("Trust") {
-                            var network = link.network
-                            network.name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
-                            trust.save(network)
-                            editing = nil
-                        }
-                    }
-                    Text("Remember this gateway on this Mac until you forget it.")
-                        .foregroundStyle(.secondary)
-                }
+                Label("Checking networks…", systemImage: "shield").foregroundStyle(.secondary)
             } else {
+                if let route = trust.active, route.tunnel {
+                    Label("Trusted VPN · \(route.network.displayName)", systemImage: "checkmark.shield.fill")
+                        .foregroundStyle(.green)
+                }
+                ForEach(trust.inventory.networks) { lan in
+                    networkRow(lan)
+                }
+                if trust.inventory.networks.contains(where: { $0.wifi && $0.names.isEmpty }) {
+                    if permission.denied {
+                        Text("Allow Location Services for TidalDrift to see Wi-Fi names.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Button("Show Wi-Fi names…") {
+                            NSApp.activate(ignoringOtherApps: true)
+                            permission.request()
+                        }
+                        .help("macOS requires Location Services permission to show Wi-Fi names.")
+                    }
+                }
                 HStack {
-                    Label("Network unverified · Metal blocked", systemImage: "shield.slash")
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("Retry") { trust.refreshForMenu() }
+                    if let route = trust.active {
+                        Text("Metal allowed · \(route.source)")
+                        Spacer()
+                        Button("Manage") {
+                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                                UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
+                                (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                            }
+                        }
+                    } else if trust.inventory.home.isEmpty {
+                        Label("Network unverified · Metal blocked", systemImage: "shield.slash")
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Retry") { trust.refreshForMenu() }
+                    } else {
+                        Text("Metal blocked until you trust a network.").foregroundStyle(.secondary)
+                    }
                 }
             }
         }
         .font(.system(size: 12, weight: .medium))
         .controlSize(.small)
-        .onChange(of: trust.checking) { checking in
-            if checking { editing = nil }
+    }
+
+    private func networkRow(_ lan: DetectedLAN) -> some View {
+        let saved = trust.saved.first { $0.matches(lan.network) }
+        let title = saved?.name ?? (lan.names.isEmpty ? lan.media : lan.title)
+        let additionalNames = lan.names.filter { $0 != title }
+        return HStack(spacing: 7) {
+            Image(systemName: saved == nil ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                .foregroundStyle(saved == nil ? Color.orange : Color.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).lineLimit(2)
+                if saved != nil && !additionalNames.isEmpty {
+                    Text(additionalNames.joined(separator: " / ")).lineLimit(2)
+                }
+                Text("\(lan.names.isEmpty && saved?.name == nil ? "" : lan.media + " · ")\(lan.network.gateway) · \(lan.network.mac.suffix(8))")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if saved == nil {
+                Button("Trust") { trust.trust(lan) }
+                    .accessibilityLabel("Trust \(lan.title)")
+                    .help("Remember this gateway on this Mac until you forget it.")
+            } else {
+                Text("Trusted").foregroundStyle(.green)
+            }
         }
+        .help("\(lan.title) · \(lan.network.mac)")
     }
 }
