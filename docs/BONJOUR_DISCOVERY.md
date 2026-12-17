@@ -1,6 +1,6 @@
 # Device discovery
 
-TidalDrift finds nearby computers through Bonjour and supplements that with local network probes. Open the menu bar panel to see **Nearby Devices**; choose **Discover Devices** to refresh Bonjour and run a subnet scan.
+TidalDrift finds nearby computers through Bonjour and supplements that with local network probes. Open the menu bar panel to see **Nearby Devices**; choose **Settings → Network → Rescan Nearby Devices** to refresh Bonjour and run a subnet scan.
 
 A device appearing in the list means TidalDrift has discovered it or retained a recent record. It does not guarantee that every connection option is enabled on that computer. The **TD** badge identifies a TidalDrift peer advertisement, including the Linux companion package; it is not an authentication or security indicator.
 
@@ -9,7 +9,7 @@ A device appearing in the list means TidalDrift has discovered it or retained a 
 1. Connect both computers to a network that lets them communicate. Guest Wi-Fi, client isolation, separate VLANs, and VPN routing can prevent discovery or connections.
 2. Enable the service on the destination computer: Screen Sharing for VNC, File Sharing for SMB, or Remote Login for SSH. For a Linux target, follow the [Raspberry Pi and Linux guide](RASPBERRY_PI.md).
 3. To discover another TidalDrift Mac as a peer, leave TidalDrift running there and turn on **Peer Discovery** in both menu bar panels. LocalCast also requires **Metal Streaming Host** on the destination Mac.
-4. Choose **Discover Devices** on the connecting Mac, then hover over the destination in **Nearby Devices** to see its connection actions.
+4. Choose **Settings → Network → Rescan Nearby Devices** on the connecting Mac, then hover over the destination in **Nearby Devices** to see its connection actions.
 
 TidalDrift can discover standard VNC, SMB, AFP, and SSH services without TidalDrift installed on the destination. Installing TidalDrift adds its peer information and Mac-specific features.
 
@@ -21,7 +21,7 @@ Open **Settings… → Network**:
 - **Enable SSH Discovery** controls SSH Bonjour browsing and active probes of TCP port 22. Turning it off removes SSH capabilities from the discovery cache; peer rows may still offer an SSH shortcut.
 - **Device cleanup interval** controls stale-device maintenance, from 15 seconds to 5 minutes. Bonjour updates continuously, so this is not a network scanning frequency.
 
-The app runs one subnet scan shortly after launch when a local IPv4 address is available. Further full subnet scans are initiated through **Discover Devices**. The scan probes ports 5900 (VNC), 445 (SMB), 548 (AFP), and, when enabled, 22 (SSH). It also checks addresses from the local ARP table.
+The app runs one subnet scan shortly after launch when a local IPv4 address is available. Further full subnet scans are initiated through **Settings → Network → Rescan Nearby Devices**. The scan probes ports 5900 (VNC), 445 (SMB), 548 (AFP), and, when enabled, 22 (SSH). It also checks addresses from the local ARP table.
 
 ## Diagnose a missing device
 
@@ -52,7 +52,7 @@ Resolve an instance using the exact name printed in the browse output:
 dns-sd -L 'Service Instance Name' _rfb._tcp local.
 ```
 
-Check the target hostname and advertised port. If Bonjour sees the expected service but TidalDrift does not, choose **Discover Devices** and check the app log. If neither sees it, check the destination advertisement and network's multicast handling. If macOS offers a Local Network permission for TidalDrift, allow it.
+Check the target hostname and advertised port. If Bonjour sees the expected service but TidalDrift does not, choose **Settings → Network → Rescan Nearby Devices** and check the app log. If neither sees it, check the destination advertisement and network's multicast handling. If macOS offers a Local Network permission for TidalDrift, allow it.
 
 ### Capture an app log
 

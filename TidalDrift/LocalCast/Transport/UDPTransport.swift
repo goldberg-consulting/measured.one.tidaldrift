@@ -391,9 +391,12 @@ class UDPTransport {
     
     func startListening(port: UInt16) throws {
         let params = configuredUDPParameters()
-        
+        guard let route = MetalTrust.shared.current else {
+            throw LocalCastError.connectionFailed("No trusted Metal network.")
+        }
         let nwPort = port == 0 ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: port)!
-        listener = try NWListener(using: params, on: nwPort)
+        route.bind(params, listener: true, port: nwPort)
+        listener = try NWListener(using: params)
         listenerStateLock.lock()
         _listenerState = .setup
         listenerStateLock.unlock()
@@ -424,6 +427,11 @@ class UDPTransport {
     }
     
     private func handleIncomingConnection(_ connection: NWConnection) {
+        guard let peer = ClipboardBulkPeerAddress.hostString(from: connection.endpoint),
+              !LocalLink.candidates([peer]).isEmpty else {
+            connection.cancel()
+            return
+        }
         let endpointKey = describeEndpoint(connection.endpoint)
         
         connectionsLock.lock()
@@ -881,7 +889,11 @@ class UDPTransport {
             connectionsLock.unlock()
             isNewConnection = true
             
-            connection = NWConnection(to: endpoint, using: configuredUDPParameters())
+            guard let route = MetalTrust.shared.current,
+                  let peer = ClipboardBulkPeerAddress.hostString(from: endpoint), route.allows(peer) else { return }
+            let params = configuredUDPParameters()
+            route.bind(params, listener: false)
+            connection = NWConnection(to: endpoint, using: params)
             setupOutgoingConnection(connection, endpointKey: endpointKey)
             
             connectionsLock.lock()

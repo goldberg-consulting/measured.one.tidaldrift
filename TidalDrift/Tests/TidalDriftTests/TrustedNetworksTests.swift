@@ -1,0 +1,80 @@
+import XCTest
+import Network
+@testable import TidalDrift
+
+final class TrustedNetworksTests: XCTestCase {
+    let home = TrustedNetwork(gateway: "192.168.1.1", mac: "02:03:04:05:06:07",
+                              mask: "255.255.255.0", vpn: "192.168.55.0/24")
+
+    func testGatewayMustMatchOnSameInterface() {
+        let table = "default 192.168.1.1 UGScg en0"
+        let arp = "\n192.168.1.1 2:3:4:5:6:7 UHLWIir en0 1200"
+        XCTAssertEqual(NetworkInventory.gateways(table: table + arp).first?.2, home.mac)
+        XCTAssertTrue(NetworkInventory.gateways(table: table + arp.replacingOccurrences(of: "en0", with: "en1")).isEmpty)
+        XCTAssertTrue(NetworkInventory.gateways(table: table).isEmpty)
+    }
+
+    func testHomeAndHotelWithSameAddresses() throws {
+        let link = MetalRoute(network: home, source: "192.168.1.20", interface: "en0")
+        let inventory = NetworkInventory(home: [link])
+        XCTAssertNil(inventory.select([]))
+        let hotel = TrustedNetwork(gateway: home.gateway, mac: "02:aa:bb:cc:dd:ee", mask: home.mask)
+        XCTAssertNil(inventory.select([hotel]))
+        let route = try XCTUnwrap(inventory.select([home]))
+        XCTAssertTrue(route.allows("192.168.1.100"))
+        XCTAssertTrue(route.allows("192.168.55.2"))
+        XCTAssertFalse(route.allows("192.168.3.2"))
+        XCTAssertFalse(route.allows("100.64.0.1"))
+        let params = NWParameters.udp
+        route.bind(params, listener: true, port: 5904)
+        XCTAssertEqual(params.requiredLocalEndpoint, .hostPort(host: "192.168.1.20", port: 5904))
+    }
+
+    func testTunnelNeedsMatchingAddressAndGatewayRoute() throws {
+        var state = NetworkInventory(tunnels: ["utun5": "192.168.55.8"])
+        XCTAssertNil(state.select([home]))
+        state.routes[home.gateway] = "utun6"
+        XCTAssertNil(state.select([home]))
+        state.routes[home.gateway] = "utun5"
+        let route = try XCTUnwrap(state.select([home]))
+        XCTAssertTrue(route.allows("192.168.1.5"))
+        XCTAssertFalse(route.allows("192.168.55.7"))
+        XCTAssertFalse(route.allows("10.0.0.1"))
+        state.tunnels["utun5"] = "10.0.0.2"
+        XCTAssertNil(state.select([home]))
+    }
+
+    func testVPNValidation() {
+        for value in ["192.168.1.0/24", "192.168.0.0/16", "10.0.0.1/24", "0.0.0.0/0", "8.8.8.0/24", "10.0.0.0/33", ""] {
+            XCTAssertFalse(home.acceptsVPN(value), value)
+        }
+        XCTAssertTrue(home.acceptsVPN("10.1.2.3/32"))
+    }
+
+    func testLocalGatewayDetection() throws {
+        guard ProcessInfo.processInfo.environment["TD_CHECK_LAN"] == "1" else { throw XCTSkip("Requires a physical LAN") }
+        let inventory = NetworkInventory.read([], routingTable: ProcessInfo.processInfo.environment["TD_LAN_FIXTURE"])
+        XCTAssertFalse(inventory.home.isEmpty)
+        XCTAssertNil(inventory.select([]))
+        XCTAssertNotNil(inventory.select(inventory.home.map(\.network)))
+    }
+
+    @MainActor
+    func testNamedTrustSurvivesReloadAndForget() throws {
+        let suite = "trust-tests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func reload() -> TrustedNetworks {
+            TrustedNetworks(defaults: defaults, monitorChanges: false)
+        }
+        var profile = home
+        profile.name = "Home"
+        reload().save(profile)
+        let saved = reload()
+        XCTAssertEqual(saved.saved.first?.displayName, "Home")
+        let link = MetalRoute(network: home, source: "192.168.1.5", interface: "en0")
+        XCTAssertEqual(NetworkInventory(home: [link]).select(saved.saved)?.network, profile)
+        saved.save(profile, remove: true)
+        XCTAssertTrue(reload().saved.isEmpty)
+    }
+}

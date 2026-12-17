@@ -164,10 +164,12 @@ final class ClipboardBulkHost: @unchecked Sendable {
 
         do {
             let params = NWParameters.tcp
+            guard let route = MetalTrust.shared.current else { throw ClipboardBulkError.connectionFailed }
             guard let port = NWEndpoint.Port(rawValue: LocalCastConfiguration.clipboardPort) else {
                 throw ClipboardBulkError.connectionFailed
             }
-            let listener = try NWListener(using: params, on: port)
+            route.bind(params, listener: true, port: port)
+            let listener = try NWListener(using: params)
             listener.newConnectionHandler = { [weak self] connection in
                 self?.handle(connection)
             }
@@ -223,6 +225,11 @@ final class ClipboardBulkHost: @unchecked Sendable {
     }
 
     private func handle(_ connection: NWConnection) {
+        guard let peer = ClipboardBulkPeerAddress.hostString(from: connection.endpoint),
+              !LocalLink.candidates([peer]).isEmpty else {
+            connection.cancel()
+            return
+        }
         // The doc promises a disabled receiver refuses bulk connections, not
         // just that it stops offering.
         guard ClipboardSyncPreferences.isEnabledSnapshot() else {
@@ -433,10 +440,13 @@ final class ClipboardBulkClient: @unchecked Sendable {
             throw ClipboardBulkError.sealRejected
         }
         try Task.checkCancellation()
+        guard let route = MetalTrust.shared.current, route.allows(host) else { throw ClipboardBulkError.connectionFailed }
+        let params = NWParameters.tcp
+        route.bind(params, listener: false)
         let connection = NWConnection(
             host: NWEndpoint.Host(host),
             port: port,
-            using: .tcp
+            using: params
         )
         let stream = ClipboardBulkStream(connection: connection, key: key, queue: queue)
         install(stream)

@@ -73,16 +73,6 @@ struct StatusCardView: View {
                 toggleRemoteLogin()
             }
 
-            HStack {
-                Text("Peer Discovery")
-                    .font(.caption)
-                Spacer()
-                Toggle("", isOn: $appState.settings.peerDiscoveryEnabled)
-                    .toggleStyle(.switch)
-                    .scaleEffect(0.7)
-                    .frame(width: 40)
-            }
-
             Divider()
                 .padding(.vertical, 2)
 
@@ -114,7 +104,9 @@ struct StatusCardView: View {
                                 defer { Task { @MainActor in isTogglingLocalCast = false } }
                                 if newValue {
                                     do {
-                                        try await localCast.startHosting()
+                                        try await localCast.startHostingInteractively()
+                                    } catch is CancellationError {
+                                        return
                                     } catch {
                                         await MainActor.run {
                                             permissionAlertMessage = error.localizedDescription

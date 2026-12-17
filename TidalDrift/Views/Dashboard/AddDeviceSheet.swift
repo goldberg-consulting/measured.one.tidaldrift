@@ -258,7 +258,7 @@ struct AddDeviceSheet: View {
     
     private func scanSubnet() {
         // Get local IP to determine subnet
-        let localIP = NetworkUtils.getLocalIPAddress() ?? "192.168.1.1"
+        guard let localIP = NetworkUtils.getLocalIPAddress() else { return }
         
         Task {
             await viewModel.scanSubnet(baseIP: localIP)

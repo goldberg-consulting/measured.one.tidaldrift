@@ -80,7 +80,7 @@ struct NetworkUtils {
     }
     
     static func getLocalIPAddress() -> String? {
-        localNetworkAddresses().first?.address
+        localNetworkAddresses().first { $0.kind != .other }?.address
     }
 
     /// Active IPv4 adapters, with their actual SystemConfiguration media type.

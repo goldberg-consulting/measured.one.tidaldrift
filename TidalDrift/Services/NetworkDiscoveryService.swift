@@ -268,7 +268,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
     private func startBrowser(for serviceType: String) {
         guard browsers[serviceType] == nil else { return }
         let params = NWParameters()
-        params.includePeerToPeer = true
+        LocalLink.restrict(params, routed: false)
 
         let browser = NWBrowser(for: .bonjour(type: serviceType, domain: "local."), using: params)
 
@@ -537,6 +537,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
 
     /// Scan ARP table for additional devices that might not advertise Bonjour services
     private func scanARPTable() async {
+        let links = LocalLink.subnets()
         let result = ShellExecutor.execute(executable: "/usr/sbin/arp", arguments: ["-a"])
         let lines = result.output.split(separator: "\n")
 
@@ -548,6 +549,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 var ip = String(lineStr[ipRange])
                 ip = ip.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
 
+                guard links.contains(where: { $0.contains(ip) }) else { continue }
                 // Skip broadcast and self
                 if ip.hasSuffix(".255") || ip.hasSuffix(".1") { continue }
 
@@ -957,7 +959,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         // Use UDP parameters for UDP services, TCP for others
         let isUDPService = type.contains("_udp")
         let params = isUDPService ? NWParameters.udp : NWParameters.tcp
-        params.includePeerToPeer = true
+        LocalLink.restrict(params, routed: false)
 
         print("🌊 Discovery: Resolving \(name) type:\(type) (UDP: \(isUDPService))")
 
@@ -1634,7 +1636,14 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         let currentHost = Int(components.last ?? "1") ?? 1
 
         // Reorder to scan nearby IPs first (more likely to find devices quickly)
-        var hostsToScan = Array(startHost...endHost)
+        let links = LocalLink.subnets()
+        var hostsToScan = (startHost...endHost).filter { number in
+            links.contains { $0.address == baseIP && $0.contains("\(subnet).\(number)") }
+        }
+        guard !hostsToScan.isEmpty else {
+            await MainActor.run { isScanningSubnet = false }
+            return
+        }
         hostsToScan.sort { abs($0 - currentHost) < abs($1 - currentHost) }
 
         let totalIPs = hostsToScan.count

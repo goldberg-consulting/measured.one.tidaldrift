@@ -400,6 +400,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             return
         }
         menuBarLogger.info("toggleMenu: opening panel")
+        Task { @MainActor in TrustedNetworks.shared.refreshForMenu() }
         positionMenuPanel(panel, below: button)
         panel.alphaValue = 1
         panel.makeKeyAndOrderFront(nil)
@@ -419,6 +420,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     @objc private func openMenuFromContextMenu(_ sender: Any?) {
         guard let panel = menuPanel, let button = statusItem?.button else { return }
+        Task { @MainActor in TrustedNetworks.shared.refreshForMenu() }
         positionMenuPanel(panel, below: button)
         panel.makeKeyAndOrderFront(nil)
         installOutsideClickMonitor()

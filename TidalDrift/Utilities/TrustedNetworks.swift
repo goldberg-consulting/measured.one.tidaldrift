@@ -1,0 +1,200 @@
+import Foundation
+import Network
+import Combine
+
+struct TrustedNetwork: Codable, Equatable, Hashable {
+    let gateway: String
+    let mac: String
+    let mask: String
+    var vpn: String?
+    var name: String?
+    var displayName: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? gateway }
+
+    var lan: LocalLink.Subnet { .init(address: gateway, mask: mask) }
+
+    static func vpnRange(_ value: String) -> LocalLink.Subnet? {
+        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let prefix = Int(parts[1]), (16...32).contains(prefix),
+              NetworkUtils.isLocalNetworkAddress(String(parts[0])),
+              !parts[0].hasPrefix("169.254.") else { return nil }
+        let mask = UInt32.max << (32 - prefix)
+        var ip = in_addr()
+        guard inet_pton(AF_INET, String(parts[0]), &ip) == 1,
+              UInt32(bigEndian: ip.s_addr) & ~mask == 0 else { return nil }
+        let dotted = [24,16,8,0].map { String((mask >> $0) & 255) }.joined(separator: ".")
+        return .init(address: String(parts[0]), mask: dotted)
+    }
+
+    func acceptsVPN(_ value: String) -> Bool {
+        guard let range = Self.vpnRange(value) else { return false }
+        return !lan.contains(range.address) && !range.contains(gateway)
+    }
+
+    func matches(_ other: Self) -> Bool {
+        gateway == other.gateway && mac == other.mac && mask == other.mask
+    }
+}
+
+struct MetalRoute: Equatable {
+    let network: TrustedNetwork
+    let source: String
+    let interface: String
+    var tunnel: Bool { interface.hasPrefix("utun") }
+
+    func allows(_ peer: String) -> Bool {
+        if network.lan.contains(peer) { return true }
+        return !tunnel && network.vpn.flatMap(TrustedNetwork.vpnRange)?.contains(peer) == true
+    }
+
+    func bind(_ params: NWParameters, listener: Bool, port: NWEndpoint.Port = .any) {
+        LocalLink.restrict(params, listener: listener, routed: tunnel || network.vpn != nil)
+        if !tunnel { params.prohibitedInterfaceTypes = [.other, .cellular] }
+        params.requiredLocalEndpoint = .hostPort(host: .init(source), port: port)
+    }
+}
+
+struct NetworkInventory: Equatable {
+    var home: [MetalRoute] = []
+    var tunnels: [String: String] = [:]
+    var routes: [String: String] = [:]
+
+    func select(_ saved: [TrustedNetwork]) -> MetalRoute? {
+        for link in home {
+            if let known = saved.first(where: { $0.matches(link.network) }) {
+                return MetalRoute(network: known, source: link.source, interface: link.interface)
+            }
+        }
+        for known in saved {
+            guard let pool = known.vpn, known.acceptsVPN(pool), let vpn = TrustedNetwork.vpnRange(pool),
+                  let name = routes[known.gateway], name.hasPrefix("utun"),
+                  let ip = tunnels[name], vpn.contains(ip) else { continue }
+            return MetalRoute(network: known, source: ip, interface: name)
+        }
+        return nil
+    }
+
+    static func gateways(table: String) -> [(String, String, String)] {
+        let entries = table.split(separator: "\n").map { $0.split(whereSeparator: \.isWhitespace) }
+        return entries.compactMap { fields in
+            guard fields.count >= 4, fields[0] == "default", fields[3].hasPrefix("en"),
+                  NetworkUtils.isLocalNetworkAddress(String(fields[1])),
+                  let entry = entries.first(where: {
+                      $0.count >= 4 && $0[0] == fields[1] && $0[3] == fields[3] && $0[1].contains(":")
+                  }) else { return nil }
+            let parts = entry[1].split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 6 else { return nil }
+            let bytes = parts.compactMap { UInt8($0, radix: 16) }
+            guard bytes.count == 6, bytes[0] & 1 == 0, bytes.contains(where: { $0 != 0 }) else { return nil }
+            return (String(fields[3]), String(fields[1]), bytes.map { String(format: "%02x", $0) }.joined(separator: ":"))
+        }
+    }
+
+    static func read(_ saved: [TrustedNetwork], routingTable: String? = nil) -> Self {
+        var result = Self()
+        let table = routingTable ?? ShellExecutor.execute(executable: "/usr/sbin/netstat", arguments: ["-rn", "-f", "inet"], timeout: 2).output
+        let addresses = LocalLink.addresses()
+        for (name, ip, mac) in gateways(table: table) {
+            guard let link = addresses[name], link.contains(ip) else { continue }
+            let network = TrustedNetwork(gateway: ip, mac: mac, mask: link.mask, vpn: nil)
+            result.home.append(.init(network: network, source: link.address, interface: name))
+        }
+        result.tunnels = addresses.filter { $0.key.hasPrefix("utun") }.mapValues(\.address)
+        for network in saved where network.vpn != nil && !result.tunnels.isEmpty {
+            guard NetworkUtils.isLocalNetworkAddress(network.gateway) else { continue }
+            let output = ShellExecutor.execute(executable: "/sbin/route", arguments: ["-n", "get", network.gateway], timeout: 2).output
+            for row in output.split(separator: "\n") {
+                let fields = row.split(whereSeparator: \.isWhitespace)
+                if fields.count == 2 && fields[0] == "interface:" {
+                    result.routes[network.gateway] = String(fields[1])
+                }
+            }
+        }
+        return result
+    }
+}
+
+final class MetalTrust {
+    static let shared = MetalTrust()
+    private let lock = NSLock()
+    private var route: MetalRoute?
+    var current: MetalRoute? { lock.withLock { route } }
+    func update(_ value: MetalRoute?) { lock.withLock { route = value } }
+}
+
+@MainActor
+final class TrustedNetworks: ObservableObject {
+    static let shared = TrustedNetworks()
+    private let key = "trustedMetalNetworks.v1"
+    private let defaults: UserDefaults
+    private let monitorChanges: Bool
+    @Published private(set) var checking = false
+    @Published private(set) var saved: [TrustedNetwork] = []
+    @Published private(set) var inventory = NetworkInventory()
+    @Published private(set) var active: MetalRoute?
+    private let monitor = NWPathMonitor()
+    private var revision = 0
+    private var polling: Task<Void, Never>?
+
+    init(defaults: UserDefaults = .standard, monitorChanges: Bool = true) {
+        self.defaults = defaults
+        self.monitorChanges = monitorChanges
+        if let data = defaults.data(forKey: key) {
+            saved = (try? JSONDecoder().decode([TrustedNetwork].self, from: data)) ?? []
+        }
+        guard monitorChanges else { return }
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in await self?.refresh() }
+        }
+        monitor.start(queue: DispatchQueue(label: "TidalDrift.trust"))
+    }
+
+    func save(_ network: TrustedNetwork, remove: Bool = false) {
+        saved.removeAll { $0.matches(network) }
+        if !remove { saved.append(network) }
+        defaults.set(try? JSONEncoder().encode(saved), forKey: key)
+        revision += 1
+        if let active, active.network.matches(network) { apply(nil) }
+        if monitorChanges { Task { await refresh() } }
+    }
+
+    func refreshForMenu() {
+        checking = true
+        Task { await refresh() }
+    }
+
+    func refresh() async {
+        let version = revision
+        let profiles = saved
+        let next = await Task.detached { NetworkInventory.read(profiles) }.value
+        guard version == revision else { return }
+        revision += 1
+        checking = false
+        inventory = next
+        apply(next.select(saved))
+    }
+
+    private func apply(_ route: MetalRoute?) {
+        guard route != active else { return }
+        MetalTrust.shared.update(route)
+        let previous = active
+        active = route
+        if previous != nil { LocalCastService.shared.trustChanged() }
+    }
+
+    func requireTrust() async throws {
+        await refresh()
+        guard active != nil else {
+            throw LocalCastError.connectionFailed("Metal is blocked on this network. Review Trusted Networks in Settings → Security.")
+        }
+        if polling == nil {
+            polling = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    guard LocalCastService.shared.hasMetalActivity else { break }
+                    await refresh()
+                }
+                polling = nil
+            }
+        }
+    }
+}
