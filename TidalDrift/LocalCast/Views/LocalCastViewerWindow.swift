@@ -182,14 +182,14 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     /// coordinates, reported by SwiftUI via preference so the mouse monitor
     /// can pass clicks through to them instead of forwarding to the host.
     private let overlayFrameStore = ViewerOverlayFrames()
-    private var overlayFrames: [CGRect] { overlayFrameStore.frames }
+
     
     private var diagCount = 0
 
     private func dropPoint(for windowPoint: CGPoint) -> ClipboardDropPoint? {
         guard let contentView = window?.contentView, let renderer = clientSession.renderer else { return nil }
         let contentPoint = contentView.convert(windowPoint, from: nil)
-        guard !overlayFrames.contains(where: { $0.insetBy(dx: -4, dy: -4).contains(contentPoint) }) else { return nil }
+        guard !overlayFrameStore.contains(contentPoint) else { return nil }
         return LocalCastDropCoordinates.normalized(
             renderer.viewPoint(fromWindowPoint: windowPoint),
             videoRect: renderer.videoRect, flipped: renderer.isViewFlipped)
@@ -238,7 +238,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
             // than fixed top/bottom bands matters in full screen, where a
             // band would swallow clicks meant for the remote menu bar and Dock.
             let pointInContent = contentView.convert(event.locationInWindow, from: nil)
-            if self.overlayFrames.contains(where: { $0.insetBy(dx: -4, dy: -4).contains(pointInContent) }) {
+            if self.overlayFrameStore.contains(pointInContent) {
                 if self.diagCount <= 20 { lcDebug("🖱️ PASS-THROUGH: viewer control at \(NSStringFromPoint(pointInContent))") }
                 return event
             }
@@ -620,11 +620,13 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
     /// keyframe too so the first full-screen frame is a clean one rather than a
     /// delta against whatever the drawable held.
     func windowDidEnterFullScreen(_ notification: Notification) {
+        overlayFrameStore.fullScreen = true
         syncRenderPause()
         clientSession.requestKeyFrame()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        overlayFrameStore.fullScreen = false
         syncRenderPause()
         clientSession.requestKeyFrame()
     }
@@ -639,8 +641,13 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
 
 /// Main-thread mailbox for overlay control frames. SwiftUI writes it from
 /// `onPreferenceChange`; the window controller's mouse monitor reads it.
-final class ViewerOverlayFrames {
+final class ViewerOverlayFrames: ObservableObject {
+    @Published var fullScreen = false
     var frames: [CGRect] = []
+
+    func contains(_ point: CGPoint) -> Bool {
+        frames.contains { $0.insetBy(dx: -4, dy: -4).contains(point) }
+    }
 }
 
 private struct OverlayFramePreferenceKey: PreferenceKey {
@@ -669,7 +676,7 @@ struct LocalCastContentView: View {
     let mtkView: MTKView
     @ObservedObject var session: ClientSession
     @ObservedObject var tuning: StreamingTuning
-    let overlayFrames: ViewerOverlayFrames
+    @ObservedObject var overlayFrames: ViewerOverlayFrames
     @State private var showControlsPanel = false
     @State private var openingScreenSharing = false
     @State private var screenSharingError: String?
@@ -807,9 +814,27 @@ struct LocalCastContentView: View {
             .buttonStyle(.plain)
             .disabled(!session.canControl)
 
-            Text("⌘⇧I")
+            if overlayFrames.fullScreen {
+                Button {
+                    guard let window = mtkView.window, window.styleMask.contains(.fullScreen) else { return }
+                    window.toggleFullScreen(nil)
+                } label: {
+                    Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .fixedSize()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(.white.opacity(0.18), in: Capsule())
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Return to a window and keep streaming")
+                .reportOverlayFrame()
+            } else {
+                Text("⌘⇧I")
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.35))
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)

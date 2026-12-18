@@ -289,8 +289,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         menuBarLogger.info("setupStatusItem: starting")
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.title = "TD"
-            button.font = NSFont.systemFont(ofSize: 11, weight: .bold)
             button.toolTip = "TidalDrift"
             button.target = self
             button.action = #selector(toggleMenu(_:))

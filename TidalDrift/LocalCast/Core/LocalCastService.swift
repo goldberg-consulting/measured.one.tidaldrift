@@ -427,6 +427,18 @@ class LocalCastService: ObservableObject {
         }
     }
 
+    func restartAfterPasswordChange() async throws {
+        let target = currentHostTarget
+        let name = shareTargetName
+        stopHosting()
+        do {
+            try await startHosting(target: target)
+            shareTargetName = name
+        } catch {
+            throw LocalCastError.connectionFailed("Password saved. Hosting stopped. " + error.localizedDescription)
+        }
+    }
+
     func stopHosting() {
         hostingGeneration &+= 1
         pendingSettingsApply?.cancel()

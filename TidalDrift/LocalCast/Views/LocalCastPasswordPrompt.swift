@@ -14,7 +14,7 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
     }
     private let remember = NSButton(checkboxWithTitle: "Remember in Keychain", target: nil, action: nil)
 
-    func ask(title: String, message: String, action: String, rememberChoice: Bool? = nil) throws -> (password: String, remember: Bool) {
+    func ask(title: String, message: String, action: String, rememberChoice: Bool? = nil, canRemember: Bool = true) throws -> (password: String, remember: Bool) {
         NSApp.activate(ignoringOtherApps: true)
         alert.messageText = title
         alert.informativeText = message
@@ -29,7 +29,8 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
         stack.spacing = 8
         password.widthAnchor.constraint(equalToConstant: 286).isActive = true
         if let rememberChoice {
-            remember.state = rememberChoice ? .on : .off
+            remember.state = rememberChoice && canRemember ? .on : .off
+            remember.isEnabled = canRemember
             stack.addArrangedSubview(remember)
         } else {
             creating = true
@@ -60,14 +61,15 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
         alert.buttons.first?.isEnabled = valid
     }
 
-    static func setHostPassword(action: String) throws {
+    static func newHostPassword(action: String, restarting: Bool) throws -> String {
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(
-            title: "Set a Metal Streaming password",
-            message: "Choose a unique password of at least 12 characters and enter it twice. TidalDrift saves it in this Mac’s Keychain.",
+            title: restarting ? "Change Metal Streaming host password" : "Set Metal Streaming host password",
+            message: "Use at least 12 characters. Enter this same password on your iPhone, iPad or viewing Mac. It’s saved in this Mac’s Keychain." +
+                (restarting ? " Saving restarts hosting and disconnects current viewers." : ""),
             action: action
         )
-        try LocalCastPasswordStore.host.save(entry.password)
+        return entry.password
     }
 }
 
@@ -87,6 +89,7 @@ final class LocalCastViewerAuthentication {
             throw LocalCastError.connectionFailed("This Mac offers unencrypted viewing. Set a Metal Streaming password on the host first.")
         }
 
+        guard KeychainService.shared.canRememberMetalPassword else { return try prompt(retrying: false) }
         let account = login.account
         NSApp.activate(ignoringOtherApps: true)
         do {
@@ -105,13 +108,15 @@ final class LocalCastViewerAuthentication {
     }
 
     private func prompt(retrying: Bool) throws -> String {
-        let message = retrying
+        let canRemember = KeychainService.shared.canRememberMetalPassword
+        var message = retrying
             ? "The password didn’t work. Check the Metal Streaming password on the host and try again."
             : "Enter the password set in Metal Streaming settings on the host Mac."
+        if !canRemember { message += " Touch ID storage is unavailable in this build. Connect for this session only." }
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(
             title: "Connect to \(device.displayName)", message: message,
-            action: retrying ? "Try Again" : "Connect", rememberChoice: login.remember
+            action: retrying ? "Try Again" : "Connect", rememberChoice: login.remember, canRemember: canRemember
         )
         login.submitted(password: entry.password, remember: entry.remember)
         return entry.password
@@ -146,7 +151,7 @@ final class LocalCastViewerAuthentication {
                 } catch {
                     let warning = NSAlert()
                     warning.messageText = "Couldn’t save the Metal Streaming password"
-                    warning.informativeText = error.localizedDescription
+                    warning.informativeText = "You’re connected. Enter the password again next time. " + error.localizedDescription
                     warning.window.level = .modalPanel
                     warning.runModal()
                 }
@@ -156,16 +161,23 @@ final class LocalCastViewerAuthentication {
 }
 
 extension LocalCastService {
-    func setHostPassword(action: String = "Save Password") throws {
-        guard !isHosting, !isStartingHosting else { return }
-        try LocalCastPasswordPrompt.setHostPassword(action: action)
+    func editHostPassword() async throws {
+        guard !isStartingHosting else { throw CancellationError() }
+        let restart = isHosting
+        let password = try LocalCastPasswordPrompt.newHostPassword(
+            action: restart ? "Save and Restart Hosting" : "Save Password", restarting: restart)
+        guard !isStartingHosting, isHosting == restart else { throw CancellationError() }
+        try LocalCastPasswordStore.host.save(password)
         hostingError = nil
+        if restart { try await restartAfterPasswordChange() }
     }
 
     /// A background auto-host or wake must never block on an interactive prompt.
     func startHostingInteractively() async throws {
         if try LocalCastPasswordStore.host.load() == nil {
-            try setHostPassword(action: "Save and Start Hosting")
+            let password = try LocalCastPasswordPrompt.newHostPassword(action: "Save and Start Hosting", restarting: false)
+            guard !isHosting, !isStartingHosting else { throw CancellationError() }
+            try LocalCastPasswordStore.host.save(password)
         }
         try await startHosting()
     }

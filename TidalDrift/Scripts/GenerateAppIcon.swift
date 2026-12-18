@@ -1,122 +1,56 @@
 #!/usr/bin/env swift
-
-import SwiftUI
 import AppKit
 
-// MARK: - App Icon Wave Shape
-struct AppIconWaveShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let width = rect.width
-        let height = rect.height
-        let midY = rect.midY
-        path.move(to: CGPoint(x: 0, y: midY))
-        path.addCurve(
-            to: CGPoint(x: width, y: midY),
-            control1: CGPoint(x: width * 0.25, y: midY - height * 0.8),
-            control2: CGPoint(x: width * 0.75, y: midY + height * 0.8)
-        )
-        return path
+// The opaque master is shared with iOS. macOS needs built-in padding and a mask.
+let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+let source = root.appendingPathComponent("Scripts/AppIconMaster.png")
+let directory = root.appendingPathComponent("Resources/AppIcon.iconset")
+let image = try NSBitmapImageRep(data: Data(contentsOf: source))!
+precondition(image.pixelsWide == 1024 && image.pixelsHigh == 1024 && !image.hasAlpha)
+try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+for points in [16,32,128,256,512] {
+    for scale in [1,2] {
+        let n = points * scale
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 32)!
+        let ctx = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
+        ctx.scaleBy(x: CGFloat(n)/1024, y: CGFloat(n)/1024)
+        ctx.interpolationQuality = .high
+        let pad: CGFloat = points <= 32 ? 64 : 100
+        let rect = CGRect(x: pad, y: pad, width: 1024-2*pad, height: 1024-2*pad)
+        let mask = CGPath(roundedRect: rect, cornerWidth: rect.width*0.224, cornerHeight: rect.height*0.224, transform: nil)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 24, color: CGColor(gray: 0, alpha: 0.35))
+        ctx.addPath(mask)
+        ctx.fillPath()
+        ctx.restoreGState()
+        ctx.addPath(mask)
+        ctx.clip()
+        ctx.draw(image.cgImage!, in: rect)
+        ctx.addPath(mask)
+        ctx.setLineWidth(5)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.24))
+        ctx.strokePath()
+        let name = "icon_\(points)x\(points)" + (scale == 2 ? "@2x" : "") + ".png"
+        try bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent(name))
     }
 }
-
-// MARK: - Single Wave Element
-struct SingleWaveElement: View {
-    let size: CGFloat
-    
-    var body: some View {
-        ZStack {
-            AppIconWaveShape()
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.95), Color.white.opacity(0.85), Color.white.opacity(0.95)],
-                        startPoint: .leading, endPoint: .trailing
-                    ),
-                    style: StrokeStyle(lineWidth: size * 0.08, lineCap: .round, lineJoin: .round)
-                )
-                .frame(width: size * 0.6, height: size * 0.15)
-            
-            AppIconWaveShape()
-                .stroke(Color.white.opacity(0.4), 
-                       style: StrokeStyle(lineWidth: size * 0.12, lineCap: .round, lineJoin: .round))
-                .frame(width: size * 0.6, height: size * 0.15)
-                .blur(radius: size * 0.02)
-        }
+// Modern ICNS chunks contain the original PNG data and big-endian lengths.
+func chunk(_ tag: String, _ payload: Data) -> Data {
+    var length = UInt32(payload.count + 8).bigEndian
+    return Data(tag.utf8) + withUnsafeBytes(of: &length) { Data($0) } + payload
+}
+var icons = Data()
+for (points, standard, retina) in [(16,"icp4","ic11"), (32,"icp5","ic12"),
+                                  (128,"ic07","ic13"), (256,"ic08","ic14"), (512,"ic09","ic10")] {
+    for (tag, suffix) in [(standard,""), (retina,"@2x")] {
+        let file = directory.appendingPathComponent("icon_\(points)x\(points)\(suffix).png")
+        icons.append(chunk(tag, try Data(contentsOf: file)))
     }
 }
-
-// MARK: - App Icon View
-struct TidalDriftAppIcon: View {
-    let size: CGFloat
-    
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(RadialGradient(
-                    colors: [
-                        Color(red: 0.0, green: 0.6, blue: 1.0),
-                        Color(red: 0.0, green: 0.4, blue: 0.8),
-                        Color(red: 0.0, green: 0.25, blue: 0.6)
-                    ],
-                    center: .center, startRadius: 0, endRadius: size * 0.55
-                ))
-                .frame(width: size, height: size)
-            
-            SingleWaveElement(size: size)
-        }
-        .clipShape(Circle())
-    }
-}
-
-// MARK: - Icon Generation
-@MainActor
-func generateIcon() {
-    let sizes: [(Int, String)] = [
-        (16, "icon_16x16.png"),
-        (32, "icon_16x16@2x.png"),
-        (32, "icon_32x32.png"),
-        (64, "icon_32x32@2x.png"),
-        (128, "icon_128x128.png"),
-        (256, "icon_128x128@2x.png"),
-        (256, "icon_256x256.png"),
-        (512, "icon_256x256@2x.png"),
-        (512, "icon_512x512.png"),
-        (1024, "icon_512x512@2x.png")
-    ]
-    
-    let scriptPath = CommandLine.arguments[0]
-    let scriptDir = URL(fileURLWithPath: scriptPath).deletingLastPathComponent()
-    let outputDir = scriptDir.deletingLastPathComponent().appendingPathComponent("Resources/AppIcon.iconset")
-    
-    print("Generating icons to: \(outputDir.path)")
-    
-    for (size, filename) in sizes {
-        let view = TidalDriftAppIcon(size: CGFloat(size))
-        let renderer = ImageRenderer(content: view.frame(width: CGFloat(size), height: CGFloat(size)))
-        renderer.scale = 1.0
-        
-        if let nsImage = renderer.nsImage {
-            if let tiffData = nsImage.tiffRepresentation,
-               let bitmap = NSBitmapImageRep(data: tiffData),
-               let pngData = bitmap.representation(using: .png, properties: [:]) {
-                let path = outputDir.appendingPathComponent(filename)
-                do {
-                    try pngData.write(to: path)
-                    print("✓ Generated: \(filename) (\(size)x\(size))")
-                } catch {
-                    print("✗ Failed to write \(filename): \(error)")
-                }
-            }
-        }
-    }
-    print("\nDone!")
-}
-
-// Run on MainActor
-Task { @MainActor in
-    generateIcon()
-    exit(0)
-}
-
-// Keep the script running
-RunLoop.main.run()
+let output = root.appendingPathComponent("Resources/AppIcon.icns")
+try chunk("icns", icons).write(to: output, options: .atomic)
+let decoded = NSImage(contentsOf: output)!
+precondition(decoded.representations.contains { $0.pixelsWide == 1024 })
+print(decoded.representations.map { $0.pixelsWide })

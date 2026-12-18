@@ -14,16 +14,31 @@ class KeychainService {
 
     private init() {}
 
-    /// Whether the data protection keychain is usable from this process.
-    /// `kSecAttrAccessible` and `kSecAttrAccessControl` are only honored
-    /// there, but it requires an application identifier from code signing;
-    /// an unsigned dev build gets errSecMissingEntitlement, so probe once and
-    /// fall back to the file-based keychain rather than fail every call.
-    /// Every query goes through `baseQuery` so saves and lookups always
-    /// target the same keychain.
+    // A missing-item lookup can return errSecItemNotFound even when a
+    // subsequent update would fail with errSecMissingEntitlement (-34018).
+    // Check the signed process before choosing a store for the entire session.
+    static func supportsProtectedStore(identifier: String?, groups: [String]) -> Bool {
+        !(identifier ?? "").isEmpty || groups.contains { !$0.isEmpty }
+    }
+
+    private static let hasKeychainIdentity: Bool = {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        func entitlement(_ name: String) -> Any? {
+            SecTaskCopyValueForEntitlement(task, name as CFString, nil)
+        }
+        return supportsProtectedStore(
+            identifier: entitlement("com.apple.application-identifier") as? String,
+            groups: entitlement("keychain-access-groups") as? [String] ?? [])
+    }()
+
+    var canRememberMetalPassword: Bool {
+        !requireBiometricAuth || useDataProtectionKeychain
+    }
+
     private var dataProtectionProbe: Bool?
     private let probeLock = NSLock()
     private var useDataProtectionKeychain: Bool {
+        guard Self.hasKeychainIdentity else { return false }
         probeLock.lock()
         defer { probeLock.unlock() }
         if let known = dataProtectionProbe { return known }
@@ -99,6 +114,7 @@ class KeychainService {
 
     /// Attach the protection class that matches the current biometric setting.
     private func applyProtection(to attributes: inout [String: Any]) {
+        guard attributes[kSecUseDataProtectionKeychain as String] as? Bool == true else { return }
         if let accessControl = createAccessControl() {
             attributes[kSecAttrAccessControl as String] = accessControl
         } else {
@@ -139,6 +155,7 @@ class KeychainService {
         // the protection class, so an item saved before Touch ID was enabled
         // would otherwise keep its old ACL forever.
         let query = baseQuery(account: deviceId)
+        guard !requireBiometricAuth || useDataProtectionKeychain else { throw KeychainError.protectedStoreUnavailable }
         let deleteStatus = SecItemDelete(query as CFDictionary)
         guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
             throw KeychainError.deleteFailed(deleteStatus)
@@ -169,6 +186,7 @@ class KeychainService {
     func updateCredentialValue(for account: String, username: String, password: String) throws {
         let data = try JSONEncoder().encode(StoredCredential(username: username, password: password))
         let query = baseQuery(account: account)
+        guard !requireBiometricAuth || useDataProtectionKeychain else { throw KeychainError.protectedStoreUnavailable }
         let changes = [kSecValueData as String: data]
         let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
         if status == errSecSuccess { return }
@@ -239,11 +257,11 @@ class KeychainService {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        if allowUI {
+        if allowUI && useDataProtectionKeychain {
             let context = LAContext()
             context.localizedReason = "Access saved credentials for \(deviceId)"
             query[kSecUseAuthenticationContext as String] = context
-        } else {
+        } else if !allowUI {
             // Probe-only read: returns errSecInteractionNotAllowed instead
             // of putting up Touch ID. The caller treats that as "no credential
             // available right now" and falls back to the auth-required path
@@ -453,6 +471,7 @@ class KeychainService {
 }
 
 enum KeychainError: LocalizedError {
+    case protectedStoreUnavailable
     case encodingFailed
     case saveFailed(OSStatus)
     case updateFailed(OSStatus)
@@ -463,6 +482,7 @@ enum KeychainError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .protectedStoreUnavailable: return "This build cannot save Touch ID protected credentials."
         case .encodingFailed:
             return "Failed to encode credentials"
         case .saveFailed(let status):

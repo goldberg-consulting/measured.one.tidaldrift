@@ -293,25 +293,27 @@ struct MetalPasswordControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Password required · AES-256-GCM", systemImage: "lock.fill")
-            Button("Set Host Password…") {
+            Button(service.isHosting ? "Change Host Password…" : "Set Host Password…") {
                 saved = false
                 failure = nil
-                do {
-                    try service.setHostPassword()
-                    saved = true
-                } catch is CancellationError {
-                } catch {
-                    failure = error.localizedDescription
+                Task { @MainActor in
+                    do {
+                        try await service.editHostPassword()
+                        saved = true
+                    } catch is CancellationError {
+                    } catch {
+                        failure = error.localizedDescription
+                    }
                 }
             }
+            .disabled(service.isStartingHosting)
             if let failure { Text(failure).foregroundStyle(.red) }
             if saved { Text("Saved in this Mac’s Keychain.").foregroundStyle(.green) }
-            Text(service.isHosting ? "Stop hosting to change the password or network." :
+            Text(service.isHosting ? "Changing the password disconnects viewers. Stop hosting to change networks." :
                  "Choose a separate password on this Mac. On the viewer, enter it once and select Remember in Keychain.")
                 .font(.caption).foregroundStyle(.secondary)
-            TrustedNetworkControls()
+            TrustedNetworkControls().disabled(service.isHosting || service.isStartingHosting)
         }
-        .disabled(service.isHosting || service.isStartingHosting)
     }
 }
 
