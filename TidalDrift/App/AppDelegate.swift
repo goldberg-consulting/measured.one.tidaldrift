@@ -289,6 +289,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         menuBarLogger.info("setupStatusItem: starting")
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
+            button.image = TidalDriftMenuBarIcon.image()
+            button.setAccessibilityLabel("TidalDrift")
             button.toolTip = "TidalDrift"
             button.target = self
             button.action = #selector(toggleMenu(_:))
