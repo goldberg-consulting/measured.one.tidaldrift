@@ -389,6 +389,7 @@ class UDPTransport {
         return params
     }
     
+    #if os(macOS)
     func startListening(port: UInt16) throws {
         let params = configuredUDPParameters()
         guard let route = MetalTrust.shared.current else {
@@ -457,6 +458,8 @@ class UDPTransport {
         connection.start(queue: queue)
     }
     
+    #endif
+
     func stopListening() {
         // Drain queued sends before cancelling connections so a just-enqueued
         // control packet (e.g. the disconnect bye) still reaches the wire.
@@ -889,10 +892,14 @@ class UDPTransport {
             connectionsLock.unlock()
             isNewConnection = true
             
+            let params = configuredUDPParameters()
+            #if os(iOS)
+            guard MobileLAN.bind(params, to: endpoint) else { return }
+            #else
             guard let route = MetalTrust.shared.current,
                   let peer = ClipboardBulkPeerAddress.hostString(from: endpoint), route.allows(peer) else { return }
-            let params = configuredUDPParameters()
             route.bind(params, listener: false)
+            #endif
             connection = NWConnection(to: endpoint, using: params)
             setupOutgoingConnection(connection, endpointKey: endpointKey)
             

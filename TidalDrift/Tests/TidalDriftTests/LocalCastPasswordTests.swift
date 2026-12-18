@@ -2,6 +2,23 @@ import XCTest
 @testable import TidalDrift
 
 final class LocalCastPasswordTests: XCTestCase {
+    func testProtectedKeychainRequiresSignedIdentity() {
+        XCTAssertFalse(KeychainService.supportsProtectedStore(identifier: nil, groups: []))
+        XCTAssertFalse(KeychainService.supportsProtectedStore(identifier: "", groups: [""]))
+        XCTAssertTrue(KeychainService.supportsProtectedStore(identifier: "TEAM.example", groups: []))
+        XCTAssertTrue(KeychainService.supportsProtectedStore(identifier: nil, groups: ["TEAM.example"]))
+    }
+
+    func testViewerOverlayPassesThroughLocalControlsOnly() {
+        let frames = ViewerOverlayFrames()
+        frames.frames = [CGRect(x: 100, y: 800, width: 320, height: 40)]
+        XCTAssertTrue(frames.contains(CGPoint(x: 390, y: 820)))
+        XCTAssertFalse(frames.contains(CGPoint(x: 20, y: 820)))
+        XCTAssertFalse(frames.contains(CGPoint(x: 390, y: 100)))
+        frames.frames = []
+        XCTAssertFalse(frames.contains(CGPoint(x: 390, y: 820)))
+    }
+
     private let legacyKey = "localCastHostPassword"
     private let device = DiscoveredDevice(name: "Office", hostname: "office.local", ipAddress: "192.0.2.1", peerId: "1234")
 

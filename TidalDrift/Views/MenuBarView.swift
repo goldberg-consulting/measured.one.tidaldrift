@@ -157,6 +157,30 @@ struct MenuBarView: View {
                     .disabled(!localCast.isHosting && (trust.checking || trust.active == nil))
                 }
             }
+            Button {
+                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                    Task { @MainActor in
+                        let alert = NSAlert()
+                        do {
+                            try await localCast.editHostPassword()
+                            alert.messageText = "Host password saved"
+                            alert.informativeText = localCast.isHosting
+                                ? "Reconnect your devices using the new password."
+                                : "Turn on Metal Streaming Host on a trusted network to connect."
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            alert.messageText = "Metal Streaming"
+                            alert.informativeText = error.localizedDescription
+                        }
+                        alert.runModal()
+                    }
+                }
+            } label: {
+                Label(localCast.isHosting ? "Change Host Password…" : "Set Host Password…", systemImage: "key")
+            }
+            .buttonStyle(.link).font(.caption).padding(.leading, 20)
+            .disabled(localCast.isStartingHosting || isTogglingLocalCast)
             if localCast.isHosting {
                 shareTargetPicker
                 localCastAuthControl
