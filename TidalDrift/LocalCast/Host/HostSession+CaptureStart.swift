@@ -94,33 +94,8 @@ extension HostSession {
             nativeHeight = display.height
         }
 
-        // Cap resolution based on quality preset (ultra=3840, high=2560, etc.),
-        // further reduced by any transport-capacity cap so keyframes stay
-        // deliverable over a non-jumbo link.
-        let maxDimension = effectiveMaxCaptureDimension
-        let scale: Double
-        if nativeWidth > maxDimension || nativeHeight > maxDimension {
-            scale = Double(maxDimension) / Double(max(nativeWidth, nativeHeight))
-        } else {
-            scale = 1.0
-        }
-
-        // Round to even numbers (required for video encoding)
-        let width = Int(Double(nativeWidth) * scale) & ~1
-        let height = Int(Double(nativeHeight) * scale) & ~1
-
-        logger.info("🚀 LocalCast: Capturing at \(width)x\(height) (native: \(nativeWidth)x\(nativeHeight), scale: \(String(format: "%.2f", scale)))")
-
-        guard encoder.setup(
-            width: width,
-            height: height,
-            codec: effectiveCodec,
-            bitrateMbps: effectiveBitrateMbps,
-            fps: configuration.targetFrameRate,
-            quality: configuration.encoderQuality
-        ) else { throw LocalCastError.encoderInitializationFailed }
-        logger.info("✅ Video encoder configured: \(self.effectiveCodec.rawValue), \(self.effectiveBitrateMbps)Mbps, \(self.configuration.targetFrameRate)fps, quality=\(self.configuration.encoderQuality)")
-
+        let (width, height) = VideoStreamPolicy.fit(width: nativeWidth, height: nativeHeight,
+            limit: effectiveMaxCaptureDimension, codec: effectiveCodec)
         try await captureManager.startCapture(
             displayID: displayID,
             width: width,
@@ -139,19 +114,6 @@ extension HostSession {
             logger.info("📐 Stored target PID \(pid) for window resize")
         }
 
-        // Pre-create encoder with placeholder dimensions so the very first
-        // frames don't get silently dropped. The encoder auto-reconfigures
-        // when it receives frames at the actual Retina capture resolution.
-        guard encoder.setup(
-            width: 1920,
-            height: 1080,
-            codec: effectiveCodec,
-            bitrateMbps: effectiveBitrateMbps,
-            fps: configuration.targetFrameRate,
-            quality: configuration.encoderQuality
-        ) else { throw LocalCastError.encoderInitializationFailed }
-        encoder.forceKeyFrame()
-
         try await captureManager.startWindowCapture(
             windowID: windowID,
             frameRate: configuration.targetFrameRate,
@@ -162,18 +124,6 @@ extension HostSession {
     /// Start app-specific capture
     func startAppCapture(processID: pid_t) async throws {
         targetPID = processID
-
-        // Pre-create encoder with placeholder dimensions (auto-reconfigures
-        // to actual Retina resolution on first frame).
-        guard encoder.setup(
-            width: 1920,
-            height: 1080,
-            codec: effectiveCodec,
-            bitrateMbps: effectiveBitrateMbps,
-            fps: configuration.targetFrameRate,
-            quality: configuration.encoderQuality
-        ) else { throw LocalCastError.encoderInitializationFailed }
-        encoder.forceKeyFrame()
 
         try await captureManager.startAppCapture(
             processID: processID,

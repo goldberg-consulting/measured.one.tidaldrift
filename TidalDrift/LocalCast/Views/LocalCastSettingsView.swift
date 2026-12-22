@@ -11,6 +11,7 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastDropToNewest") var dropToNewest = true
     @AppStorage("localCastLossRecovery") var lossRecovery = true
     @AppStorage("localCastRegionAware") var regionAware = false
+    @AppStorage("localCastRefineEdges") var refineEdges = true
     @AppStorage("localCastFEC") var forwardErrorCorrection = false
     @AppStorage("localCastLatencyMode") var latencyMode: LocalCastConfiguration.LatencyMode = .low
     @AppStorage("localCastCaptureCursor") var captureCursor = false
@@ -20,6 +21,14 @@ struct LocalCastSettingsView: View {
     
     @StateObject private var permissions = LocalCastPermissions()
     @ObservedObject private var service = LocalCastService.shared
+
+    /// Reflect picker changes immediately, including before hosting starts.
+    private var hostConfiguration: LocalCastConfiguration {
+        var configuration = service.configuration
+        configuration.codec = codec
+        configuration.maxDimensionOverride = maxDimension
+        return configuration
+    }
     
     var body: some View {
         ScrollView {
@@ -67,10 +76,11 @@ struct LocalCastSettingsView: View {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
 
-                // Live quality controls (always visible, marked "LIVE" when hosting)
+                // A listener waiting for the next viewer is not a live stream.
                 StreamingQualityControlView(
                     tuning: service.streamingTuning,
-                    isLive: service.isHosting
+                    isLive: service.isSharing,
+                    hostConfiguration: hostConfiguration
                 )
                 .padding(12)
                 .background(
@@ -79,12 +89,14 @@ struct LocalCastSettingsView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(service.isHosting ? Color.red.opacity(0.3) : Color.clear, lineWidth: 1)
+                        .strokeBorder(service.isSharing ? Color.red.opacity(0.3) : Color.clear, lineWidth: 1)
                 )
                 
                 if service.isHosting {
                     HStack(spacing: 6) {
-                        if service.isApplyingSettings {
+                        if !service.isSharing {
+                            Label(service.viewerStatus, systemImage: "display")
+                        } else if service.isApplyingSettings {
                             ProgressView().scaleEffect(0.7)
                             Text("Applying codec/resolution to the live stream...")
                         } else {
@@ -137,7 +149,7 @@ struct LocalCastSettingsView: View {
                             Text(option.label).tag(option.value)
                         }
                     }
-                    .help("Caps the captured frame's longest edge (aspect ratio preserved). Native streams the full panel resolution; Automatic follows quality tuning. A viewer resolution override takes precedence. Applies to the live stream.")
+                    .help("Sets the longest edge in pixels and preserves the aspect ratio. Native requests the full source size. Automatic follows the quality slider. Fine-tuning overrides this choice within codec limits.")
 
                     Toggle("Adaptive bitrate", isOn: $adaptiveQuality)
                         .help("Automatically lowers bitrate when the link drops packets so motion (e.g. dragging) stays smooth, then restores quality when it clears. Host-side; applies live.")
@@ -179,9 +191,14 @@ struct LocalCastSettingsView: View {
                         .help("Send only changed screen regions as crisp lossless tiles, falling back to full-frame video on large motion. Reduces bandwidth and sharpens static content (text, UI), especially on large/ultrawide displays. Host-side; applies live.")
 
                     if regionAware {
-                        Text("Experimental. Best for desktop/text work; large continuous motion still uses full-frame video. Both Macs must run a build with region-aware support.")
-                            .font(.caption)
-                            .foregroundColor(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Sharpen text after motion", isOn: $refineEdges)
+                            Text("After 100 ms without motion, the host sends a limited set of lossless patches for text and edges to supported Mac viewers.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.leading, 20)
                     }
                 }
                 .padding(.leading, 8)
@@ -256,6 +273,7 @@ struct LocalCastSettingsView: View {
         .onChange(of: adaptiveQuality) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: forwardErrorCorrection) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: regionAware) { _ in service.applyLiveResilienceSettingsFromDefaults() }
+        .onChange(of: refineEdges) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: captureCursor) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: transportProfile) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: thermalThrottle) { _ in service.applyLiveResilienceSettingsFromDefaults() }

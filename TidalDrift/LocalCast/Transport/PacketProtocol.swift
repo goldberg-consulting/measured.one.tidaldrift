@@ -28,6 +28,8 @@ struct LocalCastPacket {
         case clipboardFetchRequest = 23 // Host asks the client to connect and push offered clipboard content (payload: offer token)
         case requestH264 = 25        // Authenticated viewer requests session-only HEVC fallback
         case clipboardActionResult = 24 // Completion/failure of an explicit paste or targeted file drop
+        case mediaFeedback = 26      // Authenticated viewer capabilities and last decoded video sequence
+        case refinement = 27         // Optional BGRA patch. Sequence references its full video picture.
     }
     
     static let headerSize = 13 // 1 (type) + 4 (seq) + 8 (timestamp)
@@ -78,4 +80,34 @@ struct LocalCastClientTelemetry: Codable {
     let latencyMs: Double
     let bufferDepth: Int
     let bitrateMbps: Double
+}
+
+/// Sent after authentication and repeated with heartbeats. Old hosts ignore
+/// the new packet type. An old viewer never opts in to new video framing.
+struct ViewerMediaFeedback: Equatable {
+    let acceptsTiles: Bool
+    let decodedSequence: UInt32?
+
+    init(acceptsTiles: Bool, decodedSequence: UInt32?) {
+        self.acceptsTiles = acceptsTiles
+        self.decodedSequence = decodedSequence
+    }
+
+    // Version 1 implies length-prefixed video. Tile-capable v1 viewers also
+    // understand optional refinements that never advance the media sequence.
+    var payload: Data {
+        var data = Data([1, acceptsTiles ? 1 : 0])
+        if let decodedSequence {
+            withUnsafeBytes(of: decodedSequence.bigEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    init?(payload: Data) {
+        guard payload.count == 2 || payload.count == 6,
+              payload.first == 1, payload[payload.startIndex + 1] <= 1 else { return nil }
+        acceptsTiles = payload[payload.startIndex + 1] == 1
+        decodedSequence = payload.count == 6
+            ? payload.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } : nil
+    }
 }

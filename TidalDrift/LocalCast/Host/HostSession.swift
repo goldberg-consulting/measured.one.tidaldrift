@@ -81,14 +81,30 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     private let sessionStateLock = NSLock()
 
     private var _sequenceNumber: UInt32 = 0
+    private var startup = VideoStartup()
+    private var viewerFeedback: ViewerMediaFeedback?
+    private var videoFpsLimit = Int.max
+    private var videoSize: (width: Int, height: Int)?
+    private var codecFpsCap: Int { sessionStateLock.withLock { videoFpsLimit } }
+    private let refiner = SettledPictureRefiner()
 
-    /// Atomically advance and return the packet sequence number. Called from
-    /// both the encoder callback queue (video) and the capture queue (tiles).
-    private func nextSequenceNumber() -> UInt32 {
-        sessionStateLock.lock()
-        defer { sessionStateLock.unlock() }
-        _sequenceNumber &+= 1
-        return _sequenceNumber
+    private func receiveMediaFeedback(_ feedback: ViewerMediaFeedback) {
+        sessionStateLock.withLock {
+            guard _clientEndpoint != nil, _authState == .authenticated else { return }
+            // Capabilities are stable for the lifetime of an authenticated viewer.
+            if viewerFeedback == nil {
+                viewerFeedback = feedback
+                encoder.useLengthPrefixedVideo = true
+                if !feedback.acceptsTiles { _pendingFullRefresh = true }
+            }
+            if let sequence = feedback.decodedSequence {
+                startup.acknowledge(sequence, through: _sequenceNumber)
+            }
+        }
+    }
+
+    var useRegionCapture: Bool {
+        sessionStateLock.withLock { storedConfiguration.regionAware && viewerFeedback?.acceptsTiles != false }
     }
 
     // MARK: - Auth state machine
@@ -126,8 +142,8 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         sessionStateLock.withLock { fallbackActive ? .h264 : storedConfiguration.codec }
     }
 
-    /// Rebuild only the encoder. Keep the host preference intact for the next
-    /// connection and allow at most one replacement attempt per session key.
+    /// Keep the host preference intact. Rebuild capture as well if the
+    /// compatibility codec needs a different size or cadence.
     func requestH264Fallback() {
         guard let key = sessionKey, access == .authenticated else { return }
         let shouldSwitch = sessionStateLock.withLock {
@@ -139,6 +155,23 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         captureTransitions.enqueue { [weak self] in
             guard let self, self.isRunning, self.hasActiveClient, self.sessionKey == key,
                   self.configuration.codec == .hevc, !self.isCapturePaused else { return }
+            if let size = self.sessionStateLock.withLock({ self.videoSize }) {
+                let (w, h) = VideoStreamPolicy.fit(width: size.width, height: size.height,
+                    limit: self.effectiveMaxCaptureDimension, codec: .h264)
+                let limit = VideoStreamPolicy.fps(120, codec: .h264, width: w, height: h)
+                if w != size.width || h != size.height || limit < 120 {
+                    self.stopWindowTracking()
+                    await self.captureManager.stopCapture()
+                    self.encoder.invalidate()
+                    guard self.isRunning, self.sessionKey == key else { return }
+                    self.sessionStateLock.withLock { self.fallbackActive = true }
+                    self.withCaptureState { self.captureActive = false }
+                    self.transport.resetMediaPacing()
+                    self.beginCaptureForClient()
+                    return
+                }
+                self.sessionStateLock.withLock { self.videoFpsLimit = limit }
+            }
             guard self.encoder.switchToH264() else {
                 if let peer = self.clientEndpoint, self.sessionKey == key {
                     self.sendStreamError("H.264 fallback unavailable. Try a lower resolution.", to: peer)
@@ -200,6 +233,16 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// restarted in place. Fires on the transport queue.
     var onTransportDied: (() -> Void)?
 
+    // A listening host can be idle. Only report a live share once this
+    // host has submitted an encoded picture for this viewer.
+    enum ViewerState { case waiting, connecting, streaming, paused }
+    var onViewerStateChanged: (() -> Void)?
+    var viewerState: ViewerState {
+        guard isRunning, hasActiveClient else { return .waiting }
+        if isCapturePaused { return .paused }
+        return sessionStateLock.withLock { _hasSentFirstVideoPacket ? .streaming : .connecting }
+    }
+
     /// Whether the UDP listener has terminally died. The hosting watchdog
     /// polls this to catch listeners killed across a sleep/DarkWake cycle
     /// whose failure callback was missed.
@@ -246,18 +289,15 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         get { sessionStateLock.lock(); defer { sessionStateLock.unlock() }; return _lastClientPacketAt }
         set { sessionStateLock.lock(); _lastClientPacketAt = newValue; sessionStateLock.unlock() }
     }
-    private static let clientIdleTimeout: TimeInterval = 10
+    // The viewer sends a heartbeat every second, including on a static screen.
+    static let clientIdleTimeout: TimeInterval = 6
+    private var pendingCaptureStops = 0   // sessionStateLock
 
     /// True once we have actually transmitted at least one encoded video
     /// packet to the current client. Used to log the first send so it's
     /// trivial to confirm in a log capture whether the host pipeline
     /// reached the network.
     private var _hasSentFirstVideoPacket = false
-    private var hasSentFirstVideoPacket: Bool {
-        get { sessionStateLock.lock(); defer { sessionStateLock.unlock() }; return _hasSentFirstVideoPacket }
-        set { sessionStateLock.lock(); _hasSentFirstVideoPacket = newValue; sessionStateLock.unlock() }
-    }
-
     /// ScreenCaptureKit only runs while a viewer is connected. Hosting
     /// without a client used to capture at full frame rate and burn CPU
     /// even though the encoder guard discarded every frame.
@@ -443,9 +483,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             }
             guard self.withCaptureState({ self.captureActive }) else { return }
             self.applyAdaptiveBitrate()
-            let fps = min(self.lastRequestedFps, cap)
+            let fps = min(self.lastRequestedFps, cap, self.codecFpsCap)
             self.encoder.updateLiveParameters(fps: fps)
-            Task { await self.captureManager.updateFrameRate(fps) }
+            self.captureManager.enqueueFrameRate(fps)
         }
     }
 
@@ -465,6 +505,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         updated.inputRateLimit = previous.inputRateLimit
         // Pacing is a session-level choice so switching it never reorders queued frames.
         updated.networkTuning = previous.networkTuning
+        if previous.codec != newConfig.codec {
+            sessionStateLock.withLock { fallbackActive = false; fallbackRequested = false }
+        }
         configuration = updated
         transport.fecEnabled = newConfig.forwardErrorCorrection
         if previous.transportProfile != newConfig.transportProfile {
@@ -580,38 +623,20 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
     }
 
-    // MARK: - Adaptive bitrate (AIMD on client loss signals)
-    //
-    // The client requests a keyframe whenever reassembly abandons an incomplete
-    // frame (a lost fragment). Clustered keyframe requests are a congestion
-    // signal: we multiplicatively shrink the encoder bitrate so motion frames
-    // become small enough to survive the link (the cause of "no interim frames
-    // while dragging"), then additively restore toward the configured target
-    // after a quiet period. Gated by `configuration.adaptiveQuality`.
-    private var adaptiveScale: Double = 1.0
-    private var lastAdaptiveDecrease = Date.distantPast
-    private var adaptiveGraceUntil = Date.distantPast
-    private var adaptiveRecoveryTimer: DispatchSourceTimer?
-    private let adaptiveQueue = DispatchQueue(label: "com.tidaldrift.localcast.adaptive")
-    private static let adaptiveMinScale = 0.25
-    private static let adaptiveDecreaseFactor = 0.8
-    private static let adaptiveIncreaseStep = 0.1
-    private static let adaptiveDecreaseCooldown: TimeInterval = 0.5
-    private static let adaptiveRecoveryQuiet: TimeInterval = 2.5
+    // MARK: - Adaptive bitrate
 
-    // Ceiling for adaptive recovery. Once a transport-capacity reduction has cut
-    // the bitrate, recovery must not climb back above the cut level, or a
-    // restored full bitrate would re-inflate keyframes past the fragment cap and
-    // oscillate. Only ever lowered (during a capacity cut) and reset on a fresh
-    // session/client. Read and written on adaptiveQueue.
-    private var adaptiveCapacityCeiling: Double = 1.0
+    // Keep all bitrate decisions, including the startup grace period, on the
+    // same queue as live tuning and thermal throttling.
+    private let adaptiveQueue = DispatchQueue(label: "com.tidaldrift.localcast.adaptive")
+    private var bitratePolicy = StreamingBitratePolicy()
+    private var adaptiveScale: Double { bitratePolicy.scale }
 
     // MARK: - Transport capacity reduction (deterministic, runs even when adaptiveQuality is off)
     //
     // When the transport reports a droppable frame that exceeds the receiver's
     // fragment cap, the host steps encode load down until keyframes fit: first
     // the bitrate (a couple of multiplicative cuts via the adaptive machinery),
-    // then the capture resolution (3840 -> 2560 -> 1920 -> 1280). This is a
+    // then the capture resolution (5K -> 3840 -> 2560 -> 1920 -> 1280). This is a
     // correctness path: without it a 4K ultra keyframe over a non-jumbo link is
     // dropped at reassembly and the client shows "no video". It therefore
     // engages regardless of configuration.adaptiveQuality. It only steps down
@@ -633,29 +658,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         set { capacityLock.lock(); _capacityRestartInFlight = newValue; capacityLock.unlock() }
     }
     private static let capacityMaxBitrateCuts = 2
-    private static let capacityDimensionLadder = [2560, 1920, 1280]
 
     private func noteClientTelemetry(_ telemetry: LocalCastClientTelemetry) {
         updateAutoTransportProfile(telemetry)
         transport.notePacingTelemetry(droppedPerSec: telemetry.droppedPerSec)
-        guard configuration.adaptiveQuality else { return }
-        let now = Date()
-        guard now >= adaptiveGraceUntil else { return }
-
+        let now = ProcessInfo.processInfo.systemUptime
         adaptiveQueue.async { [weak self] in
             guard let self else { return }
-            if telemetry.droppedPerSec > 0,
-               now.timeIntervalSince(self.lastAdaptiveDecrease) >= Self.adaptiveDecreaseCooldown,
-               self.adaptiveScale > Self.adaptiveMinScale {
-                self.adaptiveScale = max(Self.adaptiveMinScale, self.adaptiveScale * Self.adaptiveDecreaseFactor)
-                self.lastAdaptiveDecrease = now
-                self.applyAdaptiveBitrate()
-                self.logger.info("📉 Adaptive bitrate down from telemetry: dropped=\(telemetry.droppedPerSec), recovered=\(telemetry.fecRecoveredPerSec), scale=\(String(format: "%.2f", self.adaptiveScale))")
-            } else if telemetry.droppedPerSec == 0 {
-                // FEC is either keeping up (recovered > 0) or the link is clean.
-                // Schedule a conservative recovery toward the configured target.
-                self.scheduleAdaptiveRecovery()
-            }
+            let previous = self.adaptiveScale
+            self.bitratePolicy.observe(droppedFrames: telemetry.droppedPerSec, at: now,
+                                       enabled: self.configuration.adaptiveQuality)
+            guard previous != self.adaptiveScale else { return }
+            self.applyAdaptiveBitrate()
+            self.logger.info("Adaptive bitrate: dropped=\(telemetry.droppedPerSec), recovered=\(telemetry.fecRecoveredPerSec), scale=\(String(format: "%.2f", self.adaptiveScale))")
         }
     }
 
@@ -811,17 +826,14 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     // MARK: - Client idle timer
 
-    /// Standalone timer backing the idle-drop check. The check also runs in
-    /// the capture frame callback, but when capture is not delivering (failed
-    /// start, exhausted restart budget) that callback never fires, and a dead
-    /// client would hold the endpoint and the auth slot forever, locking out
-    /// every reconnect attempt on an auth-enabled host.
+    /// Serialize expiry with incoming heartbeats and authentication. A stuck
+    /// encoder, sleeping display or failed capture must not stall this check.
     private var clientIdleTimer: DispatchSourceTimer?
 
     private func startClientIdleTimer() {
         clientIdleTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: adaptiveQueue)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
+        let timer = transport.makeReceiveTimer()
+        timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
             self.dropClientIfIdle()
@@ -832,60 +844,72 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     /// Start ScreenCaptureKit once a client is connected and authenticated.
     func beginCaptureForClient() {
-        guard isRunning, hasActiveClient, authState == .authenticated else { return }
         // Claim the capture slot synchronously. ScreenCaptureKit setup happens
         // in the async task below, so without claiming up front a burst of
         // client packets (heartbeat + keyframe request arriving together) would
         // each pass this guard and start a second SCStream on top of the first.
         let claim = withCaptureState { () -> UInt64? in
-            guard !captureActive, captureFailurePolicy.canStart() else { return nil }
+            guard !captureActive, captureFailurePolicy.canStart(),
+                  sessionStateLock.withLock({ running && _clientEndpoint != nil && _authState == .authenticated })
+            else { return nil }
             captureActive = true
             return captureGeneration
         }
         guard let claim else { return }
-        beginStreamActivity()
-
-        Task {
-            await captureTransitions.run { [weak self] in
-                guard let self, self.isRunning, self.hasActiveClient, self.authState == .authenticated,
-                      self.withCaptureState({ self.captureGeneration == claim && !self.captureFailurePolicy.isPaused }) else { return }
-                do {
-                    // Region-aware tiles need tightly-packed BGRA; the default video
-                    // path captures NV12. Choose the capture format from the current
-                    // mode before the stream is created.
-                    self.captureManager.regionAwareCapture = self.configuration.regionAware
-                    switch self.captureTarget {
-                    case .fullDisplay:
-                        try await self.startFullDisplayCapture()
-                    case .window(let windowID, let title):
-                        self.logger.info("🪟 Starting window capture: '\(title)' (ID: \(windowID))")
-                        try await self.startWindowCapture(windowID: windowID)
-                    case .app(let processID, let name):
-                        self.logger.info("📱 Starting app capture: '\(name)' (PID: \(processID))")
-                        try await self.startAppCapture(processID: processID)
-                    }
-                    self.updateInputBounds()
-                    self.startWindowTracking()
-                    // A fresh capture/encoder starts at the configured fps/bitrate;
-                    // re-impose any active thermal caps on the new session.
-                    self.settingsRecovery.captureStarted()
-                    self.restoreStreamingParameters()
-                    self.refreshThermalPolicy(force: true)
-                    self.forceInitialKeyframes()
-                    self.logger.info("✅ Capture started for connected client")
-                } catch {
-                    self.logger.error("❌ Failed to start capture for client: \(error.localizedDescription)")
-                    guard await self.finishFailedStart(error, claim: claim) else { return }
-                    if self.restorePreviousCaptureSettings(after: error) {
-                        self.beginCaptureForClient()
-                        return
-                    }
-                    if let endpoint = self.clientEndpoint {
-                        self.sendStreamError(error.localizedDescription, to: endpoint)
-                    }
-                    self.recoverFromCaptureStartFailure(error)
+        captureTransitions.enqueue { [weak self] in
+            guard let self, self.isRunning, self.hasActiveClient, self.authState == .authenticated,
+                  self.withCaptureState({
+                      guard self.captureGeneration == claim, !self.captureFailurePolicy.isPaused else { return false }
+                      self.beginStreamActivity()
+                      return true
+                  }) else { return }
+            do {
+                // Region-aware tiles need tightly-packed BGRA; the default video
+                // path captures NV12. Choose the capture format from the current
+                // mode before the stream is created.
+                self.captureManager.regionAwareCapture = self.useRegionCapture
+                switch self.captureTarget {
+                case .fullDisplay:
+                    try await self.startFullDisplayCapture()
+                case .window(let windowID, let title):
+                    self.logger.info("🪟 Starting window capture: '\(title)' (ID: \(windowID))")
+                    try await self.startWindowCapture(windowID: windowID)
+                case .app(let processID, let name):
+                    self.logger.info("📱 Starting app capture: '\(name)' (PID: \(processID))")
+                    try await self.startAppCapture(processID: processID)
                 }
+                guard self.confirmCaptureStart(claim) else { return }
+                self.updateInputBounds()
+                self.startWindowTracking()
+                // A fresh capture/encoder starts at the configured fps/bitrate;
+                // re-impose any active thermal caps on the new session.
+                self.settingsRecovery.captureStarted()
+                self.restoreStreamingParameters()
+                self.refreshThermalPolicy(force: true)
+                self.logger.info("✅ Capture started for connected client")
+            } catch {
+                self.logger.error("❌ Failed to start capture for client: \(error.localizedDescription)")
+                guard await self.finishFailedStart(error, claim: claim) else { return }
+                if self.restorePreviousCaptureSettings(after: error) {
+                    self.beginCaptureForClient()
+                    return
+                }
+                if let endpoint = self.clientEndpoint {
+                    self.sendStreamError(error.localizedDescription, to: endpoint)
+                }
+                self.recoverFromCaptureStartFailure(error)
             }
+        }
+    }
+
+    /// An SCStream start can finish after the viewer closed the window.
+    /// Its queued teardown owns the stream and must be the last operation
+    /// for that viewer, even if a replacement viewer already authenticated.
+    func confirmCaptureStart(_ generation: UInt64) -> Bool {
+        withCaptureState {
+            guard captureActive, captureGeneration == generation, !captureFailurePolicy.isPaused else { return false }
+            captureFailurePolicy.displayBecameAvailable()
+            return true
         }
     }
 
@@ -941,17 +965,21 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         endStreamActivity()
         releaseUserActivityAssertion()
         stopWindowTracking()
+        cancelDimensionUpdate()
+        transport.resetMediaPacing()
 
-        Task {
-            await captureTransitions.run { [weak self] in
-                guard let self, !self.hasActiveClient else { return }
-                await self.captureManager.stopCapture()
-                // A headless-session virtual display has no viewer left;
-                // release it so the machine can sleep normally. The next
-                // connect recreates it if still needed.
-                self.virtualDisplay.destroy()
-                self.logger.info("⏸️ LocalCast: suspended capture (no active viewer)")
-            }
+        // Put the stop in the FIFO *before* reopening authentication. Checking
+        // hasActiveClient later could skip the stop on a rapid reconnect.
+        captureTransitions.enqueue { [weak self] in
+            guard let self else { return }
+            self.stopWindowTracking()
+            await self.captureManager.stopCapture()
+            self.encoder.invalidate()
+            self.inputInjector.captureBounds = nil
+            self.targetPID = nil
+            self.virtualDisplay.destroy()
+            self.sessionStateLock.withLock { self.pendingCaptureStops -= 1 }
+            self.logger.info("Stopped viewer capture. Host listener remains available.")
         }
     }
 
@@ -989,7 +1017,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             guard let self else { return }
 
             self.lastRequestedFps = fps
-            let cappedFps = min(fps, self.thermalFpsCap)
+            let cappedFps = min(fps, self.thermalFpsCap, self.codecFpsCap)
             let cappedBitrate = max(Int(Double(bitrate) * self.adaptiveScale * self.thermalBitrateScale), 5)
 
             self.encoder.updateLiveParameters(
@@ -1001,9 +1029,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
             guard self.withCaptureState({ self.captureActive }) else { return }
 
-            Task {
-                await self.captureManager.updateFrameRate(cappedFps)
-            }
+            self.captureManager.enqueueFrameRate(cappedFps)
         }
     }
 
@@ -1014,7 +1040,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         restored.maxDimensionOverride = previous.configuration.maxDimensionOverride
         restored.qualityPreset = previous.configuration.qualityPreset
         restored.regionAware = previous.configuration.regionAware
-        configuration = restored
+        sessionStateLock.withLock {
+            storedConfiguration = restored
+            fallbackActive = false
+            fallbackRequested = false
+        }
         storeStreamingParameters(previous.parameters)
         let message = "Could not apply streaming settings. Restoring the previous working settings: \(error.localizedDescription)"
         onSettingsApplyFailed?(message)
@@ -1028,13 +1058,14 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         adaptiveQueue.async { [weak self] in
             guard let self, self.isRunning else { return }
             self.lastRequestedFps = parameters.fps
+            let cappedFps = min(parameters.fps, self.thermalFpsCap, self.codecFpsCap)
             self.encoder.updateLiveParameters(
-                fps: min(parameters.fps, self.thermalFpsCap),
+                fps: cappedFps,
                 quality: parameters.quality,
                 keyframeIntervalSeconds: parameters.keyframeInterval
             )
             self.applyAdaptiveBitrate()
-            Task { await self.captureManager.updateFrameRate(min(parameters.fps, self.thermalFpsCap)) }
+            self.captureManager.enqueueFrameRate(cappedFps)
         }
     }
 
@@ -1087,25 +1118,46 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     // MARK: - ScreenCaptureManagerDelegate
 
+    func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
+        let preferred = effectiveCodec
+        let tuning = streamingParameters
+        let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
+                                             enabled: configuration.thermalThrottle)
+        let requested = min(tuning?.fps ?? frameRate, thermal.frameRateCap)
+        let bitrate = max(5, Int(Double(effectiveBitrateMbps) * thermal.bitrateScale))
+        let quality = tuning?.quality ?? configuration.encoderQuality
+        for codec in preferred == .hevc ? [preferred, .h264] : [preferred] {
+            let (w, h) = VideoStreamPolicy.fit(width: width, height: height,
+                limit: effectiveMaxCaptureDimension, codec: codec)
+            let fpsLimit = VideoStreamPolicy.fps(120, codec: codec, width: w, height: h)
+            let fps = min(requested, fpsLimit)
+            guard encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
+                                fps: fps, quality: quality, allowDimensionFallback: false) else { continue }
+            sessionStateLock.withLock {
+                videoSize = (w, h)
+                videoFpsLimit = fpsLimit
+                if codec != preferred { fallbackActive = true }
+            }
+            forceInitialKeyframes()
+            return (w, h, fps)
+        }
+        throw LocalCastError.encoderInitializationFailed
+    }
+
     func screenCaptureManager(_ manager: ScreenCaptureManager, stream: SCStream, didOutput sampleBuffer: CMSampleBuffer) {
         // Skip the encode pipeline when no client is connected and authenticated.
         // ScreenCaptureKit delivers frames at the configured frame rate even
         // with zero viewers; without this guard the host burns ~300-900% CPU on
         // VTCompressionSessionEncodeFrame just to discard the encoded output.
-        guard hasActiveClient else { return }
-        guard authState == .authenticated else { return }
-
-        // Drop the client endpoint when no packets have arrived for the
-        // idle timeout.
-        if dropClientIfIdle() {
-            return
-        }
+        guard sessionStateLock.withLock({
+            running && _clientEndpoint != nil && _authState == .authenticated && pendingCaptureStops == 0
+        }) else { return }
 
         // Region-aware: try to send only the changed region as tiles. Returns
         // true when handled (tiles sent or idle no-op); false means fall through
         // to full-frame video.
-        if configuration.regionAware,
-           let change = manager.lastFrameChange,
+        let regions = useRegionCapture
+        if regions, let change = manager.lastFrameChange,
            handleRegionAware(sampleBuffer, change: change) {
             return
         }
@@ -1125,6 +1177,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             return
         }
 
+        guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if regions, configuration.refineEdges != false,
+           sessionStateLock.withLock({ viewerFeedback?.acceptsTiles == true }),
+           CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA {
+            let budget = min(PictureRefinement.maximumBytes, effectiveBitrateMbps * 1_000)
+            refiner.stage(image, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                          budget: budget) { [weak self, weak stream] sequence, data in
+                guard let self, let stream, self.captureManager.isCurrentOutputStream(stream) else { return }
+                self.sendRefinement(sequence: sequence, payload: data)
+            }
+        } else {
+            refiner.cancel()
+        }
         lastEncodedFrameAt = Date()
         encoder.encode(sampleBuffer) { message in
             self.recoverCapture(after: LocalCastError.connectionFailed(message), from: stream)
@@ -1140,7 +1205,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
         // Periodic / requested full refresh forces a VIDEO keyframe to heal any
         // lost tiles and to seed the client canvas at session start.
-        if pendingFullRefresh || now.timeIntervalSince(lastFullRefresh) >= Self.regionFullRefreshInterval {
+        if pendingFullRefresh || encoder.hasPendingForceKeyFrame
+            || now.timeIntervalSince(lastFullRefresh) >= Self.regionFullRefreshInterval {
+            // Idle callbacks without a surface cannot satisfy a sync request.
+            guard CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return true }
             pendingFullRefresh = false
             lastFullRefresh = now
             frameMode = .video
@@ -1150,12 +1218,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
 
         // Nothing changed: send nothing.
-        if change.isIdle || change.coverage <= 0 || change.dirtyRects.isEmpty {
-            return true
-        }
+        if change.isIdle || change.coverage <= 0 { return true }
+        refiner.cancel()
 
         // Large change -> VIDEO (entering from TILE forces a keyframe).
-        if change.coverage >= Self.regionVideoCoverage || isLikelyMotion(change) {
+        if change.dirtyRects.isEmpty || change.coverage >= Self.regionVideoCoverage || isLikelyMotion(change) {
             if frameMode == .tile {
                 encoder.forceKeyFrame()
                 lastFullRefresh = now
@@ -1170,10 +1237,20 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         lowCoverageStreak = change.coverage <= Self.regionTileMaxCoverage ? lowCoverageStreak + 1 : 0
         if frameMode == .video {
             guard lowCoverageStreak >= Self.regionLowStreakNeeded else { return false }
+            // Video callbacks run asynchronously. Finish the last motion
+            // picture before allocating the first dependent tile sequence.
+            guard encoder.flushPendingFrames(), !encoder.hasPendingForceKeyFrame else {
+                encoder.forceKeyFrame()
+                return false
+            }
             frameMode = .tile
         }
 
-        return sendDirtyTiles(sampleBuffer, rects: change.dirtyRects)
+        if sendDirtyTiles(sampleBuffer, rects: change.dirtyRects) { return true }
+        frameMode = .video
+        lowCoverageStreak = 0
+        encoder.forceKeyFrame()
+        return false
     }
 
     /// Multiple dirty rects with non-trivial coverage usually means motion
@@ -1216,19 +1293,13 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             return false
         }
 
-        let packet = LocalCastPacket(
-            type: .tileUpdate,
-            sequenceNumber: nextSequenceNumber(),
-            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
-            payload: payload
-        )
-        sendPacketToClient(packet)
+        enqueueMedia(.tileUpdate, payload: payload)
         return true
     }
 
     /// Copy a tightly packed BGRA sub-rectangle out of a 32BGRA pixel buffer.
     private func cropBGRA(_ pixelBuffer: CVPixelBuffer, x: Int, y: Int, w: Int, h: Int) -> Data? {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
@@ -1248,11 +1319,40 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         return out
     }
 
-    private func sendPacketToClient(_ packet: LocalCastPacket) {
-        if let connection = clientConnection {
-            transport.send(packet: packet, on: connection)
-        } else if let endpoint = clientEndpoint {
+    private func sendRefinement(sequence: UInt32, payload: Data) {
+        sessionStateLock.withLock {
+            guard running, _authState == .authenticated, pendingCaptureStops == 0, viewerFeedback?.acceptsTiles == true,
+                  storedConfiguration.regionAware, storedConfiguration.refineEdges != false,
+                  _sequenceNumber == sequence, let endpoint = _clientEndpoint else { return }
+            let packet = LocalCastPacket(type: .refinement, sequenceNumber: sequence,
+                                         timestamp: Date().timeIntervalSince1970, payload: payload)
             transport.send(packet: packet, to: endpoint)
+        }
+    }
+
+    /// Bind sequence, destination and transport key to one viewer. Once
+    /// teardown starts, no old capture callback can target the next viewer.
+    private func enqueueMedia(_ type: LocalCastPacket.PacketType, payload: Data,
+                              keyFrame: Bool = false, pts: CMTime? = nil) {
+        let first = sessionStateLock.withLock { () -> Bool in
+            guard running, _authState == .authenticated, pendingCaptureStops == 0,
+                  let endpoint = _clientEndpoint else { return false }
+            _sequenceNumber &+= 1
+            let packet = LocalCastPacket(type: type, sequenceNumber: _sequenceNumber,
+                                         timestamp: Date().timeIntervalSince1970, payload: payload)
+            if let pts { refiner.encoded(pts: pts, sequence: _sequenceNumber) }
+            if let connection = _clientConnection {
+                transport.send(packet: packet, on: connection, isKeyFrame: keyFrame)
+            } else {
+                transport.send(packet: packet, to: endpoint, isKeyFrame: keyFrame)
+            }
+            guard type == .videoFrame, !_hasSentFirstVideoPacket else { return false }
+            _hasSentFirstVideoPacket = true
+            return true
+        }
+        if first {
+            logger.info("First video packet sent to viewer")
+            onViewerStateChanged?()
         }
     }
 
@@ -1268,7 +1368,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         guard isRunning, hasActiveClient else { return nil }
         let stopRequested = CaptureFailurePolicy.isStopRequest(error)
         guard let claim = withCaptureState({ () -> (generation: UInt64, viewer: UInt64)? in
-            guard captureActive, !captureFailurePolicy.isPaused else { return nil }
+            // While the old stop is queued its SCStream can still be current,
+            // even though the next viewer has already claimed capture.
+            guard captureActive, !captureFailurePolicy.isPaused,
+                  sessionStateLock.withLock({ pendingCaptureStops == 0 }) else { return nil }
             if stopRequested {
                 // Observe a live stream's stop immediately, before a queued
                 // display change can replace it. A retired stream has no say.
@@ -1326,6 +1429,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         inputInjector.releaseHeldInput()
         inputInjector.restoreApps()
         stopClipboardSync()
+        onViewerStateChanged?()
         if let endpoint = clientEndpoint {
             sendStreamError(StreamResponse.pausedMessage, to: endpoint)
         }
@@ -1335,40 +1439,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     func videoEncoder(_ encoder: VideoEncoder, didOutput packet: Data, isKeyFrame: Bool, timestamp: CMTime) {
         if isCaptureActive { settingsRecovery.encodedFrame() }
-        // Prefer using the stored connection for reliable delivery
-        guard hasActiveClient else { return }
-
-        // Auth gate: never send encoded video to an unauthenticated client.
-        // Without this, frames start flowing the moment the client's first
-        // UDP packet arrives (authRequest) and the host burns bandwidth
-        // encrypting + transmitting frames the client cannot decrypt.
-        guard authState == .authenticated else { return }
-
-        let castPacket = LocalCastPacket(
-            type: .videoFrame,
-            sequenceNumber: nextSequenceNumber(),
-            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
-            payload: packet
-        )
-
-        // Use the connection directly if available, otherwise fall back to endpoint
-        if let connection = clientConnection {
-            transport.send(packet: castPacket, on: connection, isKeyFrame: isKeyFrame)
-        } else if let endpoint = clientEndpoint {
-            transport.send(packet: castPacket, to: endpoint, isKeyFrame: isKeyFrame)
-        }
-
-        if !hasSentFirstVideoPacket {
-            hasSentFirstVideoPacket = true
-            let target: String
-            if let endpoint = clientEndpoint {
-                target = String(describing: endpoint)
-            } else {
-                target = "unknown"
-            }
-            logger.info("📤 LocalCast: first video packet sent (\(packet.count) bytes, keyframe=\(isKeyFrame), to \(target))")
-            lcDebug("📤 LocalCast: first video packet sent (\(packet.count) bytes, keyframe=\(isKeyFrame), to \(target))")
-        }
+        enqueueMedia(.videoFrame, payload: packet, keyFrame: isKeyFrame, pts: timestamp)
     }
 
     // MARK: - UDPTransportDelegate
@@ -1411,11 +1482,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
         transport.pacingBypassed = loopback
         if isNewClient {
+            onViewerStateChanged?()
             transport.resetMediaPacing()
-            // Fresh viewer: reset adaptation and ignore the connect-time keyframe
-            // requests (which aren't loss) for a short grace window.
-            resetAdaptiveBitrate()
-            adaptiveGraceUntil = Date().addingTimeInterval(4)
+            resetAdaptiveBitrate(graceUntil: ProcessInfo.processInfo.systemUptime + 4)
             // Region-aware state (frameMode, lowCoverageStreak, lastFullRefresh)
             // is owned by the capture thread; _pendingFullRefresh (set above
             // under the lock) makes handleRegionAware reset it to VIDEO on the
@@ -1444,6 +1513,12 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         replayWindow = HostReplayWindow()
         fallbackActive = false
         fallbackRequested = false
+        viewerFeedback = nil
+        encoder.useLengthPrefixedVideo = false
+        startup.reset()
+        videoSize = nil
+        videoFpsLimit = Int.max
+        refiner.cancel()
         if storedConfiguration.requireAuthentication { _authState = .waitingForAuth }
     }
 
@@ -1452,7 +1527,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         sessionStateLock.lock()
         forgetViewerLocked()
         sessionStateLock.unlock()
+        releaseViewerResources()
+    }
 
+    private func releaseViewerResources() {
         // UDP offers no delivery guarantee, so a key or button release can be
         // lost with the client already gone. Clear the latch here or the host
         // keyboard stays stuck for whoever is sitting in front of it.
@@ -1464,99 +1542,48 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         stopClipboardSync()
     }
 
-    /// Drop the client when no packet has arrived within the idle timeout.
-    /// UDP gives no disconnect signal, so missed heartbeats are the only way
-    /// to notice the viewer went away. Returns true when a drop happened.
-    /// Called from the frame callback AND a standalone timer, because when
-    /// capture is not delivering (failed start, exhausted restart budget) the
-    /// frame callback never runs and a dead client would otherwise hold the
-    /// auth slot forever.
+    /// Runs on the same receive queue as a graceful disconnect. Only a
+    /// validated packet refreshes the deadline, never an outgoing video frame.
     @discardableResult
-    private func dropClientIfIdle() -> Bool {
-        sessionStateLock.lock()
-        guard _clientEndpoint != nil || _clientConnection != nil,
-              let last = _lastClientPacketAt,
-              Date().timeIntervalSince(last) > Self.clientIdleTimeout else {
-            sessionStateLock.unlock()
-            return false
-        }
-        forgetViewerLocked()
-        sessionStateLock.unlock()
+    func dropClientIfIdle(at now: Date = Date()) -> Bool {
+        endViewer(ifIdleAt: now)
+    }
 
-        logger.info("🛑 LocalCast: client idle > \(Self.clientIdleTimeout)s, dropping endpoint")
-        // The idle drop bypasses clearActiveClient, so clear the input latch
-        // here too; the vanished client can never send its releases.
-        inputInjector.releaseHeldInput()
-        inputInjector.restoreApps()
-        stopClipboardSync()
-        resetAuthForNewClient()
+    @discardableResult
+    private func endViewer(ifIdleAt now: Date? = nil) -> Bool {
+        guard sessionStateLock.withLock({
+            guard _clientEndpoint != nil || _clientConnection != nil else { return false }
+            if let now {
+                guard let last = _lastClientPacketAt, now.timeIntervalSince(last) >= Self.clientIdleTimeout else { return false }
+            }
+            pendingCaptureStops += 1
+            forgetViewerLocked()
+            return true
+        }) else { return false }
+        if now != nil { logger.info("Viewer heartbeats expired. Releasing capture.") }
+        releaseViewerResources()
         suspendCaptureForIdleClient()
+        resetAuthForNewClient()
+        onViewerStateChanged?()
         return true
     }
 
     // MARK: - Adaptive bitrate control
 
-    /// Treat a client keyframe request as a congestion signal and step the
-    /// encoder bitrate down (rate-limited), scheduling recovery once the link
-    /// goes quiet. No-op during the post-connect grace window or when adaptation
-    /// is disabled.
-    private func noteClientLossSignal() {
-        guard configuration.adaptiveQuality else { return }
-        let now = Date()
-        guard now >= adaptiveGraceUntil else { return }
-
-        // Confine all adaptive-state mutation to adaptiveQueue (also where the
-        // recovery timer fires) so there is no cross-queue race on the scale.
-        adaptiveQueue.async { [weak self] in
-            guard let self else { return }
-            if now.timeIntervalSince(self.lastAdaptiveDecrease) >= Self.adaptiveDecreaseCooldown,
-               self.adaptiveScale > Self.adaptiveMinScale {
-                self.adaptiveScale = max(Self.adaptiveMinScale, self.adaptiveScale * Self.adaptiveDecreaseFactor)
-                self.lastAdaptiveDecrease = now
-                self.applyAdaptiveBitrate()
-                self.logger.info("📉 Adaptive bitrate down: scale=\(String(format: "%.2f", self.adaptiveScale))")
-            }
-            self.scheduleAdaptiveRecovery()
-        }
-    }
-
     /// Must be called on `adaptiveQueue`.
     private func applyAdaptiveBitrate() {
         let target = effectiveBitrateMbps
-        let scaled = max(Int(Double(target) * adaptiveScale), Int(Double(target) * Self.adaptiveMinScale))
+        let scaled = Int(Double(target) * adaptiveScale)
         // Thermal pressure caps the result after loss adaptation so a hot host
         // cools even on a clean link; floor at 5 Mbps so the stream stays usable.
         let thermal = max(Int(Double(scaled) * thermalBitrateScale), 5)
         encoder.updateLiveParameters(bitrateMbps: thermal)
     }
 
-    /// After a quiet period (no loss signals), step the bitrate back up one
-    /// additive increment toward the target, rescheduling until fully restored.
-    /// Must be called on `adaptiveQueue`.
-    private func scheduleAdaptiveRecovery() {
-        adaptiveRecoveryTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: adaptiveQueue)
-        timer.schedule(deadline: .now() + Self.adaptiveRecoveryQuiet)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            let ceiling = self.adaptiveCapacityCeiling
-            guard self.adaptiveScale < ceiling else { return }
-            self.adaptiveScale = min(ceiling, self.adaptiveScale + Self.adaptiveIncreaseStep)
-            self.applyAdaptiveBitrate()
-            self.logger.info("📈 Adaptive bitrate up: scale=\(String(format: "%.2f", self.adaptiveScale))")
-            if self.adaptiveScale < ceiling { self.scheduleAdaptiveRecovery() }
-        }
-        timer.resume()
-        adaptiveRecoveryTimer = timer
-    }
-
-    private func resetAdaptiveBitrate() {
+    private func resetAdaptiveBitrate(graceUntil: TimeInterval = 0) {
         adaptiveQueue.async { [weak self] in
             guard let self else { return }
-            self.adaptiveRecoveryTimer?.cancel()
-            self.adaptiveRecoveryTimer = nil
-            self.adaptiveScale = 1.0
-            self.lastAdaptiveDecrease = .distantPast
+            self.bitratePolicy = StreamingBitratePolicy(graceUntil: graceUntil)
             // Re-arm the full capacity ladder. This runs only on a genuinely new
             // client (the isNewClient path) or on stop, never mid-session for the
             // same client, so clearing the resolution cap here lets a fresh client
@@ -1566,7 +1593,6 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             // non-flapping within a single client session because nothing resets
             // these mid-stream. This is capture-only state; no keys are touched.
             self.capacityBitrateCuts = 0
-            self.adaptiveCapacityCeiling = 1.0
             self.capacityDimensionCap = 0
         }
     }
@@ -1590,8 +1616,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             // the next scheduled IDR.
             if self.capacityBitrateCuts < Self.capacityMaxBitrateCuts {
                 self.capacityBitrateCuts += 1
-                self.adaptiveScale = max(Self.adaptiveMinScale, self.adaptiveScale * Self.adaptiveDecreaseFactor)
-                self.adaptiveCapacityCeiling = self.adaptiveScale
+                self.bitratePolicy.cutForCapacity()
                 self.applyAdaptiveBitrate()
                 self.encoder.forceKeyFrame()
                 self.logger.warning("📉 Transport over capacity (\(fragments) frags > \(limit)): cut bitrate, scale=\(String(format: "%.2f", self.adaptiveScale)) [cut \(self.capacityBitrateCuts)/\(Self.capacityMaxBitrateCuts)]")
@@ -1612,7 +1637,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         let configured = streamingParameters?.captureDimension(configuration: configuration)
             ?? configuration.maxCaptureDimension
         let cap = capacityDimensionCap
-        return cap > 0 ? min(configured, cap) : configured
+        return VideoStreamPolicy.dimension(cap > 0 ? min(configured, cap) : configured, codec: effectiveCodec)
     }
 
     /// Step the capture resolution down one rung of the capacity ladder and
@@ -1621,7 +1646,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         if capacityRestartInFlight { return }
 
         let current = effectiveMaxCaptureDimension
-        guard let next = Self.capacityDimensionLadder.first(where: { $0 < current }) else {
+        guard let next = StreamingBitratePolicy.nextDimension(below: current) else {
             logger.warning("⚠️ Transport over capacity but capture is already at the minimum ladder dimension (\(current)); leaving as-is")
             return
         }
@@ -1655,7 +1680,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
         guard packet.type == .heartbeat || packet.type == .keyframeRequest else { return false }
         setActiveClient(endpoint: endpoint, connection: nil)
-        forceInitialKeyframes()
+        if isCaptureActive { forceInitialKeyframes() }
         return true
     }
 
@@ -1689,19 +1714,23 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// so three missed beats means the old socket is gone.
     static let keylessTakeoverGrace: TimeInterval = 3
 
-    /// Force an initial keyframe and schedule three follow-ups over the next
-    /// ~3 seconds. Called when a client connects without auth, or immediately
-    /// after auth completes in the auth-required path. Large keyframes may
-    /// not survive UDP fragmentation on the first attempt, so we stagger a
-    /// few retries.
+    /// Legacy viewers still receive bounded retries. An upgraded viewer
+    /// acknowledges successful decode and cancels the remaining burst.
     func forceInitialKeyframes() {
+        refiner.cancel()
+        let token = sessionStateLock.withLock { () -> UInt64 in
+            _pendingFullRefresh = true
+            return startup.start(after: _sequenceNumber)
+        }
         encoder.forceKeyFrame()
         for delay in [0.3, 0.8, 1.5, 3.0] {
             DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self = self, self.isRunning else { return }
-                guard self.authState == .authenticated else { return }
-                self.encoder.forceKeyFrame()
-                self.logger.info("🔑 Sending retry keyframe at +\(delay)s")
+                guard let self else { return }
+                self.sessionStateLock.withLock {
+                    guard self.running, self._authState == .authenticated, self._clientEndpoint != nil,
+                          self.startup.shouldRetry(token) else { return }
+                    self.encoder.forceKeyFrame()
+                }
             }
         }
     }
@@ -1748,7 +1777,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                 _lastClientPacketAt = Date()
                 return true
             }) else { return }
-            if clientEndpoint != endpoint {
+            if packet.type != .disconnect, clientEndpoint != endpoint {
                 setActiveClient(endpoint: endpoint, connection: nil)
                 forceInitialKeyframes()
             }
@@ -1810,12 +1839,12 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             sendPong(for: packet, to: endpoint)
 
         case .keyframeRequest:
-            // Client requested a keyframe
+            // A decoder reset, renderer retry or missing fragment needs an IDR.
+            // Count losses once, through authenticated telemetry only.
             logger.info("🔑 LocalCast: Received keyframe request from client")
             lcDebug("🔑 HostSession: Received keyframe request")
             encoder.forceKeyFrame()
             pendingFullRefresh = true  // region-aware: send a full frame to heal
-            if mode == .authenticated { noteClientLossSignal() }
 
         case .appListRequest:
             // Client wants to know what apps are available to stream
@@ -1862,6 +1891,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                 self.clipboardEngine?.handleRemoteUpdate(payload)
             }
 
+        case .mediaFeedback:
+            if let feedback = ViewerMediaFeedback(payload: packet.payload) { receiveMediaFeedback(feedback) }
+
         case .stats:
             if let telemetry = try? JSONDecoder().decode(LocalCastClientTelemetry.self, from: packet.payload) {
                 noteClientTelemetry(telemetry)
@@ -1873,9 +1905,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             // Re-arming immediately lets the next client authenticate without
             // waiting out the idle timeout.
             logger.info("👋 Client sent disconnect, releasing endpoint")
-            clearActiveClient()
-            resetAuthForNewClient()
-            suspendCaptureForIdleClient()
+            endViewer()
 
         default:
             lcDebug("❓ HostSession: Received unknown packet type: \(packet.type)")
@@ -1916,7 +1946,6 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         // (it enqueues its own transition, so ordering after the stop holds).
         if hasActiveClient, authState == .authenticated {
             beginCaptureForClient()
-            forceInitialKeyframes()
         }
     }
 

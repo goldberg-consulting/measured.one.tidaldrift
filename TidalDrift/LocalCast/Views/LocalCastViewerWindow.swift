@@ -38,6 +38,10 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     private let clientSession: ClientSession
     private var appControlPanel: AppControlPanelController?
     var deviceIdentity: String { device.identityKey }
+    var canResumeViewing: Bool {
+        !didCleanup && clientSession.connectionPhase != .disconnected && clientSession.authError == nil
+            && clientSession.capturePauseMessage == nil && !clientSession.canRetryPicture
+    }
     private var localMonitors: [Any] = []
     private let keyboardTap = RemoteKeyboardTap()
     private var keyboardTapActive = false
@@ -1230,6 +1234,10 @@ struct LocalCastStatsOverlay: View {
                 row("Incomplete", "\(stats.droppedPerSec)/s")
                 row("Recovered", "\(stats.fecRecoveredPerSec)/s")
                 row("Buffer", "\(stats.bufferDepth)")
+                if let decode = stats.decodeP95Ms { row("Decode p95", String(format: "%.2f ms", decode)) }
+                if let interval = stats.displayIntervalP95Ms { row("Display Δ p95", String(format: "%.2f ms", interval)) }
+                if let tiles = stats.refinementCount { row("Sharpened", "\(tiles) tiles") }
+                if let overloads = stats.decodeOverloads { row("Queue skips", "\(overloads)") }
                 if let failures = stats.decodeFailuresPerSec { row("Decode retries", "\(failures)/s") }
                 if let skips = stats.presentationSkipsPerSec { row("Playback skips", "\(skips)/s") }
             }

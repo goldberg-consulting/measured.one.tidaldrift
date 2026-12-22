@@ -185,22 +185,10 @@ struct MenuBarView: View {
                 shareTargetPicker
                 localCastAuthControl
 
-                if !localCast.activeConnections.isEmpty {
-                    ForEach(localCast.activeConnections) { conn in
-                        HStack(spacing: 4) {
-                            Image(systemName: "display").font(.system(size: 10))
-                            Text(conn.clientName).font(.system(size: 10))
-                        }
-                        .foregroundColor(.secondary)
-                        .padding(.leading, 20)
-                    }
-                } else {
-                    Text("Waiting for connections...")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .italic()
-                        .padding(.leading, 20)
-                }
+                Text(localCast.viewerStatus)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .padding(.leading, 20)
             }
         }
     }
@@ -280,7 +268,7 @@ struct MenuBarView: View {
             HStack(spacing: 6) {
                 Image(systemName: "rectangle.inset.filled.on.rectangle")
                     .font(.system(size: 10))
-                Text("Sharing: \(localCast.shareTargetName)")
+                Text(localCast.isSharing ? "Sharing \(localCast.shareTargetName)" : "Share \(localCast.shareTargetName)")
                     .font(.system(size: 11))
                     .lineLimit(1)
                 Spacer()

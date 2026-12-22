@@ -78,7 +78,7 @@ extension HostSession {
         // transport, so a lost authSuccess cannot be recovered reactively. It
         // would deadlock the session in the worst way: both sides hold the key
         // and video flows, but the client never starts heartbeats, so the host
-        // idle-drops it ~10 seconds after it appeared to work. Resend a couple
+        // idle-drops it after it appeared to work. Resend a couple
         // of times; the client ignores duplicates.
         for delay in [0.4, 1.2] {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -89,7 +89,6 @@ extension HostSession {
         }
 
         beginCaptureForClient()
-        forceInitialKeyframes()
         startClipboardSyncIfEligible()
     }
 

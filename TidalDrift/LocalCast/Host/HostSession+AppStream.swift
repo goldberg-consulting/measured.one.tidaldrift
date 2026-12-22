@@ -124,7 +124,7 @@ extension HostSession {
                 // Match the capture pixel format (NV12 vs BGRA) to the current
                 // region-aware setting in case it was toggled around a stream
                 // switch; init and beginCaptureForClient set this, this path did not.
-                self.captureManager.regionAwareCapture = self.configuration.regionAware
+                self.captureManager.regionAwareCapture = self.useRegionCapture
 
                 do {
                     guard self.isRunning, self.sessionKey == key else { throw CancellationError() }
@@ -159,6 +159,7 @@ extension HostSession {
                         try await self.startAppCapture(processID: processID)
                     }
 
+                    guard self.confirmCaptureStart(claim.generation) else { throw CancellationError() }
                     self.updateInputBounds()
                     self.startWindowTracking()
                     self.settingsRecovery.captureStarted()
@@ -184,12 +185,6 @@ extension HostSession {
                 retargetName = name
             }
             onClientRetarget?(captureTarget, retargetName)
-
-            // Force a keyframe so the client decoder can sync to the new stream.
-            // The encoder was already primed with forceKeyFrame() before capture started,
-            // but send another just in case frames slipped through.
-            encoder.forceKeyFrame()
-            lcDebug("🎬 HostSession: ✅ New capture running, keyframe forced")
 
             // Send success response
             let response = StreamResponse(

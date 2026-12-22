@@ -118,6 +118,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         NetworkDiscoveryService.shared.stopBrowsing()
         TidalDriftPeerService.shared.stopAdvertising()
         TidalDriftPeerService.shared.stopDiscovery()
+        LocalCastService.shared.closeViewers()
         LocalCastService.shared.stopHosting()
         SpeedTestService.shared.stopResponder()
         DeviceDetailWindowManager.shared.closeAll()

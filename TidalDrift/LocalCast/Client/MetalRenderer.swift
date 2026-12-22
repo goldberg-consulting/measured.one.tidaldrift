@@ -53,16 +53,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return count
     }
     private var lastPresentedFrame: DecodedFrame?
-    private var primed = false
-    private var lastPresentTime: CFTimeInterval = 0
-
-    // Arrival statistics are written on the decoder callback thread
-    // (`update(with:)`) and read on the main thread (`draw(in:)`), so they
-    // live under `frameQueueLock` with the queue they pace.
-    private var lastArrival: CFTimeInterval = 0
-    private var arrivalIntervalEWMA: Double = 1.0 / 60.0  // est. source frame interval
-    private var jitterEWMA: Double = 0
-    private var targetDepth = 1
+    // The decode worker and display link share this clock under frameQueueLock.
+    private var playback = VideoPlaybackClock()
     private var frameCount = 0
 
     private var _latencyMode: LocalCastConfiguration.LatencyMode =
@@ -73,32 +65,13 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         set {
             frameQueueLock.lock()
             _latencyMode = newValue
-            targetDepth = max(1, minDepth(for: newValue))
-            let cap = maxDepth(for: newValue)
+            playback = VideoPlaybackClock()
+            let cap = VideoPlaybackClock.capacity(newValue)
             if frameQueue.count > cap {
                 if collectNetworkDetails { presentationSkips += frameQueue.count - cap }
                 frameQueue.removeFirst(frameQueue.count - cap)
             }
-            primed = false
             frameQueueLock.unlock()
-        }
-    }
-
-    /// Caller holds `frameQueueLock`.
-    private func minDepth(for mode: LocalCastConfiguration.LatencyMode) -> Int {
-        switch mode {
-        case .low: return 0
-        case .balanced: return 1
-        case .smooth: return 2
-        }
-    }
-
-    /// Caller holds `frameQueueLock`.
-    private func maxDepth(for mode: LocalCastConfiguration.LatencyMode) -> Int {
-        switch mode {
-        case .low: return 2
-        case .balanced: return 6
-        case .smooth: return 10
         }
     }
 
@@ -107,6 +80,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// Both callbacks run on the main queue. The display clock is updated
     /// only after successful GPU execution AND drawable presentation.
     var onFramePresented: (() -> Void)?
+    private(set) var lastPresentationTime: TimeInterval?
     var onRenderError: ((String) -> Void)?
     private var presentation = MetalPresentation()
     private var presentationDirty = true
@@ -151,8 +125,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         if wasPaused && !isPaused {
             // Skip any frames buffered behind an occluded window.
             if frameQueue.count > 1 { frameQueue.removeFirst(frameQueue.count - 1) }
-            primed = true
-            lastPresentTime = 0
+            playback = VideoPlaybackClock()
         }
         frameQueueLock.unlock()
 
@@ -183,6 +156,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         presentation.invalidateCallbacks()
         presentationDirty = true
         lastErrorTime = nil
+        lastPresentationTime = nil
         canvasTexture = nil
         sourceWidth = 0
         sourceHeight = 0
@@ -192,12 +166,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         frameQueue.removeAll()
         pendingTiles = PendingCanvasTiles()
         lastPresentedFrame = nil
-        primed = false
-        lastPresentTime = 0
-        lastArrival = 0
-        arrivalIntervalEWMA = 1.0 / 60.0
-        jitterEWMA = 0
-        targetDepth = max(1, minDepth(for: _latencyMode))
+        playback = VideoPlaybackClock()
         frameQueueLock.unlock()
     }
 
@@ -556,19 +525,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         // A new full picture supersedes earlier patches, including patches
         // from the old resolution that have not been displayed yet.
         pendingTiles = PendingCanvasTiles()
-        let cap = maxDepth(for: _latencyMode)
-        if lastArrival > 0 {
-            // An idle desktop or settings transition is not arrival jitter.
-            let interval = min(now - lastArrival, 1.0 / 10.0)
-            let a = 0.1
-            let dev = abs(interval - arrivalIntervalEWMA)
-            arrivalIntervalEWMA = (1 - a) * arrivalIntervalEWMA + a * interval
-            jitterEWMA = (1 - a) * jitterEWMA + a * dev
-            let fi = max(arrivalIntervalEWMA, 1.0 / 120.0)
-            targetDepth = min(cap, max(minDepth(for: _latencyMode), Int((jitterEWMA / fi).rounded()) + 1))
-        }
-        lastArrival = now
-
+        let cap = VideoPlaybackClock.capacity(_latencyMode)
+        playback.arrived(at: now)
         frameQueue.append(frame)
         // Drop-to-newest if the queue outgrows the cap (we're behind).
         if frameQueue.count > cap {
@@ -646,27 +604,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// Caller holds frameQueueLock. Release one frame per measured source
     /// interval unless the low latency mode or a pending canvas needs the newest.
     private func dequeueFrame(now: CFTimeInterval, newest: Bool) -> Bool {
-        let bypassPacing = newest || _latencyMode == .low
-        let interval = max(arrivalIntervalEWMA, 1.0 / 120.0)
-        let due = now - lastPresentTime >= interval * 0.85
-        guard !frameQueue.isEmpty else {
-            if !bypassPacing && due { primed = false }
-            return false
-        }
-        // An idle desktop might only ever produce a single picture.
-        let waitedLongEnough = lastArrival > 0 && now - lastArrival >= 1.0 / 30.0
-        guard primed || bypassPacing || lastPresentedFrame == nil ||
-                frameQueue.count >= targetDepth || waitedLongEnough else { return false }
-        primed = true
-        guard bypassPacing || due else { return false }
-        if bypassPacing {
-            if collectNetworkDetails { presentationSkips += frameQueue.count - 1 }
-            lastPresentedFrame = frameQueue.last
-            frameQueue.removeAll(keepingCapacity: true)
-        } else {
-            lastPresentedFrame = frameQueue.removeFirst()
-        }
-        lastPresentTime = now
+        let count = playback.consume(at: now, queued: frameQueue.count, mode: _latencyMode,
+                                     newest: newest, first: lastPresentedFrame == nil)
+        guard count > 0 else { return false }
+        if collectNetworkDetails { presentationSkips += count - 1 }
+        lastPresentedFrame = frameQueue[count - 1]
+        frameQueue.removeFirst(count)
         return true
     }
 
@@ -756,6 +699,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             presentationDirty = true
         }
         if receipt.record(event), presentation.confirm(ticket) {
+            lastPresentationTime = receipt.presentedTime
             onFramePresented?()
         }
     }
@@ -833,6 +777,19 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         guard !pauseReasons.contains(.disconnected), let seed = frameQueue.last ?? lastPresentedFrame,
               x <= seed.width - width, y <= seed.height - height else { return }
         pendingTiles.append(.init(x: x, y: y, width: width, height: height, bgra: bgra))
+    }
+
+    /// Append the whole optional pass atomically. Incoming ordinary tiles and
+    /// full frames always take priority over sharpening an older picture.
+    func applyRefinement(_ tiles: [TileCodec.Tile]) -> Bool {
+        frameQueueLock.lock()
+        defer { frameQueueLock.unlock() }
+        guard pauseReasons.isEmpty, pendingTiles.tiles.isEmpty, !pendingTiles.needsFullPicture,
+              let seed = frameQueue.last ?? lastPresentedFrame,
+              tiles.allSatisfy({ $0.x + $0.width <= seed.width && $0.y + $0.height <= seed.height })
+        else { return false }
+        for tile in tiles { pendingTiles.append(tile) }
+        return true
     }
 
     /// One command buffer per batch on the same queue as the display pass.

@@ -26,6 +26,11 @@ final class VideoDecoder {
     private var lastError: String?
     private var needsKeyFrame = true
 
+    var waitingForKeyframe: Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return needsKeyFrame
+    }
+
     var codecName: String {
         sessionLock.lock(); defer { sessionLock.unlock() }
         return codec == .hevc ? "HEVC" : "H.264"
@@ -41,9 +46,12 @@ final class VideoDecoder {
     }
 
     func decode(_ data: Data) {
-        guard let accessUnit = VideoAccessUnit(data: data) else { return }
         sessionLock.lock()
         defer { sessionLock.unlock() }
+        guard let accessUnit = VideoAccessUnit(data: data) else {
+            failPicture("Invalid compressed video. Waiting for a fresh keyframe.")
+            return
+        }
 
         if let incomingCodec = accessUnit.codecHint, incomingCodec != codec {
             resetSession()
@@ -51,18 +59,15 @@ final class VideoDecoder {
             codec = incomingCodec
         }
 
-        let parameterTypes = codec == .hevc ? [32, 33, 34] : [7, 8]
-        var nextSets = parameterSets
-        for nal in accessUnit.nalUnits {
-            let type = codec == .hevc ? Int((nal[0] >> 1) & 0x3F) : Int(nal[0] & 0x1F)
-            if parameterTypes.contains(type) {
-                guard nal.count <= 65_536 else { return }
-                nextSets[type] = nal
-            }
+        let parameterTypes = VideoAccessUnit.parameterTypes(codec)
+        guard let nextSets = accessUnit.parameterSets(codec: codec),
+              nextSets.isEmpty || nextSets.count == parameterTypes.count else {
+            failPicture("Incomplete video configuration. Waiting for a fresh keyframe.")
+            return
         }
-        // Rebuild for VPS and PPS changes too, after collecting the entire
-        // packet, so new SPS never gets paired with a previous picture's PPS.
-        if nextSets != parameterSets {
+        // Apply the complete set atomically so a changed SPS cannot be paired
+        // with an old PPS. Ordinary predicted pictures carry no parameter sets.
+        if !nextSets.isEmpty, nextSets != parameterSets {
             resetSession()
             parameterSets = nextSets
         }
@@ -71,9 +76,11 @@ final class VideoDecoder {
             guard parameterTypes.allSatisfy({ parameterSets[$0] != nil }) else { return }
             guard createSession(parameterTypes: parameterTypes) else { return }
         }
-        let picture = accessUnit.pictureNALUnits(codec: codec)
-        guard !picture.isEmpty else { return }
-        decodePicture(VideoAccessUnit.lengthPrefixed(picture))
+        guard let block = accessUnit.pictureBlock(codec: codec) else {
+            failPicture("Incomplete video picture. Waiting for a fresh keyframe.")
+            return
+        }
+        decodePicture(block)
     }
 
     private func createSession(parameterTypes: [Int]) -> Bool {
@@ -107,7 +114,7 @@ final class VideoDecoder {
         ]
         var callback = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: Self.decompressionCallback,
-            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque())
+            decompressionOutputRefCon: nil)
         var createdSession: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault, formatDescription: description,
@@ -136,42 +143,48 @@ final class VideoDecoder {
         return true
     }
 
-    private func decodePicture(_ data: Data) {
+    private struct Output {
+        var status: OSStatus = noErr
+        var image: CVImageBuffer?
+    }
+
+    private func decodePicture(_ block: CMBlockBuffer) {
         guard let session = decompressionSession, let formatDescription else { return }
-        // Core Media owns the compressed bytes, including if VideoToolbox retains
-        // the sample beyond DecodeFrame. No borrowed NSData storage escapes.
-        var block: CMBlockBuffer?
-        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: data.count,
-            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: data.count, flags: 0, blockBufferOut: &block)
-        guard blockStatus == noErr, let block else { return }
-        let copyStatus = data.withUnsafeBytes { bytes -> OSStatus in
-            guard let base = bytes.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
-            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block,
-                                                offsetIntoDestination: 0, dataLength: bytes.count)
-        }
-        guard copyStatus == noErr else { return }
         var sample: CMSampleBuffer?
         var timing = CMSampleTimingInfo(duration: .invalid,
             presentationTimeStamp: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000),
             decodeTimeStamp: .invalid)
-        var size = data.count
+        var size = CMBlockBufferGetDataLength(block)
         let sampleStatus = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: formatDescription,
             sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
             sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
-        guard sampleStatus == noErr, let sample else { return }
-        // The caller already has a serial decode worker. Synchronous hardware
-        // submission bounds work in flight and preserves ordering with tile heals.
-        let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
-            flags: [], frameRefcon: nil, infoFlagsOut: nil)
-        if status != noErr {
-            resetSession()
-            reportError("Video decoder needs a fresh keyframe (\(status)).")
-        } else {
-            needsKeyFrame = false
+        guard sampleStatus == noErr, let sample else {
+            failPicture("Invalid video sample (\(sampleStatus)). Waiting for a fresh keyframe.")
+            return
         }
+        // Both asynchronous and temporal processing flags must stay clear:
+        // VideoToolbox then completes the callback before this stack value goes
+        // out of scope. Submission success alone does not mean a picture exists.
+        var output = Output()
+        var flags = VTDecodeInfoFlags()
+        let status = withUnsafeMutablePointer(to: &output) { result in
+            VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
+                flags: [], frameRefcon: result, infoFlagsOut: &flags)
+        }
+        let error = status != noErr ? status : output.status
+        guard error == noErr, !flags.contains(.frameDropped), let image = output.image else {
+            failPicture(error == noErr ? "Video frame dropped. Waiting for a fresh keyframe."
+                                      : "Video decoder needs a fresh keyframe (\(error)).")
+            return
+        }
+        needsKeyFrame = false
+        delegate?.videoDecoder(self, didDecode: image)
+    }
+
+    private func failPicture(_ message: String) {
+        resetSession()
+        reportError(message)
     }
 
     /// A dependent picture can reference a lost frame. Keep the parameter
@@ -205,13 +218,9 @@ final class VideoDecoder {
     }
 
     private static let decompressionCallback: VTDecompressionOutputCallback = {
-        refcon, _, status, _, imageBuffer, _, _ in
-        guard let refcon else { return }
-        let decoder = Unmanaged<VideoDecoder>.fromOpaque(refcon).takeUnretainedValue()
-        guard status == noErr, let imageBuffer else {
-            if status != noErr { decoder.onError?("Hardware video decode failed (\(status)). Waiting for recovery.") }
-            return
-        }
-        decoder.delegate?.videoDecoder(decoder, didDecode: imageBuffer)
+        _, frameRefcon, status, flags, imageBuffer, _, _ in
+        guard let output = frameRefcon?.assumingMemoryBound(to: Output.self) else { return }
+        output.pointee.status = status
+        if status == noErr && !flags.contains(.frameDropped) { output.pointee.image = imageBuffer }
     }
 }

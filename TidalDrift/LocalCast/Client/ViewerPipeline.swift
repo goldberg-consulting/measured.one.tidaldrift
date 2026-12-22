@@ -95,3 +95,52 @@ final class ViewerMediaInput {
         return epoch == generation && access != .stopped
     }
 }
+
+/// A refinement can only update the one unmodified full picture from which it
+/// was sampled. A newer tile, a gap or a failed decode revokes that permission.
+struct ViewerCanvas {
+    private(set) var decodedSequence: UInt32?
+    private var refinementBase: UInt32?
+
+    mutating func decoded(_ sequence: UInt32) {
+        decodedSequence = sequence
+        refinementBase = sequence
+    }
+
+    mutating func changed() { refinementBase = nil }
+
+    mutating func acceptRefinement(for sequence: UInt32) -> Bool {
+        guard sequence == refinementBase else { return false }
+        refinementBase = nil
+        return true
+    }
+}
+
+/// Collected only when connection details are enabled. Keep intervals bounded
+/// even if the main run loop stalls. Exclude long periods on static desktops.
+struct ViewerTimings {
+    private var decode: [Double] = []
+    private var intervals: [Double] = []
+    private var lastDisplay: Double?
+
+    mutating func decoded(in seconds: Double) {
+        if decode.count < 512, seconds.isFinite, seconds >= 0 { decode.append(seconds * 1_000) }
+    }
+
+    mutating func displayed(at time: Double) {
+        guard time.isFinite, time > 0, time > (lastDisplay ?? 0) else { return }
+        if let lastDisplay, time - lastDisplay <= 0.25, intervals.count < 512 {
+            intervals.append((time - lastDisplay) * 1_000)
+        }
+        lastDisplay = time
+    }
+
+    mutating func take() -> (decode: Double?, display: Double?) {
+        func p95(_ values: [Double]) -> Double? {
+            guard !values.isEmpty else { return nil }
+            return values.sorted()[Int(ceil(Double(values.count) * 0.95)) - 1]
+        }
+        defer { decode.removeAll(keepingCapacity: true); intervals.removeAll(keepingCapacity: true) }
+        return (p95(decode), p95(intervals))
+    }
+}
