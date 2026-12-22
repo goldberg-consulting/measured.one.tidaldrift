@@ -26,7 +26,13 @@ On the **viewer Mac**:
 
 **LocalCast + App Control** uses the same login. To remove a remembered password, open **Details → Saved Credentials → Forget Metal Streaming Password**. This leaves the Mac’s other logins unchanged.
 
-Both Macs need a reachable network path and compatible TidalDrift builds. A host serves one active viewer at a time. To end sharing, turn off **Host this Mac** or **Metal Streaming Host**. **Auto-host on launch** starts hosting whenever TidalDrift launches.
+Both Macs need a reachable network path and compatible TidalDrift builds. A host serves one active viewer at a time.
+
+### Close and reconnect
+
+Close the viewer window to end capture. Minimizing the window keeps the session connected. The host changes from **LIVE** to **Ready for a viewer**, releases its streaming power assertions and stays available for the next **Start Cast**. If the viewer quits abruptly or loses the network, the host checks once per second and ends the session after six seconds without a valid viewer packet.
+
+Leave **Host this Mac** on to reconnect later. Turn it off to stop accepting connections. The menu-bar **Metal Streaming Host** toggle controls the same service. **Auto-host on launch** starts hosting when TidalDrift launches.
 
 ### Connect to a sleeping Mac
 
@@ -38,7 +44,7 @@ The device's online badge can remain visible while a sleep proxy answers discove
 
 ## Choose what to share
 
-On the host, open the menu-bar **Sharing:** menu and choose **Entire Desktop**, or open an app's submenu and choose **Share App** or an individual window title. Use **Refresh App List** after opening an app or window if it is missing.
+On the host, open the share target menu under **Metal Streaming Host** and choose **Entire Desktop**, or open an app's submenu and choose **Share App** or an individual window title. Use **Refresh App List** after opening an app or window if it is missing.
 
 To work in just one remote window, select its title on the host, then use **Start Cast** on the client Mac. The window appears in the client's native viewer, and mouse and keyboard input operate the app on the host. The app and its files remain on the host. Both people share the host's desktop session and input; this does not create an independent session for the client.
 
@@ -87,6 +93,8 @@ Start with the **Streaming Quality** slider in **Settings → Metal Streaming** 
 
 Requested settings can be reduced by congestion, thermal pressure, or transport capacity. The initial quality preset is used when saved live tuning is absent; it does not overwrite existing saved tuning.
 
+For a 5120-pixel display, start with **HEVC** and **5K / Ultrawide (5120)**. The host badge shows the requested longest edge after applying overrides and codec limits. **Stream Controls → Info** on the viewer shows the decoded dimensions. A 5120-pixel request could produce either 5120 × 1440 or 5120 × 2880, depending on the source. At 200 Mbps, the average compressed picture budget is about 208 KB at 120 fps or 417 KB at 60 fps. For small text, compare the two rates while scrolling the same document. A 100% quality setting still permits lossy video.
+
 ### Changes that apply during a session
 
 Bitrate, frame rate, and encoder quality update live. **Video Codec**, **Streaming resolution**, and **Region-aware streaming** rebuild capture and encoding within the existing session. Changes coalesce briefly, so the picture may hold while the new stream starts; closing Settings does not cancel the change. Authentication and the clipboard channel remain in place during this rebuild.
@@ -94,16 +102,19 @@ Bitrate, frame rate, and encoder quality update live. **Video Codec**, **Streami
 **Adaptive bitrate**, **Forward error correction (FEC)**, **Transport profile**, **Show remote cursor in stream**, and **Thermal throttling** also apply while hosting.
 
 - **Automatic resolution** follows quality tuning. **Native** adds no configured resolution cap. Named resolutions cap the longest edge while preserving aspect ratio. An explicit viewer resolution override takes precedence over the host’s resolution setting.
-- **HEVC (Efficiency)** is the default codec. The encoder can fall back to hardware H.264 if HEVC cannot initialize. **H.264 (Compatibility)** is available directly in Settings.
+- **HEVC (Efficiency)** is the default codec. Selecting **H.264 (Compatibility)** or falling back to it during a session limits the longest edge to 3840 pixels. The host also limits frame rate by picture size. For example, 5120 × 2880 at 120 fps falls back to 3840 × 2160 at up to 60 fps. A 1920 × 1080 source can still request 120 fps. Automatic fallback leaves the saved codec and resolution unchanged.
 - **Auto transport** begins conservatively and uses connection measurements to select Fast LAN behavior on a clean wired link. **Resilient (Wi-Fi)** retains pacing for uneven links. Fast LAN does not require or assume jumbo frames.
 - **FEC** adds parity traffic to recover some missing video fragments. It can help on a lossy link at the cost of extra bandwidth.
-- **Region-aware streaming (experimental)** sends changed areas as lossless tiles and uses full-frame video for large changes. Both peers need support. Keep this distinction in mind when comparing its performance with the default video path.
+- **Region-aware streaming (experimental)** captures BGRA, sends small changes as lossless tiles and uses full video for motion. For sustained motion, try turning this off to capture NV12 directly. Updated iPhone and iPad viewers automatically request full video from updated hosts.
+- **Sharpen text after motion** is enabled by default within region-aware streaming. After a full picture remains unchanged for 100 ms, the host can send up to 12 lossless 192 × 96 patches for high-contrast areas. At 200 Mbps the batch is limited to 200,000 bytes. A newer picture or tile invalidates the batch. The viewer keeps the video if a patch is lost. This feature requires updated builds on both Macs.
 
 Thermal throttling starts at **fair** pressure with a 45 fps ceiling and 75% of requested bitrate, then steps down to 30 fps / half bitrate at **serious** and 15 fps / quarter bitrate at **critical**. It never raises a lower requested frame rate. Requested quality returns when pressure clears. This reduces LocalCast work; it cannot control heat from other apps or macOS Screen Sharing.
 
 ### Changes that need reconnection or a host restart
 
 **Latency mode**, **Drop to newest frame**, and **Loss-triggered recovery** apply to the next viewer connection.
+
+**Balanced** measures the arriving frame interval and catches up after display stalls. For example, with six decoded pictures waiting on a clean link, Balanced can show the fifth and keep one in reserve. **Low Latency** shows the newest picture on each display tick. **Smooth** keeps a larger buffer to absorb jitter.
 
 Stop hosting before changing the password in **Settings → Security**. Input rate changes apply to the next session.
 
@@ -143,15 +154,21 @@ The default full-frame pipeline is:
 
 Encode/decode use hardware media engines; Metal handles presentation. Packet handling, encryption, input, and clipboard work still use the CPU. Experimental region tiles add CPU copies and LZFSE compression.
 
+Authenticated viewers can opt into length-prefixed pictures to avoid converting every compressed frame to Annex B and scanning it again. Older peers keep Annex B. The viewer acknowledges a decoded picture so the host can stop repeating startup keyframes. Video and dependent tiles share an ordered send queue in every transport profile. Optional text patches yield to new video.
+
 The full-frame video path is **8-bit 4:2:0 SDR**. Audio, HDR, and 4:4:4 video are not implemented. Hardware codecs and Metal rendering are required; there is no software codec fallback. Initialization failures surface as connection/capture errors.
 
 Capture transitions are serialized, including settings changes, target changes, and recovery. When macOS interrupts capture, the host stops that stream before starting its replacement. A late error from the old stream cannot stop the replacement. A failed listener or system wake triggers a host restart and client reauthentication. Recovery cancels pending clipboard transfers and Paste/drop requests; request the action again after reconnecting. Check the destination first if a file drop had already started saving. Recovery is bounded; a prolonged outage can require reconnecting.
 
 Video loss can trigger a keyframe request. FEC can reconstruct up to two missing full-size data fragments per block, but not the short final fragment without its length. The protocol does not selectively retransmit video or acknowledge every control operation.
 
+The receiver ignores late parity for completed pictures. Adaptive bitrate uses the viewer's incomplete-frame reports. Decoder resets and requests for a new keyframe no longer cause a separate bitrate reduction. Following a loss, clean reports allow the host to restore ten percentage points at a time, at least 2.5 seconds apart, within the transport and thermal limits.
+
 ### Diagnosing a stalled picture
 
 Open **Stream Controls → Info**. **Received** counts complete media updates, including region tiles. **Decoded** counts full pictures that VideoToolbox produced. **Displayed** counts distinct pictures after Metal completes the command and confirms presentation. Multiple tiles can appear together in one picture. A static desktop can have very low counts. Network RTT measures the heartbeat round trip and excludes capture, decoding and presentation.
+
+Enable **Collect connection details** on the viewer before connecting. During continuous motion, compare **Decode p95** with **Display Δ p95**, the 95th percentile of time between presentations. A steady 120 Hz stream has about 8.3 ms between pictures, or 16.7 ms at 60 Hz. Intervals over 250 ms are excluded, so check stalls separately. **Queue skips** counts local decode backlog drops. **Sharpened** counts lossless patches applied in the latest reporting window.
 
 | During visible motion | What to check |
 | --- | --- |
@@ -178,6 +195,15 @@ For release validation, run the following from `TidalDrift/` in an unlocked Mac 
 
 The script records the build and hardware model and runs the release test suite with `LOCALCAST_REQUIRE_HARDWARE_TESTS=1`. A missing Metal device, unavailable required codec, or unavailable system pasteboard fails the run. The window test waits for NV12 and BGRA pictures and region updates to appear, rebuilding the renderer between formats. The suite also exercises H.264/HEVC round trips, codec and resolution changes, and a synthetic IOSurface NV12 4K benchmark. The benchmark excludes capture, network, and presentation latency and uses a static image with at most three outstanding pictures. Add `LOCALCAST_MIN_4K_FPS=60` only when intentionally enforcing a 60-fps capacity threshold on controlled hardware.
 
+To benchmark the 5K codec path on a Mac with available hardware codecs, run these from `TidalDrift/`. The first command tests 120 fps and the second tests 60 fps. Both target 200 Mbps with maximum encoder quality.
+
+```sh
+LOCALCAST_BENCHMARK_5K=1 swift test -c release --filter LocalCastMotionBenchmarkTests
+LOCALCAST_BENCHMARK_5K=1 LOCALCAST_BENCHMARK_FPS=60 swift test -c release --filter LocalCastMotionBenchmarkTests
+```
+
+The benchmark uses synthetic NV12 moving bars and one-pixel strokes at 5120 × 1440 and 5120 × 2880. It reports encode and decode p50/p95, throughput with up to three pictures in flight, and luma PSNR for eight additional frames. Higher PSNR means less brightness error on this pattern. It excludes capture, network, presentation, color fidelity and text patches. Set `LOCALCAST_BENCHMARK_MBPS=150` to vary the bitrate, or `LOCALCAST_BENCHMARK_ANNEXB=1` to compare legacy framing. The optional `LOCALCAST_BENCHMARK_H264=1` test deliberately bypasses the app's H.264 resolution limit and can fail on unsupported hardware.
+
 Before shipping streaming changes, test on **two Macs running the same revision**. Record chips, macOS versions, display resolution/scaling/refresh, codec and tuning overrides, network interfaces/MTU, and power/thermal state.
 
 1. **Connect and control:** authenticate; switch focus, minimize, and enter full screen; type and scroll; toggle ⌘⇧I twice; verify remote ⌘W and local Close behavior; revoke host Accessibility and verify the warning.
@@ -186,6 +212,8 @@ Before shipping streaming changes, test on **two Macs running the same revision*
 4. **Check clipboard:** use the [clipboard verification cases](CLIPBOARD_SYNC.md#developer-verification), including newer copies during transfers and sync disabled mid-transfer.
 5. **Measure performance:** test small text, gradients, photos, and motion over a sustained session. Measure actual displayed frame intervals, input-to-photon latency, wire bitrate, memory, and thermal load. For comparisons with macOS Screen Sharing, match resolution/frame rate, warm up, repeat runs, and report raw results plus median, p95, worst case, and failures.
 6. **Verify display recovery.** Connect to an idle desktop. Confirm the first picture appears before the viewer reports streaming. Minimize for 30 seconds, change the desktop while hidden, and restore. Confirm the viewer shows the new picture and the hidden interval triggered no reconnect. Repeat during motion with region updates enabled. Record any instance of a healthy connection indicator over a frozen picture.
+
+7. **Verify session cleanup.** Close the viewer during motion. Check that the macOS screen capture indicator clears for TidalDrift and its streaming assertions disappear from `pmset -g assertions`. Reopen immediately and verify the new picture responds to input. Repeat with the viewer force-quit, allowing seven seconds for the host to detect the missing viewer. Let the host sleep, then start another cast without toggling hosting.
 
 For the wake regressions, enable auto-wake in TidalDrift and network wake on the host, then test these cases:
 
@@ -203,8 +231,8 @@ Unit tests and the synthetic benchmark complement these checks; they do not repl
 ### Optional network tuning
 
 In **Settings → Metal Streaming → Network tuning**, enable **Smooth outgoing
-traffic** to try a shared sending budget for video and region updates. It is off
-by default, so existing sessions keep their previous sending behavior.
+traffic** to set a shared byte budget for video and region updates. With the
+setting off, the transport profile determines the spacing of each frame's bursts.
 
 - **Sending limit** sets the maximum paced media rate (100–10,000 Mbps). Start
   above your video bitrate and below your measured connection speed. It does not

@@ -7,6 +7,7 @@ LocalCast is the engine behind TidalDrift’s **Metal Streaming** feature. For s
 - [LocalCastService.swift](Core/LocalCastService.swift): host/viewer lifecycle, settings application, wake recovery, and Bonjour advertising.
 - [LocalCastConfiguration.swift](Core/LocalCastConfiguration.swift) and [StreamingParameters.swift](Core/StreamingParameters.swift): persisted configuration, tuning validation, and resolution precedence.
 - [CaptureSettingsRecovery.swift](Core/CaptureSettingsRecovery.swift): bounded recovery after capture/settings failure.
+- [VideoStreamPolicy.swift](Core/VideoStreamPolicy.swift) selects codec limits and tracks startup acknowledgements. [StreamingBitratePolicy.swift](Core/StreamingBitratePolicy.swift) applies loss and capacity feedback.
 
 ## Capture, input, and media
 
@@ -17,6 +18,8 @@ LocalCast is the engine behind TidalDrift’s **Metal Streaming** feature. For s
 - [VideoDecoder.swift](Client/VideoDecoder.swift): hardware decode, codec detection, and decoder replacement.
 - [MetalRenderer.swift](Client/MetalRenderer.swift): IOSurface textures, color conversion, presentation buffers, and GPU resource lifetime.
 - [TileCodec.swift](Core/TileCodec.swift): experimental region tiles.
+- [VideoAccessUnit.swift](Client/VideoAccessUnit.swift) parses negotiated and legacy framing. [PictureRefinement.swift](Core/PictureRefinement.swift) selects and validates lossless patches for still pictures.
+- [MetalPresentation.swift](Client/MetalPresentation.swift) controls frame pacing, presentation receipts and queued tiles.
 
 ## Viewer, transport, and clipboard
 

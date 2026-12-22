@@ -1,13 +1,33 @@
 import Foundation
 import Network
 
-/// One FIFO and byte budget per connection, rather than independent timers per
-/// frame. Control packets bypass this queue. The eight-MB bound prevents an
-/// overloaded sender retaining an unlimited video backlog.
+/// One media FIFO per connection. Control packets bypass the FIFO. The default
+/// transport profile spaces bursts within a picture. Optional network tuning
+/// applies its own byte budget across pictures.
 final class MediaSendScheduler {
     enum FrameKind {
         case dependent // Video deltas and region updates need an intact picture.
         case keyFrame
+        case refinement // Optional patch for an already decodable picture.
+    }
+
+    /// Snapshot the active transport profile when the sender fragments a frame.
+    /// An immediate frame still waits for the previous frame's final burst.
+    struct ProfilePacing: Equatable {
+        let batchSize: Int
+        let gapMicros: Int
+        static let immediate = ProfilePacing(batchSize: .max, gapMicros: 0)
+    }
+
+    private final class Frame {
+        let fragments: [Data]
+        let pacing: ProfilePacing
+        var index = 0
+
+        init(fragments: [Data], pacing: ProfilePacing) {
+            self.fragments = fragments
+            self.pacing = pacing
+        }
     }
 
     private enum Recovery {
@@ -17,8 +37,9 @@ final class MediaSendScheduler {
     private final class Stream {
         let connection: NWConnection
         var budget: MediaPacingBudget
-        var frames: [[Data]] = []
-        var fragmentIndex = 0
+        var frames: [Frame] = []
+        var refinement: Frame?
+        var idle: Bool { frames.isEmpty && refinement == nil }
         var queuedBytes = 0
         var recovery = Recovery.normal
         let generation = UUID()
@@ -37,6 +58,7 @@ final class MediaSendScheduler {
     private let recover: () -> Void
     private var stopped = false
     static let maximumQueuedBytes = 8_000_000
+    private static let maximumRefinementBytes = 256 * 1024
 
     init(settings: NetworkTuning, isReady: @escaping (NWConnection) -> Bool = { $0.state == .ready },
          send: @escaping ([Data], NWConnection) -> Void,
@@ -48,7 +70,8 @@ final class MediaSendScheduler {
         self.recover = recover
     }
 
-    func enqueue(_ fragments: [Data], on connection: NWConnection, kind: FrameKind = .dependent) {
+    func enqueue(_ fragments: [Data], on connection: NWConnection, kind: FrameKind = .dependent,
+                 pacing: ProfilePacing = .immediate) {
         queue.async { [self] in
             guard !stopped, !fragments.isEmpty else { return }
             streams = streams.filter { isReady($0.value.connection) }
@@ -60,18 +83,31 @@ final class MediaSendScheduler {
                 return
             }
             let bytes = fragments.reduce(0) { $0 + $1.count }
+            let idle = stream.idle
+            if kind == .refinement {
+                // A single optional update can use idle capacity. It never
+                // consumes the video budget or triggers keyframe recovery.
+                guard idle, bytes <= Self.maximumRefinementBytes else { dropped(); return }
+                stream.refinement = Frame(fragments: fragments, pacing: pacing)
+                drain(key, generation: stream.generation)
+                return
+            }
             // Allow one large frame to finish even if it exceeds the delay target;
             // additional frames must fit the time budget and the hard memory cap.
             let timeBudgetBytes = Int(stream.budget.rateMbps * 125 * Double(settings.queueMilliseconds))
-            let limit = min(Self.maximumQueuedBytes, max(bytes, timeBudgetBytes))
+            let limit = settings.enabled ? min(Self.maximumQueuedBytes, max(bytes, timeBudgetBytes)) : Self.maximumQueuedBytes
             guard stream.queuedBytes + bytes <= limit else {
                 dropped()
                 stream.recovery = .draining
                 if stream.frames.isEmpty { requestKeyFrame(for: stream) }
                 return
             }
-            let idle = stream.frames.isEmpty
-            stream.frames.append(fragments)
+            if stream.refinement?.index == 0 {
+                // An existing pacing wakeup will drain the new picture.
+                stream.refinement = nil
+                dropped()
+            }
+            stream.frames.append(Frame(fragments: fragments, pacing: pacing))
             stream.queuedBytes += bytes
             stream.recovery = .normal
             if idle { drain(key, generation: stream.generation) }
@@ -88,6 +124,7 @@ final class MediaSendScheduler {
     func reset() { queue.async { [self] in streams.removeAll() } }
 
     func feedback(incompleteFrames: Int) {
+        guard settings.enabled else { return }
         queue.async { [self] in
             for stream in streams.values { stream.budget.feedback(incompleteFrames: incompleteFrames) }
         }
@@ -103,34 +140,48 @@ final class MediaSendScheduler {
         guard !stopped, let stream = streams[key], stream.generation == generation else { return }
         guard isReady(stream.connection) else { streams.removeValue(forKey: key); return }
         let now = ProcessInfo.processInfo.systemUptime
-        let delay = stream.budget.delay(at: now)
+        let delay = settings.enabled ? stream.budget.delay(at: now) : 0
         if delay > 0 {
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.drain(key, generation: generation) }
             return
         }
-        guard let frame = stream.frames.first else { return }
+        // Always prefer ordered media. Finish an interrupted patch in later
+        // idle bursts so its remote reassembly buffer can be released.
+        guard let frame = stream.frames.first ?? stream.refinement else { return }
+        let refinement = stream.frames.isEmpty
         var batch: [Data] = []
         var bytes = 0
-        while stream.fragmentIndex < frame.count {
-            let fragment = frame[stream.fragmentIndex]
-            if !batch.isEmpty, bytes + fragment.count > stream.budget.burstBytes { break }
+        while frame.index < frame.fragments.count {
+            let fragment = frame.fragments[frame.index]
+            if !batch.isEmpty {
+                if settings.enabled {
+                    if bytes + fragment.count > stream.budget.burstBytes { break }
+                } else if batch.count >= frame.pacing.batchSize { break }
+            }
             batch.append(fragment)
             bytes += fragment.count
-            stream.fragmentIndex += 1
+            frame.index += 1
         }
         send(batch, stream.connection)
-        stream.queuedBytes -= bytes
-        stream.budget.sent(bytes: bytes, at: now)
-        if stream.fragmentIndex == frame.count {
-            stream.frames.removeFirst()
-            stream.fragmentIndex = 0
+        if !refinement { stream.queuedBytes -= bytes }
+        if settings.enabled { stream.budget.sent(bytes: bytes, at: now) }
+        let finished = frame.index == frame.fragments.count
+        if finished {
+            if refinement { stream.refinement = nil } else { stream.frames.removeFirst() }
         }
-        if !stream.frames.isEmpty {
-            queue.asyncAfter(deadline: .now() + stream.budget.delay(at: ProcessInfo.processInfo.systemUptime)) { [weak self] in
+        if stream.frames.isEmpty, stream.recovery == .draining {
+            requestKeyFrame(for: stream)
+        }
+        if !stream.idle {
+            let deadline: DispatchTime
+            if settings.enabled {
+                deadline = .now() + stream.budget.delay(at: ProcessInfo.processInfo.systemUptime)
+            } else {
+                deadline = .now() + .microseconds(finished ? 0 : frame.pacing.gapMicros)
+            }
+            queue.asyncAfter(deadline: deadline) { [weak self] in
                 self?.drain(key, generation: generation)
             }
-        } else if stream.recovery == .draining {
-            requestKeyFrame(for: stream)
         }
     }
 }

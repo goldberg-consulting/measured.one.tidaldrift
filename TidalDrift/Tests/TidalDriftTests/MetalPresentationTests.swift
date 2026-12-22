@@ -90,3 +90,48 @@ final class MetalPresentationTests: XCTestCase {
         XCTAssertFalse(view.isPaused)
     }
 }
+
+final class VideoPlaybackClockTests: XCTestCase {
+    func testBalanced120HzHasNoStandingQueueAfterStartupOrIdle() {
+        var clock = VideoPlaybackClock()
+        var queued = 0
+        for start in [1.0, 5.0] {
+            for frame in 0..<120 {
+                let now = start + Double(frame) / 120
+                clock.arrived(at: now)
+                queued += 1
+                let count = clock.consume(at: now, queued: queued, mode: .balanced, newest: false,
+                                          first: start == 1 && frame == 0)
+                XCTAssertEqual(count, 1)
+                queued -= count
+            }
+            XCTAssertEqual(queued, 0)
+        }
+    }
+
+    func testBalancedRecoversFromSlowDisplayWithoutSkippingDecode() {
+        var clock = VideoPlaybackClock()
+        for frame in 0..<6 { clock.arrived(at: 1 + Double(frame) / 120) }
+        // Six pictures decoded during a display stall. Show the fifth and
+        // retain just one, instead of staying five pictures behind.
+        XCTAssertEqual(clock.consume(at: 1.05, queued: 6, mode: .balanced, newest: false, first: false), 5)
+        XCTAssertEqual(clock.consume(at: 1.06, queued: 1, mode: .balanced, newest: false, first: false), 1)
+        XCTAssertEqual(clock.consume(at: 1.07, queued: 0, mode: .balanced, newest: false, first: false), 0)
+    }
+
+    func testRestoringASmoothWindowReleasesItsOnlyRetainedPicture() {
+        var clock = VideoPlaybackClock()
+        XCTAssertEqual(clock.consume(at: 5, queued: 1, mode: .smooth, newest: false, first: false), 1)
+    }
+
+    func testSmoothPreservesCadenceAndCanvasAlwaysUsesNewest() {
+        var clock = VideoPlaybackClock()
+        clock.arrived(at: 1.0)
+        XCTAssertEqual(clock.consume(at: 1, queued: 1, mode: .smooth, newest: false, first: true), 1)
+        clock.arrived(at: 1 + 1.0 / 60)
+        XCTAssertEqual(clock.consume(at: 1.017, queued: 5, mode: .smooth, newest: false, first: false), 1)
+        XCTAssertEqual(clock.consume(at: 1.025, queued: 4, mode: .smooth, newest: false, first: false), 0)
+        XCTAssertEqual(clock.consume(at: 1.026, queued: 4, mode: .smooth, newest: true, first: false), 4)
+        XCTAssertEqual(clock.consume(at: 1.027, queued: 2, mode: .low, newest: false, first: false), 2)
+    }
+}

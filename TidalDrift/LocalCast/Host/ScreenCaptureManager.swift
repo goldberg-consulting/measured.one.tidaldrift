@@ -4,6 +4,7 @@ import AppKit
 import OSLog
 
 protocol ScreenCaptureManagerDelegate: AnyObject {
+    func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int)
     func screenCaptureManager(_ manager: ScreenCaptureManager, stream: SCStream, didOutput sampleBuffer: CMSampleBuffer)
     func screenCaptureManager(_ manager: ScreenCaptureManager, stream: SCStream, didFailWithError error: Error)
 }
@@ -219,7 +220,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         
         // window.frame is in points. Multiply by backingScaleFactor to get
         // actual pixel dimensions on Retina displays (typically 2x).
-        let retinaScale = Self.backingScale(for: window.frame)
+        let retinaScale = await Self.backingScale(for: window.frame)
         let pixelWidth = window.frame.width * retinaScale
         let pixelHeight = window.frame.height * retinaScale
         
@@ -307,7 +308,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         // no sourceRect needed, proven approach matching startWindowCapture.
         let filter = SCContentFilter(desktopIndependentWindow: mainWindow)
         
-        let retinaScale = Self.backingScale(for: mainWindow.frame)
+        let retinaScale = await Self.backingScale(for: mainWindow.frame)
         let pixelWidth = mainWindow.frame.width * retinaScale
         let pixelHeight = mainWindow.frame.height * retinaScale
         let scale = min(1.0, Double(maxDimension) / Double(max(pixelWidth, pixelHeight)))
@@ -343,7 +344,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     
     /// Choose the display containing the largest part of a Quartz window rect.
     /// Using the main display's scale blurs windows on a different density panel.
-    private static func backingScale(for windowRect: CGRect) -> CGFloat {
+    @MainActor private static func backingScale(for windowRect: CGRect) -> CGFloat {
         let screen = NSScreen.screens.max { lhs, rhs in
             func area(_ screen: NSScreen) -> CGFloat {
                 guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return 0 }
@@ -365,13 +366,17 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             stream = nil
             setOutputStream(nil)
             activeConfig = nil
-            try? await previous.stopCapture()
+            await stopAndDetach(previous)
         }
 
+        // Choose capture and encoder dimensions together after resolving
+        // the actual Retina window size and before allocating any surfaces.
+        guard let delegate else { throw CancellationError() }
+        let format = try delegate.prepareVideo(width: width, height: height, frameRate: frameRate)
         let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
+        config.width = format.width
+        config.height = format.height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(format.fps))
         config.queueDepth = 3  // Lower buffering for latency; still enough to absorb jitter
         // Region-aware tiling copies tightly-packed 32BGRA sub-rects, so that
         // path stays BGRA. The default video path captures NV12 (full range) to
@@ -395,7 +400,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         do {
             try nextStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
             try await nextStream.startCapture()
-            logger.info("Capture started for \(description) at \(width)x\(height)@\(frameRate)fps")
+            logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps")
         } catch {
             if stream === nextStream {
                 stream = nil
@@ -428,8 +433,14 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Change cadence in place on every supported macOS release (12.3+ API).
-    func updateFrameRate(_ fps: Int) async {
-        await captureOperations.run { await self.performUpdateFrameRate(fps) }
+    func enqueueFrameRate(_ fps: Int) {
+        // Preserve the adaptive controller's order. A pending 120 Hz update
+        // for the previous stream must never reach a replacement H.264 stream.
+        guard let id = outputStreamLock.withLock({ outputStreamID }) else { return }
+        captureOperations.enqueue { [weak self] in
+            guard let self, let stream = self.stream, ObjectIdentifier(stream) == id else { return }
+            await self.performUpdateFrameRate(fps)
+        }
     }
 
     private func performUpdateFrameRate(_ fps: Int) async {
@@ -475,7 +486,9 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     func acknowledgeStop(of ended: SCStream) async {
         await captureOperations.run {
             guard self.isCurrentOutputStream(ended) else { return }
-            _ = self.detachStream()
+            if let current = self.detachStream() {
+                try? current.removeStreamOutput(self, type: .screen)
+            }
         }
     }
 
@@ -495,11 +508,22 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func performStopCapture() async {
         guard let current = detachStream() else { return }
+        await stopAndDetach(current)
+    }
+
+    private func stopAndDetach(_ current: SCStream) async {
+        // The identity is already retired. Even if WindowServer rejects
+        // stopCapture, remove the output and finish callbacks already running
+        // before invalidating the encoder or reusing it for another viewer.
+        try? current.removeStreamOutput(self, type: .screen)
         do {
             try await current.stopCapture()
             logger.info("Stopped screen capture")
         } catch {
             logger.error("Failed to stop screen capture: \(error.localizedDescription)")
+        }
+        await withCheckedContinuation { done in
+            captureQueue.async { done.resume() }
         }
     }
     
@@ -514,10 +538,13 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Parse ScreenCaptureKit frame info into changed rects + coverage, and log
     /// rolling stats so we can confirm the region-aware payoff and tune the
     /// TILE/VIDEO threshold against real usage.
-    private func parseFrameChange(_ sampleBuffer: CMSampleBuffer) -> FrameChangeInfo? {
+    private func parseFrameChange(_ sampleBuffer: CMSampleBuffer) -> FrameChangeInfo {
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let info = attachments.first else {
-            return nil
+            // No metadata is a possible full picture, including when leaving
+            // tile mode. Start the next video run with a fresh base.
+            recordStat(coverage: 1, idle: false)
+            return FrameChangeInfo(dirtyRects: [], coverage: 1, isIdle: false)
         }
 
         // Non-complete frames (idle/blank/suspended) carry no new content.

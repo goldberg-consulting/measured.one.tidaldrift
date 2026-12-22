@@ -11,6 +11,10 @@ struct StreamingQualityControlView: View {
     
     /// Whether the host session is currently active (shows "live" indicator).
     var isLive: Bool = false
+
+    /// Only the host knows the capture picker and codec settings. A viewer
+    /// sends an optional override and learns the actual size from the decoder.
+    var hostConfiguration: LocalCastConfiguration? = nil
     
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -92,7 +96,25 @@ struct StreamingQualityControlView: View {
     // MARK: - Effective Values Grid
     
     private var effectiveValuesGrid: some View {
-        HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { rateTargets; imageTargets }
+                VStack(alignment: .leading, spacing: 6) { rateTargets; imageTargets }
+            }
+            if hostConfiguration?.codec == .h264 {
+                Text("H.264 caps the longest edge at 3840 px. The frame rate depends on image size, with a maximum of 60 fps at 3840 × 2160.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if hostConfiguration == nil {
+                Text("The host applies these requests within its capture limits. See Info for the actual stream.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var rateTargets: some View {
+        HStack(spacing: 8) {
             effectiveValuePill(
                 icon: "speedometer",
                 label: "\(tuning.effectiveFps) fps",
@@ -103,6 +125,11 @@ struct StreamingQualityControlView: View {
                 label: "\(tuning.effectiveBitrateMbps) Mbps",
                 isOverridden: tuning.bitrateOverride != nil
             )
+        }
+    }
+
+    private var imageTargets: some View {
+        HStack(spacing: 8) {
             effectiveValuePill(
                 icon: "sparkles",
                 label: "\(Int(tuning.effectiveEncoderQuality * 100))%",
@@ -110,9 +137,10 @@ struct StreamingQualityControlView: View {
             )
             effectiveValuePill(
                 icon: "rectangle.arrowtriangle.2.outward",
-                label: dimensionLabel(tuning.effectiveMaxDimension),
-                isOverridden: tuning.maxDimensionOverride != nil
+                label: dimensionLabel(requestedDimension),
+                isOverridden: tuning.maxDimensionOverride != nil || (hostConfiguration?.maxDimensionOverride ?? 0) != 0
             )
+            .help("Requested longest edge in pixels. The source size and connection may lower it.")
         }
     }
     
@@ -286,13 +314,17 @@ struct StreamingQualityControlView: View {
     private var dimensionControl: some View {
         HStack {
             overrideToggle(
-                label: "Max Resolution",
+                label: "Longest Edge",
                 isActive: tuning.maxDimensionOverride != nil,
                 onToggle: {
                     if tuning.maxDimensionOverride != nil {
                         tuning.maxDimensionOverride = nil
                     } else {
-                        tuning.maxDimensionOverride = tuning.effectiveMaxDimension
+                        if let requestedDimension, requestedDimension != .max {
+                            tuning.maxDimensionOverride = requestedDimension
+                        } else {
+                            tuning.maxDimensionOverride = tuning.effectiveMaxDimension
+                        }
                     }
                 }
             )
@@ -301,16 +333,16 @@ struct StreamingQualityControlView: View {
             
             if tuning.maxDimensionOverride != nil {
                 Picker("", selection: Binding(
-                    get: { tuning.maxDimensionOverride ?? tuning.effectiveMaxDimension },
+                    get: { tuning.effectiveMaxDimension },
                     set: { tuning.maxDimensionOverride = $0 }
                 )) {
-                    ForEach(StreamingTuning.dimensionOptions, id: \.self) { option in
+                    ForEach(dimensionOptions, id: \.self) { option in
                         Text(dimensionLabel(option)).tag(option)
                     }
                 }
                 .frame(width: 110)
             } else {
-                Text(dimensionLabel(tuning.effectiveMaxDimension))
+                Text(dimensionLabel(requestedDimension))
                     .font(.system(.body, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
@@ -369,13 +401,24 @@ struct StreamingQualityControlView: View {
         tuning.maxDimensionOverride != nil
     }
     
-    private func dimensionLabel(_ dim: Int) -> String {
-        switch dim {
-        case ...1300:  return "720p"
-        case ...1950:  return "1080p"
-        case ...2600:  return "1440p"
-        default:       return "4K"
+    private var requestedDimension: Int? {
+        guard let hostConfiguration else {
+            return tuning.maxDimensionOverride == nil ? nil : tuning.effectiveMaxDimension
         }
+        let request = StreamingParameters(tuning).captureDimension(configuration: hostConfiguration)
+        return VideoStreamPolicy.dimension(request, codec: hostConfiguration.codec)
+    }
+
+    private var dimensionOptions: [Int] {
+        // Enabling an override can freeze an interpolated value such as 3456.
+        let current = tuning.effectiveMaxDimension
+        let options = StreamingTuning.dimensionOptions
+        return options.contains(current) ? options : (options + [current]).sorted()
+    }
+
+    private func dimensionLabel(_ dimension: Int?) -> String {
+        guard let dimension else { return "Auto" }
+        return dimension == .max ? "Native" : "\(dimension) px"
     }
 }
 

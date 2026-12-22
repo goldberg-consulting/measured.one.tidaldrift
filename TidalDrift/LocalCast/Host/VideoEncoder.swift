@@ -27,7 +27,17 @@ class VideoEncoder {
 
     // Flag to force next frame as keyframe
     private var forceNextKeyFrame = false
+    private var awaitingValidOutput = false
     private let keyframeLock = NSLock()
+
+    // Read on the VideoToolbox callback, updated on viewer negotiation.
+    // Never take the session lock in a callback or hold this across delivery.
+    private let framingLock = NSLock()
+    private var nativeFraming = false
+    var useLengthPrefixedVideo: Bool {
+        get { framingLock.withLock { nativeFraming } }
+        set { framingLock.withLock { nativeFraming = newValue } }
+    }
     
     // Current configuration (stored so the encoder can auto-reconfigure
     // when ScreenCaptureKit delivers frames at a different resolution than
@@ -36,6 +46,7 @@ class VideoEncoder {
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
     private var currentCodec: LocalCastConfiguration.Codec = .h264
+    private var allowAutomaticFallback = true
     private var currentBitrateMbps: Int = 50
     private var currentFps: Int = 60
     private var currentQuality: Float = 0.8
@@ -83,7 +94,8 @@ class VideoEncoder {
     }
 
     /// Creates a hardware session, retaining the working session if replacement fails.
-    /// HEVC may fall back to hardware H.264 at the requested dimensions.
+    /// Disable same-size H.264 fallback when the host must renegotiate
+    /// capture dimensions before switching away from HEVC.
     @discardableResult
     func setup(width: Int, height: Int, codec: LocalCastConfiguration.Codec, bitrateMbps: Int, fps: Int, quality: Float = 0.8, allowDimensionFallback: Bool = true) -> Bool {
         sessionLock.lock()
@@ -121,7 +133,7 @@ class VideoEncoder {
         }
         guard status == noErr, let session = createdSession else {
             logger.error("Hardware encoder creation failed for \(width)x\(height): \(status)")
-            if codec == .hevc {
+            if codec == .hevc, allowDimensionFallback {
                 return setup(width: width, height: height, codec: .h264,
                     bitrateMbps: bitrateMbps, fps: fps, quality: quality,
                     allowDimensionFallback: false)
@@ -190,6 +202,7 @@ class VideoEncoder {
         currentWidth = width
         currentHeight = height
         currentCodec = codec
+        allowAutomaticFallback = allowDimensionFallback
         currentBitrateMbps = bitrateMbps
         currentFps = fps
         currentQuality = quality
@@ -222,7 +235,8 @@ class VideoEncoder {
             if let failed = failedAutomaticDimensions,
                failed.width == frameWidth, failed.height == frameHeight { return }
             guard setup(width: frameWidth, height: frameHeight, codec: currentCodec,
-                        bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality) else {
+                        bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality,
+                        allowDimensionFallback: allowAutomaticFallback) else {
                 failedAutomaticDimensions = (frameWidth, frameHeight)
                 failureMessage = "Hardware encoding is unavailable at \(frameWidth)x\(frameHeight). Restore the previous resolution or choose a smaller capture size."
                 return
@@ -391,6 +405,15 @@ class VideoEncoder {
         }
     }
     
+    /// Drain only at the transition to tiles. The previous video picture must
+    /// get its sequence number before the first dependent patch is sent.
+    func flushPendingFrames() -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard let session else { return true }
+        return VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid) == noErr
+    }
+
     func invalidate() {
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -416,122 +439,102 @@ class VideoEncoder {
     var hasPendingForceKeyFrame: Bool {
         keyframeLock.lock()
         defer { keyframeLock.unlock() }
-        return forceNextKeyFrame
+        return forceNextKeyFrame || awaitingValidOutput
+    }
+
+    /// The encoder may already have accepted dependent frames. Withhold those
+    /// callbacks too, until a validated random-access picture restores the chain.
+    private func discardInvalidOutput() {
+        keyframeLock.withLock {
+            awaitingValidOutput = true
+            forceNextKeyFrame = true
+        }
     }
     
-    private let compressionCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, infoFlags, sampleBuffer) in
-        guard let outputCallbackRefCon else { return }
-        let encoder = Unmanaged<VideoEncoder>.fromOpaque(outputCallbackRefCon).takeUnretainedValue()
-        guard status == noErr, let sampleBuffer else {
-            encoder.forceKeyFrame()
+    private let compressionCallback: VTCompressionOutputCallback = { refcon, _, status, flags, sample in
+        guard let refcon else { return }
+        let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+        guard status == noErr, !flags.contains(.frameDropped), let sample,
+              let format = CMSampleBufferGetFormatDescription(sample),
+              let block = CMSampleBufferGetDataBuffer(sample) else {
+            encoder.discardInvalidOutput()
             return
         }
-        
-        // 1. Check for keyframe
-        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
-        let isKeyFrame = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool == false || attachments?.first?[kCMSampleAttachmentKey_NotSync] == nil
-        
-        // 2. Extract elementary stream data (AVCC format - length prefixed)
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        
-        var length = 0
-        var pointer: UnsafeMutablePointer<Int8>?
-        CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer)
-        
-        guard let pointer = pointer else { return }
-        
-        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        
-        var packetData = Data(capacity: length + 128)
-        
-        // 3. For keyframes, prepend parameter sets (SPS/PPS) with Annex B start codes
-        if isKeyFrame {
-            encoder.logger.debug("🔑 Encoding KEYFRAME")
-            if let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) {
-                if let parameterSets = encoder.extractParameterSets(from: formatDescription) {
-                    packetData.append(parameterSets)
-                    encoder.logger.debug("🔑 Prepending SPS/PPS (\(parameterSets.count) bytes) to keyframe")
-                }
-            }
+        let codec: LocalCastConfiguration.Codec
+        switch CMFormatDescriptionGetMediaSubType(format) {
+        case kCMVideoCodecType_H264: codec = .h264
+        case kCMVideoCodecType_HEVC: codec = .hevc
+        default: encoder.discardInvalidOutput(); return
         }
-        
-        // 4. Convert AVCC data to Annex B format (replace length prefixes with start codes)
-        let avccData = Data(bytes: pointer, count: length)
-        let annexBData = encoder.convertAVCCToAnnexB(avccData)
-        packetData.append(annexBData)
-        
-        if isKeyFrame {
-            encoder.logger.debug("🔑 Sending keyframe packet: \(packetData.count) bytes (SPS/PPS + frame)")
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        let sync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
+        let sets = sync ? VideoEncoder.extractParameterSets(from: format, codec: codec) : []
+        guard let sets,
+              let packet = VideoEncoder.packet(block: block, codec: codec, isKeyFrame: sync,
+                                               parameterSets: sets, lengthPrefixed: encoder.useLengthPrefixedVideo) else {
+            // Never forward a partial slice. A following P-picture may depend on it.
+            encoder.discardInvalidOutput()
+            return
         }
-        
-        encoder.delegate?.videoEncoder(encoder, didOutput: packetData, isKeyFrame: isKeyFrame, timestamp: timestamp)
+        let deliver = encoder.keyframeLock.withLock {
+            if sync { encoder.awaitingValidOutput = false }
+            return !encoder.awaitingValidOutput
+        }
+        guard deliver else { return }
+        encoder.delegate?.videoEncoder(encoder, didOutput: packet, isKeyFrame: sync,
+                                        timestamp: CMSampleBufferGetPresentationTimeStamp(sample))
     }
-    
-    private static let annexBStartCode: [UInt8] = [0, 0, 0, 1]
-    
-    /// Convert AVCC format (4-byte length prefix) to Annex B format (start codes).
-    /// Works directly with the raw pointer to avoid copying into [UInt8].
-    private func convertAVCCToAnnexB(_ avccData: Data) -> Data {
-        var annexBData = Data(capacity: avccData.count + 32)
-        
-        avccData.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
-            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let count = buf.count
-            var offset = 0
-            
-            while offset + 4 <= count {
-                let nalLength = Int(base[offset]) << 24 | Int(base[offset+1]) << 16 | Int(base[offset+2]) << 8 | Int(base[offset+3])
-                offset += 4
-                
-                if nalLength <= 0 || offset + nalLength > count {
-                    if offset < count {
-                        annexBData.append(contentsOf: Self.annexBStartCode)
-                        annexBData.append(base + offset, count: count - offset)
-                    }
-                    break
-                }
-                
-                annexBData.append(contentsOf: Self.annexBStartCode)
-                annexBData.append(base + offset, count: nalLength)
-                offset += nalLength
-            }
+
+    /// Assemble directly into the final packet. Core Media may spread a single
+    /// picture over several memory blocks, even across a NAL length prefix.
+    static func packet(block: CMBlockBuffer, codec: LocalCastConfiguration.Codec, isKeyFrame: Bool,
+                       parameterSets: [Data], lengthPrefixed: Bool) -> Data? {
+        let count = CMBlockBufferGetDataLength(block)
+        guard count > 0, parameterSets.allSatisfy({ (1...65_536).contains($0.count) }) else { return nil }
+        let header = lengthPrefixed ? VideoAccessUnit.header(codec: codec, isKeyFrame: isKeyFrame) : []
+        var packet = Data(capacity: header.count + parameterSets.reduce(count) { $0 + $1.count + 4 })
+        packet.append(contentsOf: header)
+        for set in parameterSets {
+            var length = UInt32(set.count).bigEndian
+            withUnsafeBytes(of: &length) { packet.append(contentsOf: $0) }
+            packet.append(set)
         }
-        
-        return annexBData
+        let body = packet.count
+        packet.count += count
+        let valid = packet.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> Bool in
+            guard let base = bytes.baseAddress,
+                  CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count, destination: base + body) == noErr,
+                  let nals = VideoAccessUnit.lengthRanges(UnsafeRawBufferPointer(bytes), start: header.count,
+                                                          codec: codec, sync: isKeyFrame) else { return false }
+            if !lengthPrefixed {
+                // Legacy peers expect four-byte Annex B start codes, in place
+                // of the same-sized AVCC/HVCC length field.
+                for nal in nals {
+                    var startCode = UInt32(1).bigEndian
+                    (base + (nal.lowerBound - 4)).copyMemory(from: &startCode, byteCount: 4)
+                }
+            }
+            return true
+        }
+        return valid ? packet : nil
     }
-    
-    private func extractParameterSets(from formatDescription: CMFormatDescription) -> Data? {
-        var parameterSets = Data()
-        
-        if CMFormatDescriptionGetMediaSubType(formatDescription) == kCMVideoCodecType_H264 {
-            var parameterSetCount = 0
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(formatDescription, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterSetCount, nalUnitHeaderLengthOut: nil)
-            
-            for i in 0..<parameterSetCount {
-                var pointer: UnsafePointer<UInt8>?
-                var size = 0
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(formatDescription, parameterSetIndex: i, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if let pointer = pointer {
-                    parameterSets.append(Data([0, 0, 0, 1])) // Start code
-                    parameterSets.append(pointer, count: size)
-                }
-            }
-        } else if CMFormatDescriptionGetMediaSubType(formatDescription) == kCMVideoCodecType_HEVC {
-            // HEVC VPS/SPS/PPS handling
-            var parameterSetCount = 0
-            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(formatDescription, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterSetCount, nalUnitHeaderLengthOut: nil)
-            
-            for i in 0..<parameterSetCount {
-                var pointer: UnsafePointer<UInt8>?
-                var size = 0
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(formatDescription, parameterSetIndex: i, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if let pointer = pointer {
-                    parameterSets.append(Data([0, 0, 0, 1])) // Start code
-                    parameterSets.append(pointer, count: size)
-                }
-            }
+
+    private static func extractParameterSets(from format: CMFormatDescription,
+                                             codec: LocalCastConfiguration.Codec) -> [Data]? {
+        let getSet = codec == .hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                                    : CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+        var count = 0
+        var lengthSize: Int32 = 0
+        guard getSet(format, 0, nil, nil, &count, &lengthSize) == noErr,
+              lengthSize == 4, count > 0 else { return nil }
+        var sets = [Data]()
+        for index in 0..<count {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            guard getSet(format, index, &pointer, &size, nil, nil) == noErr,
+                  let pointer, (1...65_536).contains(size) else { return nil }
+            sets.append(Data(bytes: pointer, count: size))
         }
-        
-        return parameterSets.isEmpty ? nil : parameterSets
+        return sets
     }
 }

@@ -21,23 +21,7 @@ extension ClientSessionDelegate {
     func clientSession(_ session: ClientSession, didReceiveStreamResponse response: StreamResponse) {}
 }
 
-    /// Connection phase for diagnostics
-    enum ConnectionPhase: String {
-        case resolving = "Resolving host..."
-        case connecting = "Connecting..."
-        case authenticating = "Authenticating..."
-        case waking = "No response yet — waking the remote Mac..."
-        case waitingForVideo = "Connected — waiting for video..."
-        case streaming = "Streaming"
-        case reconnecting = "Reconnecting..."
-        case noRoute = "Cannot reach host — check that both Macs are on the same network"
-        case firewallBlocked = "No response from host. Check that the Mac is awake, LocalCast is running, and its firewall allows connections."
-        case videoTimeout = "Connected but no video — host may not have Screen Recording permission"
-        case disconnected = "Disconnected"
-        case authFailed = "Authentication failed — wrong password"
-    }
-
-class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate {
+class ClientSession: ObservableObject {
     @Published var remoteAccessibilityGranted: Bool?
     @Published var remoteSupportsDrops = false
     @Published var remoteSupportsPaste = false
@@ -83,6 +67,12 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     private var decodedCount = 0
     private var presentedCount = 0
     private var lastDecoderRefresh = Date.distantPast
+    private var canvas = ViewerCanvas() // decode queue
+    private var decodingSequence: UInt32 = 0 // stable during synchronous decode
+    private var lastDecodedSequence: UInt32? // mediaClockLock
+    private var timings = ViewerTimings()
+    private var refinementCount = 0
+    private var decodeOverloads = 0
     @Published private(set) var pictureIssue: String?
     @Published private(set) var canRetryPicture = false
     @Published private(set) var authenticated = false
@@ -447,41 +437,6 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         }
     }
 
-    /// Monitor connection progress and provide diagnostics.
-    private static let maxDiagnosticDuration: TimeInterval = 60
-
-    /// Silence up to this long is treated as "the host is still waking", not a
-    /// firewall problem. A sleeping Mac woken by the pre-connect knock needs
-    /// several seconds to run through DarkWake, full wake, and the app's
-    /// wake-restart of its UDP listener (measured 5-25s lid-closed), during
-    /// which every heartbeat goes unanswered. The old 6s cutoff misdiagnosed
-    /// that window as "check Firewall settings".
-    private static let wakeGraceDuration: TimeInterval = 25
-
-    /// Keep connection retries alive for the entire attempt, independently of
-    /// the point at which the status starts suggesting troubleshooting.
-    enum DiagnosticAction: Equatable {
-        case stop
-        case wait
-        case retryConnection(ConnectionPhase)
-        case requestVideo
-    }
-
-    static func diagnosticAction(
-        elapsed: TimeInterval,
-        isConnected: Bool,
-        hasHeartbeat: Bool,
-        hasAuthError: Bool
-    ) -> DiagnosticAction {
-        guard !isConnected, elapsed < maxDiagnosticDuration else { return .stop }
-        guard !hasAuthError else { return .stop }
-        if hasHeartbeat {
-            return elapsed > 10 ? .requestVideo : .wait
-        }
-        guard elapsed > 4 else { return .wait }
-        return .retryConnection(elapsed > wakeGraceDuration ? .firewallBlocked : .waking)
-    }
-
     @MainActor
     private func startDiagnosticTimer() {
         diagnosticTimer?.invalidate()
@@ -577,36 +532,6 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             self.connectionCandidateIndex = 0
             self.tryNextNetworkAddress()
         }
-    }
-
-    struct CandidateRefreshState {
-        private(set) var generation: UInt64 = 0
-        private var lastRefreshElapsed: TimeInterval = 0
-
-        mutating func invalidate() {
-            generation &+= 1
-            lastRefreshElapsed = 0
-        }
-
-        mutating func beginRefresh(elapsed: TimeInterval, hasHostResponse: Bool) -> UInt64? {
-            guard !hasHostResponse, elapsed >= lastRefreshElapsed + 8,
-                  elapsed < ClientSession.maxDiagnosticDuration else { return nil }
-            lastRefreshElapsed = elapsed
-            return generation
-        }
-
-        func acceptsResult(generation: UInt64, elapsed: TimeInterval, hasHostResponse: Bool) -> Bool {
-            self.generation == generation && !hasHostResponse
-                && elapsed >= 0 && elapsed < ClientSession.maxDiagnosticDuration
-        }
-    }
-
-    static func mergingConnectionCandidates(existing: [String], refreshed: [String], currentAddress: String?) -> [String] {
-        let known = Set(existing)
-        let additions = refreshed.filter { !known.contains($0) }
-        guard !additions.isEmpty else { return existing }
-        var seen = Set<String>()
-        return ([currentAddress].compactMap { $0 } + additions + existing).filter { seen.insert($0).inserted }
     }
 
     // MARK: - Auth Handshake (Client Side)
@@ -790,6 +715,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         clearRecoveryState()
         connectionPhase = .waitingForVideo
         connectionStatus = connectionPhase.rawValue
+        sendMediaFeedback()
         onAuthenticated?()
 
         // Start the normal post-auth flow
@@ -1290,6 +1216,8 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sendHeartbeat()
         }
+        // Dragging the window or tracking an open menu must not look like a lost viewer.
+        if let heartbeatTimer { RunLoop.main.add(heartbeatTimer, forMode: .common) }
         // Send first heartbeat immediately
         sendHeartbeat()
     }
@@ -1348,6 +1276,9 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         let decoded: Int
         let presented: Int
         let codec: String
+        let timings: (decode: Double?, display: Double?)
+        let refinements: Int
+        let overloads: Int
     }
 
     private func takeStatsWindow() -> StatsWindow {
@@ -1355,7 +1286,10 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         defer { mediaClockLock.unlock() }
         let window = StatsWindow(frames: frameCount, tiles: tileUpdateCount, bytes: receivedMediaBytes,
                                  lost: lostFrameCount, decodeErrors: decodeFailures,
-                                 decoded: decodedCount, presented: presentedCount, codec: receivedCodec)
+                                 decoded: decodedCount, presented: presentedCount, codec: receivedCodec,
+                                 timings: timings.take(), refinements: refinementCount, overloads: decodeOverloads)
+        refinementCount = 0
+        decodeOverloads = 0
         decodedCount = 0
         presentedCount = 0
         decodeFailures = 0
@@ -1539,7 +1473,7 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         }
         let recovered = transport.takeFECRecovered()
         let bufferDepth = renderer?.currentBufferDepth ?? 0
-        let stats = LocalCastStats(
+        var stats = LocalCastStats(
             latencyMs: lastRTTms,
             fps: Int((Double(updates) / elapsed).rounded()),
             decodedFPS: Int((Double(window.decoded) / elapsed).rounded()),
@@ -1555,9 +1489,24 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
             presentationSkipsPerSec: collectNetworkDetails ? renderer?.takePresentationSkips() : nil
         )
 
+        if collectNetworkDetails {
+            stats.decodeP95Ms = window.timings.decode
+            stats.displayIntervalP95Ms = window.timings.display
+            stats.refinementCount = window.refinements
+            stats.decodeOverloads = window.overloads
+        }
         sendTelemetry(stats)
+        sendMediaFeedback()
 
         DispatchQueue.main.async { [weak self] in self?.stats = stats }
+    }
+
+    private func sendMediaFeedback() {
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
+        let decoded = mediaClockLock.withLock { lastDecodedSequence }
+        let feedback = ViewerMediaFeedback(acceptsTiles: true, decodedSequence: decoded)
+        transport.send(packet: .init(type: .mediaFeedback, sequenceNumber: UInt32(truncatingIfNeeded: heartbeatsSent),
+                                     timestamp: Date().timeIntervalSince1970, payload: feedback.payload), to: endpoint)
     }
 
     private func sendTelemetry(_ stats: LocalCastStats) {
@@ -1592,11 +1541,23 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         mediaClockLock.lock()
         pictureWatchdog = PictureWatchdog()
         receivedCodec = "—"
+        lastDecodedSequence = nil
+        timings = ViewerTimings()
+        refinementCount = 0
+        decodeOverloads = 0
+        decodedCount = 0
+        presentedCount = 0
+        decodeFailures = 0
+        frameCount = 0
+        tileUpdateCount = 0
+        receivedMediaBytes = 0
+        lostFrameCount = 0
         mediaClockLock.unlock()
         pictureIssue = nil
         canRetryPicture = false
         decodeQueue.async { [weak self] in
             self?.mediaReorder.reset()
+            self?.canvas = ViewerCanvas()
             self?.decoder.invalidate()
         }
         if access != .stopped { mediaInput.reset(access, endpoint: hostEndpoint) }
@@ -1604,20 +1565,35 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
 
     private func decodeMedia(_ packet: LocalCastPacket, gapBefore: Bool) {
         guard mediaInput.isCurrent(decodingEpoch) else { return }
+        canvas.changed()
         if gapBefore {
             decoder.awaitRandomAccess()
-            DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+            if packet.type != .videoFrame || !VideoAccessUnit.startsPictureSequence(packet.payload) {
+                DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+            }
         }
         switch packet.type {
         case .videoFrame:
             _ = noteVideoFrame(bytes: packet.payload.count)
+            decodingSequence = packet.sequenceNumber
+            let start = collectNetworkDetails ? ProcessInfo.processInfo.systemUptime : 0
             decoder.decode(packet.payload)
+            guard mediaInput.isCurrent(decodingEpoch) else { return }
+            if canvas.decodedSequence == packet.sequenceNumber {
+                if collectNetworkDetails {
+                    let elapsed = ProcessInfo.processInfo.systemUptime - start
+                    mediaClockLock.withLock { timings.decoded(in: elapsed) }
+                }
+                if VideoAccessUnit.startsPictureSequence(packet.payload) {
+                    DispatchQueue.main.async { [weak self] in self?.sendMediaFeedback() }
+                }
+            }
             let codec = decoder.codecName
             mediaClockLock.lock()
             receivedCodec = codec
             mediaClockLock.unlock()
         case .tileUpdate:
-            guard let size = remoteResolution,
+            guard !decoder.waitingForKeyframe, let size = remoteResolution,
                   let tile = TileCodec.decode(packet.payload, canvas: (width: Int(size.width), height: Int(size.height))) else {
                 DispatchQueue.main.async { [weak self] in self?.repairLoss() }
                 return
@@ -1634,10 +1610,26 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         }
     }
 
+    /// No reorder entry or keyframe request for a lost, late or corrupt
+    /// enhancement. The underlying video picture is independently usable.
+    private func refinePicture(_ packet: LocalCastPacket) {
+        guard !decoder.waitingForKeyframe, canvas.acceptRefinement(for: packet.sequenceNumber),
+              let size = remoteResolution, let tiles = PictureRefinement.decode(packet.payload,
+                    canvas: (Int(size.width), Int(size.height))) else { return }
+        deliveryLock.lock()
+        defer { deliveryLock.unlock() }
+        guard mediaInput.isCurrent(decodingEpoch), renderer?.applyRefinement(tiles) == true else { return }
+        mediaClockLock.withLock {
+            receivedMediaBytes += packet.payload.count
+            refinementCount += tiles.count
+        }
+    }
+
     private func picturePresented() {
         guard hostEndpoint != nil, !isAuthenticating, authError == nil, !recoveryAbandoned else { return }
         mediaClockLock.lock()
         presentedCount += 1
+        if collectNetworkDetails, let time = renderer?.lastPresentationTime { timings.displayed(at: time) }
         pictureWatchdog.presented()
         mediaClockLock.unlock()
         if pictureIssue != nil { pictureIssue = nil }
@@ -1718,23 +1710,32 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         }
         requestKeyFrame()
     }
+}
 
-    // MARK: - UDPTransportDelegate
-
+extension ClientSession: UDPTransportDelegate {
     func udpTransport(_ transport: UDPTransport, didReceivePacket packet: LocalCastPacket, wasAuthenticated: Bool, from endpoint: NWEndpoint) {
-        if packet.type == .videoFrame || packet.type == .tileUpdate {
+        if packet.type == .videoFrame || packet.type == .tileUpdate || packet.type == .refinement {
             let size = packet.payload.count
+            if packet.type == .refinement, !wasAuthenticated || size > PictureRefinement.maximumBytes { return }
             switch mediaInput.admit(from: endpoint, authenticated: wasAuthenticated, size: size) {
             case .rejected: return
             case .overloaded:
-                udpTransportDidLoseFrames(transport)
+                // A backed-up decoder is local pressure, not evidence that a
+                // fragment failed to arrive. Keep it out of bitrate feedback.
+                guard packet.type != .refinement else { return }
+                mediaClockLock.withLock { decodeOverloads += 1 }
+                DispatchQueue.main.async { [weak self] in self?.repairLoss() }
             case .accepted(let epoch):
                 decodeQueue.async { [weak self] in
                     guard let self else { return }
                     defer { self.mediaInput.finish(size: size) }
                     guard self.mediaInput.isCurrent(epoch) else { return }
                     self.decodingEpoch = epoch
-                    self.mediaReorder.insert(packet)
+                    if packet.type == .refinement {
+                        self.refinePicture(packet)
+                    } else {
+                        self.mediaReorder.insert(packet)
+                    }
                 }
             }
             return
@@ -1925,9 +1926,9 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
     func udpTransport(_ transport: UDPTransport, clientDidConnect endpoint: NWEndpoint, connection: NWConnection) {
         // Not used on client side
     }
+}
 
-    // MARK: - VideoDecoderDelegate
-
+extension ClientSession: VideoDecoderDelegate {
     func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer) {
         let width = CVPixelBufferGetWidth(imageBuffer)
         let height = CVPixelBufferGetHeight(imageBuffer)
@@ -1939,6 +1940,8 @@ class ClientSession: ObservableObject, UDPTransportDelegate, VideoDecoderDelegat
         guard mediaInput.isCurrent(epoch) else { return }
         mediaClockLock.lock()
         decodedCount += 1
+        canvas.decoded(decodingSequence)
+        lastDecodedSequence = decodingSequence
         pictureWatchdog.producedPicture()
         mediaClockLock.unlock()
         if remoteResolution != size {

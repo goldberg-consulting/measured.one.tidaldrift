@@ -42,6 +42,10 @@ struct LocalCastStats {
     var fecRecoveredPerSec: Int = 0
     var decodeFailuresPerSec: Int?
     var presentationSkipsPerSec: Int?
+    var decodeP95Ms: Double?
+    var displayIntervalP95Ms: Double?
+    var refinementCount: Int?
+    var decodeOverloads: Int?
 }
 
 struct LocalCastConnection: Identifiable {
@@ -57,6 +61,16 @@ class LocalCastService: ObservableObject {
     let logger = Logger(subsystem: "com.tidaldrift", category: "LocalCastService")
 
     @Published var isHosting = false
+    @Published private(set) var viewerState: HostSession.ViewerState = .waiting
+    var isSharing: Bool { isHosting && viewerState == .streaming }
+    var viewerStatus: String {
+        switch viewerState {
+        case .waiting: return "Ready for a viewer"
+        case .connecting: return "Viewer connected. Starting capture…"
+        case .streaming: return "Sharing with a viewer"
+        case .paused: return "Capture paused"
+        }
+    }
     @Published private(set) var isStartingHosting = false
     @Published private(set) var isApplyingSettings = false
     @Published var hostingError: String?
@@ -114,9 +128,13 @@ class LocalCastService: ObservableObject {
     func trustChanged() {
         guard hasMetalActivity else { return }
         stopHosting()
+        closeViewers()
+        hostingError = "Metal stopped because the trusted network changed."
+    }
+
+    func closeViewers() {
         openingViewers.values.forEach { $0.cancel() }
         activeViewerControllers.forEach { $0.close() }
-        hostingError = "Metal stopped because the trusted network changed."
     }
 
     private var openingViewers: [String: Task<LocalCastViewerWindowController, Error>] = [:]
@@ -170,11 +188,15 @@ class LocalCastService: ObservableObject {
         powerMonitor.start()
     }
 
-    private func holdWakeGraceAssertion() {
+    private func releaseWakeGraceAssertion() {
         if wakeGraceAssertion != 0 {
             IOPMAssertionRelease(wakeGraceAssertion)
             wakeGraceAssertion = 0
         }
+    }
+
+    private func holdWakeGraceAssertion() {
+        releaseWakeGraceAssertion()
         let properties: [String: Any] = [
             kIOPMAssertionTypeKey: kIOPMAssertNetworkClientActive,
             kIOPMAssertionLevelKey: kIOPMAssertionLevelOn,
@@ -302,6 +324,12 @@ class LocalCastService: ObservableObject {
         }
         
         let session = HostSession(configuration: configuration, password: hostPassword)
+        session.onViewerStateChanged = { [weak self, weak session] in
+            Task { @MainActor in
+                guard let self, let session, self.hostSession === session else { return }
+                self.updateViewerState(from: session)
+            }
+        }
         session.onSettingsApplyFailed = { [weak self] message in
             Task { @MainActor in self?.hostingError = message }
         }
@@ -318,9 +346,9 @@ class LocalCastService: ObservableObject {
         // kills the UDP socket; on machines that only reach DarkWake (lid
         // closed, network wake) NSWorkspace.didWakeNotification never fires,
         // so this and the watchdog below are what bring hosting back.
-        session.onTransportDied = { [weak self] in
+        session.onTransportDied = { [weak self, weak session] in
             Task { @MainActor in
-                guard let self, self.isHosting else { return }
+                guard let self, let session, self.hostSession === session, self.isHosting else { return }
                 self.logger.warning("🔌 LocalCast listener died — rebinding")
                 await self.restartHostingAfterNetworkLoss()
             }
@@ -336,8 +364,17 @@ class LocalCastService: ObservableObject {
 
         self.hostSession = session
         self.isHosting = true
+        self.viewerState = session.viewerState
+        if session.hasActiveClient { updateViewerState(from: session) }
         delegate?.localCastDidStartHosting()
         logger.info("Hosting started")
+    }
+
+    private func updateViewerState(from session: HostSession) {
+        viewerState = session.viewerState
+        // The post-wake hold only bridges the wait for a viewer. Keep it
+        // while graphics wake, then rely on the stream's own power assertion.
+        if viewerState != .connecting { releaseWakeGraceAssertion() }
     }
 
     /// Reload every setting that affects a new capture/encoder/transport
@@ -361,6 +398,7 @@ class LocalCastService: ObservableObject {
         configuration.adaptiveQuality = defaults.object(forKey: "localCastAdaptive") as? Bool ?? true
         configuration.maxDimensionOverride = defaults.object(forKey: "localCastMaxDimension") as? Int ?? 0
         configuration.regionAware = defaults.object(forKey: "localCastRegionAware") as? Bool ?? false
+        configuration.refineEdges = defaults.object(forKey: "localCastRefineEdges") as? Bool ?? true
         configuration.forwardErrorCorrection = defaults.object(forKey: "localCastFEC") as? Bool ?? false
         configuration.captureCursor = defaults.object(forKey: "localCastCaptureCursor") as? Bool ?? false
         configuration.networkTuning = NetworkTuning.load(from: defaults)
@@ -408,6 +446,7 @@ class LocalCastService: ObservableObject {
         // transient "host can't be reached".
         let oldSession = hostSession
         isHosting = false
+        viewerState = .waiting
         isAuthEnabled = false
         stopAdvertisement()
         hostSession = nil
@@ -422,6 +461,8 @@ class LocalCastService: ObservableObject {
             try await startHosting(target: target)
             shareTargetName = name
         } catch {
+            guard hostSession == nil else { return }
+            releaseWakeGraceAssertion()
             hostingError = error.localizedDescription
             logger.error("Failed to restart hosting: \(error.localizedDescription)")
         }
@@ -443,12 +484,10 @@ class LocalCastService: ObservableObject {
         hostingGeneration &+= 1
         pendingSettingsApply?.cancel()
         pendingSettingsApply = nil
-        if wakeGraceAssertion != 0 {
-            IOPMAssertionRelease(wakeGraceAssertion)
-            wakeGraceAssertion = 0
-        }
+        releaseWakeGraceAssertion()
         guard isHosting || isStartingHosting else { return }
         self.isHosting = false
+        self.viewerState = .waiting
         self.isAuthEnabled = false
         self.shareTargetName = "Entire Desktop"
         stopAdvertisement()
@@ -561,6 +600,10 @@ class LocalCastService: ObservableObject {
     func connect(to device: DiscoveredDevice) async throws -> LocalCastViewerWindowController {
         try Task.checkCancellation()
         let identity = device.identityKey
+        if let existing = activeViewerControllers.first(where: { $0.deviceIdentity == identity && !$0.didCleanup }) {
+            if existing.canResumeViewing { return existing }
+            existing.close()
+        }
         if let pending = openingViewers[identity] { return try await pending.value }
         let pending = Task { try await createViewer(for: device) }
         openingViewers[identity] = pending
@@ -586,6 +629,7 @@ class LocalCastService: ObservableObject {
         do {
             authentication.attach(to: session, viewer: controller)
             try await session.connect(password: resolvedPassword)
+            try Task.checkCancellation()
             guard !controller.didCleanup else { throw CancellationError() }
         } catch {
             session.disconnect()
@@ -610,22 +654,19 @@ class LocalCastService: ObservableObject {
         guard device.localCastAuthRequired != false else {
             throw LocalCastError.connectionFailed("App Control requires a password. Enable authentication on the host Mac.")
         }
-        if !activeViewerControllers.contains(where: { $0.deviceIdentity == device.identityKey }) {
+        if !activeViewerControllers.contains(where: { $0.deviceIdentity == device.identityKey && $0.canResumeViewing }) {
             await WakeOnLANService.shared.prepareForConnection(to: device, service: .localCast)
         }
         try Task.checkCancellation()
         // Another connection may finish while wake preparation is suspended.
-        let viewer: LocalCastViewerWindowController
-        if let existing = activeViewerControllers.first(where: { $0.deviceIdentity == device.identityKey }) {
-            viewer = existing
-        } else {
-            viewer = try await connect(to: device)
-        }
+        let viewer = try await connect(to: device)
         viewer.showWindow(nil)
         viewer.showAppControlPanel()
     }
 
     func disconnect(from device: DiscoveredDevice) {
+        openingViewers[device.identityKey]?.cancel()
+        activeViewerControllers.filter { $0.deviceIdentity == device.identityKey }.forEach { $0.close() }
         activeConnections.removeAll { $0.device.id == device.id }
     }
 

@@ -74,6 +74,9 @@ struct LocalCastConfiguration: Codable {
     /// Region-aware streaming (experimental): send only changed screen regions as
     /// lossless tiles, falling back to full-frame video on large changes.
     var regionAware: Bool = false
+    /// Older saved configurations omit this key. A nil value enables the
+    /// detail pass only when region-aware streaming is active.
+    var refineEdges: Bool? = true
 
     /// Forward error correction over UDP video fragments. Adds parity packets so
     /// the client can recover a single lost fragment per FEC block without a
@@ -153,10 +156,10 @@ struct LocalCastConfiguration: Codable {
         ("1080p (1920)", 1920),
         ("1440p (2560)", 2560),
         ("4K (3840)", 3840),
-        ("Ultrawide (5120)", 5120),
+        ("5K / Ultrawide (5120)", 5120),
     ]
     
-    /// Encoder quality hint passed to VTCompressionSession (0.0 = min, 1.0 = lossless).
+    /// VideoToolbox quality hint. The maximum value still allows lossy compression.
     var encoderQuality: Float {
         switch qualityPreset {
         case .ultra: return 0.92
@@ -287,7 +290,7 @@ class StreamingTuning: ObservableObject {
     static let bitrateOptions: [Int] = [8, 15, 30, 50, 75, 100, 150, 200, 300, 400]
     
     /// Allowed max-dimension choices for the picker.
-    static let dimensionOptions: [Int] = [1280, 1920, 2560, 3840]
+    static let dimensionOptions: [Int] = [1280, 1920, 2560, 3840, 5120]
     
     /// Reset all overrides so everything derives from the master slider.
     func resetOverrides() {

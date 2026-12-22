@@ -87,8 +87,7 @@ final class MediaReorderBuffer {
             guard !pending.contains(where: { $0.packet.sequenceNumber == sequence }) else { return }
 
             // Do not establish a fresh epoch from a delta that outran its first
-            // keyframe. VideoEncoder prepends Annex B H.264 SPS or HEVC VPS on
-            // keyframes. Other formats fall through to the finite deadline.
+            // keyframe. Both legacy and negotiated framing identify a sync picture.
             if expected == nil, Self.startsPictureSequence(packet) {
                 discardOlderPackets(than: sequence)
                 expected = sequence
@@ -122,9 +121,7 @@ final class MediaReorderBuffer {
         }
 
         private static func startsPictureSequence(_ packet: LocalCastPacket) -> Bool {
-            guard packet.type == .videoFrame, packet.payload.starts(with: [0, 0, 0, 1]),
-                  let nal = packet.payload.dropFirst(4).first else { return false }
-            return nal & 0x9F == 7 || nal == 0x40
+            packet.type == .videoFrame && VideoAccessUnit.startsPictureSequence(packet.payload)
         }
     }
 }
