@@ -6,6 +6,71 @@ protocol VideoEncoderDelegate: AnyObject {
     func videoEncoder(_ encoder: VideoEncoder, didOutput packet: Data, isKeyFrame: Bool, timestamp: CMTime)
 }
 
+/// Shared by the submission queue and VT callbacks under keyframeLock.
+/// A frame skipped by the encoder creates no reference for later pictures.
+/// Losing an encoded picture, however, breaks the chain until a valid sync.
+struct VideoOutputRecovery {
+    enum Failure: String {
+        case dropped, encodeError, missingSample, unsupportedCodec, invalidPacket
+    }
+
+    private var awaitingSync: Bool
+    private var retryDrop = false
+    private var requested = false
+    private var nextRetry: TimeInterval = 0
+    private var nextWarning: TimeInterval = 0
+    private var rejected = 0
+    private var withheld = 0
+
+    init(awaitingSync: Bool = false) {
+        self.awaitingSync = awaitingSync
+    }
+
+    var pending: Bool { requested || awaitingSync || retryDrop }
+
+    mutating func request() {
+        // Region mode repeats the request every frame while recovery is pending.
+        if !awaitingSync && !retryDrop { requested = true }
+    }
+
+    mutating func shouldForce(periodic: Bool, at now: TimeInterval) -> Bool {
+        guard pending || periodic else { return false }
+        if awaitingSync || retryDrop {
+            guard now >= nextRetry else { return false }
+            nextRetry = now + 0.25
+        }
+        requested = false
+        retryDrop = false
+        return true
+    }
+
+    mutating func failed(_ reason: Failure, at now: TimeInterval) -> (rejected: Int, withheld: Int)? {
+        if reason == .dropped {
+            // A skipped frame may have been a requested keyframe. Retry once
+            // without suppressing valid deltas from the existing chain.
+            retryDrop = true
+        } else {
+            awaitingSync = true
+        }
+        rejected += 1
+        guard now >= nextWarning else { return nil }
+        nextWarning = now + 5
+        return (rejected, withheld)
+    }
+
+    mutating func accept(sync: Bool) -> Bool {
+        if sync {
+            awaitingSync = false
+            retryDrop = false
+        }
+        guard !awaitingSync else {
+            withheld += 1
+            return false
+        }
+        return true
+    }
+}
+
 class VideoEncoder {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "VideoEncoder")
     
@@ -25,9 +90,7 @@ class VideoEncoder {
     /// incoming frame size changes.
     private let sessionLock = NSRecursiveLock()
 
-    // Flag to force next frame as keyframe
-    private var forceNextKeyFrame = false
-    private var awaitingValidOutput = false
+    private var outputRecovery = VideoOutputRecovery()
     private let keyframeLock = NSLock()
 
     // Read on the VideoToolbox callback, updated on viewer negotiation.
@@ -207,7 +270,7 @@ class VideoEncoder {
         currentFps = fps
         currentQuality = quality
         lastKeyframeTimestamp = .invalid
-        forceKeyFrame()
+        keyframeLock.withLock { outputRecovery = VideoOutputRecovery(awaitingSync: true) }
         logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), profile=\(codec == .hevc ? "HEVC Main" : "H.264 High")")
         return true
     }
@@ -248,18 +311,14 @@ class VideoEncoder {
         let presentationTimestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
         
-        // Check if we need to force a keyframe
-        keyframeLock.lock()
         // The low-latency rate controller uses an infinite GOP. Force periodic
         // IDRs explicitly so recovery is bounded even when interval keys are ignored.
         let elapsed = CMTimeGetSeconds(CMTimeSubtract(presentationTimestamp, lastKeyframeTimestamp))
         let periodicKeyFrame = !lastKeyframeTimestamp.isValid || !elapsed.isFinite
             || elapsed < 0 || elapsed >= keyframeIntervalSeconds
-        let shouldForceKeyFrame = forceNextKeyFrame || periodicKeyFrame
-        if forceNextKeyFrame {
-            forceNextKeyFrame = false
+        let shouldForceKeyFrame = keyframeLock.withLock {
+            outputRecovery.shouldForce(periodic: periodicKeyFrame, at: ProcessInfo.processInfo.systemUptime)
         }
-        keyframeLock.unlock()
         
         var frameProperties: CFDictionary? = nil
         if shouldForceKeyFrame {
@@ -281,8 +340,7 @@ class VideoEncoder {
             lastSubmissionFailure = nil
             if shouldForceKeyFrame { lastKeyframeTimestamp = presentationTimestamp }
         } else {
-            forceKeyFrame()
-            logger.error("Hardware encode submission failed or dropped a frame: \(status)")
+            discardInvalidOutput(status == noErr ? .dropped : .encodeError, status: status)
             if status != noErr, lastSubmissionFailure != status {
                 lastSubmissionFailure = status
                 failureMessage = "Hardware video encoding failed (\(status)). Restore the capture settings or retry the stream."
@@ -424,47 +482,49 @@ class VideoEncoder {
         }
         hardwareAccelerated = false
         lastKeyframeTimestamp = .invalid
+        keyframeLock.withLock { outputRecovery = VideoOutputRecovery() }
     }
     
     func forceKeyFrame() {
-        keyframeLock.lock()
-        forceNextKeyFrame = true
-        keyframeLock.unlock()
-        logger.debug("🔑 Keyframe requested - will encode next frame as keyframe")
+        keyframeLock.withLock { outputRecovery.request() }
     }
 
-    /// True while a forced keyframe is queued but not yet encoded. Lets the
-    /// host's idle-frame skip still deliver the keyframe a new viewer is
-    /// waiting for even when the screen content is static.
+    /// Keep idle and tile paths feeding the encoder while a repair is pending.
     var hasPendingForceKeyFrame: Bool {
-        keyframeLock.lock()
-        defer { keyframeLock.unlock() }
-        return forceNextKeyFrame || awaitingValidOutput
+        keyframeLock.withLock { outputRecovery.pending }
     }
 
-    /// The encoder may already have accepted dependent frames. Withhold those
-    /// callbacks too, until a validated random-access picture restores the chain.
-    private func discardInvalidOutput() {
-        keyframeLock.withLock {
-            awaitingValidOutput = true
-            forceNextKeyFrame = true
+    private func discardInvalidOutput(_ reason: VideoOutputRecovery.Failure, status: OSStatus = noErr) {
+        let totals = keyframeLock.withLock {
+            outputRecovery.failed(reason, at: ProcessInfo.processInfo.systemUptime)
+        }
+        if let totals {
+            logger.warning("Encoder output rejected: \(reason.rawValue, privacy: .public) status=\(status) session rejects=\(totals.rejected) withheld deltas=\(totals.withheld)")
         }
     }
     
     private let compressionCallback: VTCompressionOutputCallback = { refcon, _, status, flags, sample in
         guard let refcon else { return }
         let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-        guard status == noErr, !flags.contains(.frameDropped), let sample,
+        guard status == noErr else {
+            encoder.discardInvalidOutput(.encodeError, status: status)
+            return
+        }
+        guard !flags.contains(.frameDropped) else {
+            encoder.discardInvalidOutput(.dropped)
+            return
+        }
+        guard let sample,
               let format = CMSampleBufferGetFormatDescription(sample),
               let block = CMSampleBufferGetDataBuffer(sample) else {
-            encoder.discardInvalidOutput()
+            encoder.discardInvalidOutput(.missingSample)
             return
         }
         let codec: LocalCastConfiguration.Codec
         switch CMFormatDescriptionGetMediaSubType(format) {
         case kCMVideoCodecType_H264: codec = .h264
         case kCMVideoCodecType_HEVC: codec = .hevc
-        default: encoder.discardInvalidOutput(); return
+        default: encoder.discardInvalidOutput(.unsupportedCodec); return
         }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
         let sync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
@@ -473,13 +533,10 @@ class VideoEncoder {
               let packet = VideoEncoder.packet(block: block, codec: codec, isKeyFrame: sync,
                                                parameterSets: sets, lengthPrefixed: encoder.useLengthPrefixedVideo) else {
             // Never forward a partial slice. A following P-picture may depend on it.
-            encoder.discardInvalidOutput()
+            encoder.discardInvalidOutput(.invalidPacket)
             return
         }
-        let deliver = encoder.keyframeLock.withLock {
-            if sync { encoder.awaitingValidOutput = false }
-            return !encoder.awaitingValidOutput
-        }
+        let deliver = encoder.keyframeLock.withLock { encoder.outputRecovery.accept(sync: sync) }
         guard deliver else { return }
         encoder.delegate?.videoEncoder(encoder, didOutput: packet, isKeyFrame: sync,
                                         timestamp: CMSampleBufferGetPresentationTimeStamp(sample))

@@ -22,6 +22,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     let logger = Logger(subsystem: "com.tidaldrift", category: "HostSession")
 
     let captureManager = ScreenCaptureManager()
+    let pictureHealth = HostPictureHealth()
     let encoder: VideoEncoder
     let inputInjector = InputInjector()
     let transport: UDPTransport
@@ -302,7 +303,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// without a client used to capture at full frame rate and burn CPU
     /// even though the encoder guard discarded every frame.
     var captureActive = false {
-        didSet { captureGeneration &+= 1 }
+        didSet {
+            captureGeneration &+= 1
+            pictureHealth.reset()
+        }
     }
     // Guarded by captureStateLock. Even if a replacement is also active, a
     // failure reported by the previous capture cannot release its claim.
@@ -836,7 +840,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
-            self.dropClientIfIdle()
+            if !self.dropClientIfIdle() { self.checkPictureRefresh() }
         }
         timer.resume()
         clientIdleTimer = timer
@@ -909,6 +913,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         withCaptureState {
             guard captureActive, captureGeneration == generation, !captureFailurePolicy.isPaused else { return false }
             captureFailurePolicy.displayBecameAvailable()
+            pictureHealth.started()
             return true
         }
     }
@@ -1119,6 +1124,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     // MARK: - ScreenCaptureManagerDelegate
 
     func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
+        // A previous stream may have finished a callback while it was
+        // being detached. Only this new encoder can satisfy startup.
+        pictureHealth.reset()
         let preferred = effectiveCodec
         let tuning = streamingParameters
         let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
@@ -1145,32 +1153,22 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     }
 
     func screenCaptureManager(_ manager: ScreenCaptureManager, stream: SCStream, didOutput sampleBuffer: CMSampleBuffer) {
-        // Skip the encode pipeline when no client is connected and authenticated.
-        // ScreenCaptureKit delivers frames at the configured frame rate even
-        // with zero viewers; without this guard the host burns ~300-900% CPU on
-        // VTCompressionSessionEncodeFrame just to discard the encoded output.
         guard sessionStateLock.withLock({
             running && _clientEndpoint != nil && _authState == .authenticated && pendingCaptureStops == 0
-        }) else { return }
+        }), manager.isCurrentOutputStream(stream) else { return }
+        let status = manager.lastFrameStatus
+        pictureHealth.sample(status: status, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                             hasSurface: CMSampleBufferGetImageBuffer(sampleBuffer) != nil)
+        if let status, status != .complete && status != .idle { return }
 
-        // Region-aware: try to send only the changed region as tiles. Returns
-        // true when handled (tiles sent or idle no-op); false means fall through
-        // to full-frame video.
         let regions = useRegionCapture
         if regions, let change = manager.lastFrameChange,
            handleRegionAware(sampleBuffer, change: change) {
             return
         }
 
-        // Idle skip: ScreenCaptureKit delivers frames at the configured rate
-        // even when nothing on screen changed (status != .complete). Encoding
-        // those burns a full hardware encode + packetize + send per frame on a
-        // static screen, the dominant heat source at high resolution. The
-        // client re-presents its last frame, so nothing needs to flow. Still
-        // encode when a forced keyframe is pending (new viewer or recovery
-        // request), and let one frame per second through as a media heartbeat:
-        // it keeps the client's media clock and stats alive and bounds any
-        // stall from a mis-flagged frame to about a second.
+        // An idle callback can have no surface. In that case the pong
+        // confirms the unchanged picture without inventing a new frame.
         if let change = manager.lastFrameChange, change.isIdle,
            !encoder.hasPendingForceKeyFrame,
            Date().timeIntervalSince(lastEncodedFrameAt) < Self.idleHeartbeatInterval {
@@ -1338,6 +1336,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             guard running, _authState == .authenticated, pendingCaptureStops == 0,
                   let endpoint = _clientEndpoint else { return false }
             _sequenceNumber &+= 1
+            pictureHealth.submitted(_sequenceNumber, keyFrame: keyFrame, pts: pts)
             let packet = LocalCastPacket(type: type, sequenceNumber: _sequenceNumber,
                                          timestamp: Date().timeIntervalSince1970, payload: payload)
             if let pts { refiner.encoded(pts: pts, sequence: _sequenceNumber) }
@@ -1364,7 +1363,8 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// heartbeat can otherwise start a replacement while this callback waits
     /// to run, and the delayed stop then shuts down the working stream.
     @discardableResult
-    func recoverCapture(after error: Error, from stream: SCStream, alreadyStopped: Bool = false) -> Task<Void, Never>? {
+    func recoverCapture(after error: Error, from stream: SCStream, alreadyStopped: Bool = false,
+                        unansweredRefresh: UInt64? = nil) -> Task<Void, Never>? {
         guard isRunning, hasActiveClient else { return nil }
         let stopRequested = CaptureFailurePolicy.isStopRequest(error)
         guard let claim = withCaptureState({ () -> (generation: UInt64, viewer: UInt64)? in
@@ -1387,23 +1387,35 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                   else { return }
             let current = self.captureManager.isCurrentOutputStream(stream)
             guard stopRequested || current else { return }
+            if let token = unansweredRefresh, !self.pictureHealth.stillOverdue(token) { return }
             let failure = error as NSError
-            if failure.domain == SCStreamError.errorDomain {
+            if unansweredRefresh != nil {
+                self.logger.warning("Restarting capture for unanswered refresh. \(self.pictureHealth.reason(), privacy: .public)")
+            } else if failure.domain == SCStreamError.errorDomain {
                 self.logger.error("ScreenCaptureKit stopped capture (code \(failure.code, privacy: .public))")
             } else {
                 self.logger.error("Capture failed: \(error.localizedDescription)")
             }
-            let paused = self.withCaptureState {
-                self.captureFailurePolicy.record(error)
+            let silent = unansweredRefresh != nil && self.pictureHealth.silentAfterPicture
+            guard let paused = self.withCaptureState({ () -> Bool? in
+                guard self.captureViewerEpoch == claim.viewer,
+                      stopRequested || self.captureGeneration == claim.generation else { return nil }
+                if !silent { self.captureFailurePolicy.record(error) }
                 return self.captureFailurePolicy.isPaused
-            }
-            if !paused { _ = self.restorePreviousCaptureSettings(after: error) }
+            }) else { return }
+            if !paused && !silent { _ = self.restorePreviousCaptureSettings(after: error) }
+            self.stopWindowTracking()
+            if unansweredRefresh != nil { self.inputInjector.releaseHeldInput() }
             if alreadyStopped, current {
                 await self.captureManager.acknowledgeStop(of: stream)
             } else {
                 await self.captureManager.stopCapture()
             }
-            if !paused { try? await Task.sleep(nanoseconds: 800_000_000) }
+            if unansweredRefresh != nil {
+                self.encoder.invalidate()
+                self.transport.resetMediaPacing()
+            }
+            if !paused && !silent { try? await Task.sleep(nanoseconds: 800_000_000) }
             let released = self.withCaptureState {
                 guard self.captureViewerEpoch == claim.viewer,
                       stopRequested || self.captureGeneration == claim.generation else { return false }
@@ -1447,6 +1459,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// A bounded sender queue omitted media. Refresh video and tiles after the
     /// accepted frames finish, without labelling a local queue limit as network loss.
     func udpTransportNeedsMediaRefresh(_ transport: UDPTransport) {
+        pictureHealth.request()
         pendingFullRefresh = true
         encoder.forceKeyFrame()
     }
@@ -1618,6 +1631,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                 self.capacityBitrateCuts += 1
                 self.bitratePolicy.cutForCapacity()
                 self.applyAdaptiveBitrate()
+                self.pictureHealth.request()
                 self.encoder.forceKeyFrame()
                 self.logger.warning("📉 Transport over capacity (\(fragments) frags > \(limit)): cut bitrate, scale=\(String(format: "%.2f", self.adaptiveScale)) [cut \(self.capacityBitrateCuts)/\(Self.capacityMaxBitrateCuts)]")
                 return
@@ -1693,7 +1707,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         profileLock.lock()
         var flags: UInt8 = _fastLANActive ? Self.pongFlagFastLAN : 0
         profileLock.unlock()
-        if isCapturePaused, clientEndpoint == endpoint { flags |= Self.pongFlagCapturePaused }
+        let active = clientEndpoint == endpoint
+        let paused = isCapturePaused
+        if paused, active { flags |= Self.pongFlagCapturePaused }
+        let idle = active && !paused && access == .authenticated ? pictureHealth.idleSequence() : nil
         let capabilities = access.capabilities(accessibility: inputInjector.hasAccessibilityPermission)
         let pong = LocalCastPacket(
             type: .heartbeat,
@@ -1701,7 +1718,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             timestamp: ping.timestamp,
             // Second byte advertises input permission and eager-drop support.
             // Old viewers only read byte zero and remain compatible.
-            payload: Data([flags, capabilities])
+            payload: IdlePicture.pong(flags: flags, capabilities: capabilities, idleSequence: idle)
         )
         transport.send(packet: pong, to: endpoint)
     }
@@ -1733,15 +1750,6 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                 }
             }
         }
-    }
-
-    /// Check if an endpoint is a loopback/local address
-    private static func isLocalEndpoint(_ endpoint: NWEndpoint) -> Bool {
-        let desc = String(describing: endpoint)
-        if desc.contains("127.0.0.1") || desc.contains("::1") { return true }
-        // Also check if it matches our own LAN IP
-        if let localIP = NetworkUtils.getLocalIPAddress(), desc.contains(localIP) { return true }
-        return false
     }
 
     private var receivedInputCount: UInt64 = 0
@@ -1798,15 +1806,15 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         case .inputEvent:
             receivedInputCount += 1
 
-            // Rate limit check
-            if let limiter = inputRateLimiter, !limiter.shouldAllow() {
+            let input = InputInjector.RemoteInput.deserialize(packet.payload)
+            if let limiter = inputRateLimiter, !limiter.shouldAllow(input) {
                 if receivedInputCount % 100 == 0 {
                     lcDebug("[INPUT-DIAG] ⚠️ RATE LIMITED: dropped input #\(receivedInputCount)")
                 }
                 return
             }
 
-            if let input = InputInjector.RemoteInput.deserialize(packet.payload) {
+            if let input {
                 // Log clicks/keys always, moves periodically
                 let isSignificant: Bool
                 switch input {
@@ -1842,7 +1850,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             // A decoder reset, renderer retry or missing fragment needs an IDR.
             // Count losses once, through authenticated telemetry only.
             logger.info("🔑 LocalCast: Received keyframe request from client")
-            lcDebug("🔑 HostSession: Received keyframe request")
+            pictureHealth.request()
             encoder.forceKeyFrame()
             pendingFullRefresh = true  // region-aware: send a full frame to heal
 

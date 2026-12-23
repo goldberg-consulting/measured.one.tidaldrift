@@ -11,7 +11,7 @@ enum ConnectionPhase: String {
     case reconnecting = "Reconnecting..."
     case noRoute = "Cannot reach host — check that both Macs are on the same network"
     case firewallBlocked = "No response from host. Check that the Mac is awake, LocalCast is running, and its firewall allows connections."
-    case videoTimeout = "Connected but no video — host may not have Screen Recording permission"
+    case videoTimeout = "The host is responding, but no new picture has arrived."
     case disconnected = "Disconnected"
     case authFailed = "Authentication failed — wrong password"
 }

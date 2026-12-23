@@ -7,13 +7,17 @@ struct MetalPresentation {
     struct Ticket: Equatable {
         fileprivate var generation: UInt64 = 0
         fileprivate var revision: UInt64 = 0
+        fileprivate var sequence: UInt32?
     }
 
     private(set) var current = Ticket()
     private var displayed: UInt64 = 0
 
-    mutating func pictureChanged() {
+    private(set) var displayedSequence: UInt32?
+
+    mutating func pictureChanged(sequence: UInt32? = nil) {
         current.revision &+= 1
+        current.sequence = sequence
     }
 
     mutating func invalidateCallbacks() {
@@ -27,6 +31,7 @@ struct MetalPresentation {
     mutating func confirm(_ ticket: Ticket) -> Bool {
         guard isPending(ticket) else { return false }
         displayed = ticket.revision
+        displayedSequence = ticket.sequence
         return true
     }
 
@@ -57,17 +62,20 @@ struct MetalPresentation {
 struct PendingCanvasTiles {
     private(set) var tiles: [TileCodec.Tile] = []
     private(set) var needsFullPicture = false
+    private(set) var sequence: UInt32?
     private var bytes = 0
 
-    mutating func append(_ tile: TileCodec.Tile) {
+    mutating func append(_ tile: TileCodec.Tile, sequence: UInt32? = nil) {
         guard !needsFullPicture else { return }
         guard tiles.count < 64, tile.bgra.count <= 32 * 1024 * 1024 - bytes else {
             tiles.removeAll()
+            self.sequence = nil
             bytes = 0
             needsFullPicture = true
             return
         }
         tiles.append(tile)
+        if let sequence { self.sequence = sequence }
         bytes += tile.bgra.count
     }
 }

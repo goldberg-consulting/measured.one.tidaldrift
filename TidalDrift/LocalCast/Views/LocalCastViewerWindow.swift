@@ -41,17 +41,16 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     var canResumeViewing: Bool {
         !didCleanup && clientSession.connectionPhase != .disconnected && clientSession.authError == nil
             && clientSession.capturePauseMessage == nil && !clientSession.canRetryPicture
+            && clientSession.connectionPhase != .videoTimeout
     }
     private var localMonitors: [Any] = []
     private let keyboardTap = RemoteKeyboardTap()
     private var keyboardTapActive = false
-    /// Modifiers forwarded as pressed by the NSEvent fallback path and not yet
-    /// forwarded as released. The monitor only sees events for this window, so
-    /// a release after Cmd+Tab or after capture is toggled off never arrives;
-    /// these are released explicitly at those points.
-    private var fallbackHeldModifiers: Set<UInt16> = []
+    private var inputRouting = ViewerInputRouting()
+    private var capturesRemoteInput: Bool {
+        clientSession.canControl && clientSession.inputCaptureEnabled && !clientSession.isOverlayActive
+    }
     private var cancellables = Set<AnyCancellable>()
-    private var remoteResolution: CGSize = CGSize(width: 1280, height: 720)
     private var hasSizedToRemote = false
     private(set) var didCleanup = false
     private var interceptedPasteKey = false
@@ -99,16 +98,14 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         super.init(window: window)
 
         hostingView.acceptsDrop = { [weak self] sender in
-            guard let self, self.clientSession.canControl,
-                  self.clientSession.inputCaptureEnabled,
-                  !self.clientSession.isOverlayActive,
+            guard let self, self.capturesRemoteInput,
                   self.clientSession.remoteSupportsDrops,
-                  self.dropPoint(for: sender.draggingLocation) != nil else { return false }
+                  self.videoPoint(for: sender.draggingLocation) != nil else { return false }
             let containsFiles = sender.draggingPasteboard.types?.contains(.fileURL) == true
             return !containsFiles || self.clientSession.remoteSupportsTargetedDrops
         }
         hostingView.receiveDrop = { [weak self] sender in
-            guard let self, let point = self.dropPoint(for: sender.draggingLocation) else { return false }
+            guard let self, let point = self.videoPoint(for: sender.draggingLocation) else { return false }
             return self.clientSession.receiveDrop(from: sender.draggingPasteboard, at: point)
         }
         
@@ -146,13 +143,9 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     }
     
     func clientSession(_ session: ClientSession, didUpdateResolution size: CGSize) {
-        self.remoteResolution = size
-        
         DispatchQueue.main.async {
             guard let window = self.window else { return }
             
-            // Adjust window aspect ratio or size if needed
-            // For now, let's just update the internal resolution for coordinate mapping
             lcDebug("🌊 LocalCast: Remote resolution updated to \(size.width)x\(size.height)")
             
             // Size the viewer to the remote screen once, on the first
@@ -187,11 +180,11 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     /// can pass clicks through to them instead of forwarding to the host.
     private let overlayFrameStore = ViewerOverlayFrames()
 
-    
-    private var diagCount = 0
-
-    private func dropPoint(for windowPoint: CGPoint) -> ClipboardDropPoint? {
-        guard let contentView = window?.contentView, let renderer = clientSession.renderer else { return nil }
+    /// Mouse and drop input both use the visible Metal surface, excluding the
+    /// title bar, letterbox and controls in hosting-view coordinates.
+    private func videoPoint(for windowPoint: CGPoint) -> ClipboardDropPoint? {
+        guard let window, window.contentLayoutRect.contains(windowPoint),
+              let contentView = window.contentView, let renderer = clientSession.renderer else { return nil }
         let contentPoint = contentView.convert(windowPoint, from: nil)
         guard !overlayFrameStore.contains(contentPoint) else { return nil }
         return LocalCastDropCoordinates.normalized(
@@ -210,72 +203,36 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(window?.contentView)
         
-        let mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel]) { [weak self] event in
-            guard let self = self else { return event }
-            guard let window = self.window else { return event }
-            
-            let isOurs = event.window == window
-            self.diagCount += 1
-            if self.diagCount <= 20 || self.diagCount % 500 == 0 {
-                lcDebug("🖱️ MONITOR #\(self.diagCount): type=\(event.type.rawValue) ours=\(isOurs) capture=\(self.clientSession.inputCaptureEnabled) overlay=\(self.clientSession.isOverlayActive)")
-            }
-            
-            guard isOurs else { return event }
-            // AppKit owns the title bar, traffic lights and activation click.
-            // Swallowing these events prevents both closing and gaining focus.
-            guard window.contentLayoutRect.contains(event.locationInWindow) else { return event }
+        let mouseEvents: NSEvent.EventTypeMask = [
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel
+        ]
+        let mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self] event in
+            guard let self, let window = self.window, event.window == window else { return event }
             guard window.isKeyWindow else {
-                if event.type == .leftMouseDown {
+                if event.type == .leftMouseDown, window.contentLayoutRect.contains(event.locationInWindow) {
                     NSApp.activate(ignoringOtherApps: true)
                     window.makeKeyAndOrderFront(nil)
                 }
                 return event
             }
-            guard self.clientSession.canControl, self.clientSession.inputCaptureEnabled else { return event }
-            if self.clientSession.isOverlayActive { return event }
-            
-            guard let contentView = window.contentView else { return event }
-            
-            // Let clicks on the viewer's own controls (top chevron, bottom
-            // status capsule) reach them; everything else on the surface is
-            // remote input. Hit-testing the reported control frames rather
-            // than fixed top/bottom bands matters in full screen, where a
-            // band would swallow clicks meant for the remote menu bar and Dock.
-            let pointInContent = contentView.convert(event.locationInWindow, from: nil)
-            if self.overlayFrameStore.contains(pointInContent) {
-                if self.diagCount <= 20 { lcDebug("🖱️ PASS-THROUGH: viewer control at \(NSStringFromPoint(pointInContent))") }
-                return event
-            }
-            
-            // Normalize against the Metal view's own surface, which is where the
-            // video is actually drawn. With a full-size content view + transparent
-            // titlebar, SwiftUI insets the Metal view by the top safe area in
-            // windowed mode, so mapping against the hosting view left a vertical
-            // offset that disappeared in full screen. Fall back to the hosting
-            // view only if the renderer is not available yet.
-            let point: NSPoint
-            let videoRect: CGRect
-            let mapFlipped: Bool
-            if let renderer = self.clientSession.renderer, renderer.viewSize.width > 0 {
-                point = renderer.viewPoint(fromWindowPoint: event.locationInWindow)
-                videoRect = renderer.videoRect
-                mapFlipped = renderer.isViewFlipped
+            guard self.capturesRemoteInput else { return event }
+            let point = self.videoPoint(for: event.locationInWindow).map { CGPoint(x: $0.x, y: $0.y) }
+            if event.type == .scrollWheel {
+                guard let point else { return event }
+                self.clientSession.sendInput(.scroll(
+                    deltaX: event.scrollingDeltaX,
+                    deltaY: event.scrollingDeltaY,
+                    precise: event.hasPreciseScrollingDeltas,
+                    position: point
+                ))
             } else {
-                point = contentView.convert(event.locationInWindow, from: nil)
-                videoRect = MetalRenderer.aspectFitRect(
-                    source: self.remoteResolution, in: contentView.frame.size)
-                mapFlipped = contentView.isFlipped
+                guard let input = self.inputRouting.pointer(event.type, at: point) else { return event }
+                self.clientSession.sendInput(input)
             }
-            self.handleMouseEvent(
-                event,
-                at: point,
-                videoRect: videoRect,
-                contentViewIsFlipped: mapFlipped
-            )
-            if self.diagCount <= 20 { lcDebug("🖱️ FORWARDED to remote in video rect \(NSStringFromRect(videoRect)) flipped=\(mapFlipped)") }
             return nil
         }
-        
+
         localMonitors.append(mouseMonitor as Any)
         setupKeyboardCapture()
     }
@@ -287,10 +244,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     private func setupKeyboardCapture() {
         keyboardTap.shouldCapture = { [weak self] in
             guard let self, let window = self.window else { return false }
-            return window.isKeyWindow
-                && self.clientSession.canControl
-                && self.clientSession.inputCaptureEnabled
-                && !self.clientSession.isOverlayActive
+            return window.isKeyWindow && self.capturesRemoteInput
         }
         keyboardTap.onToggleCapture = { [weak self] in
             DispatchQueue.main.async {
@@ -299,25 +253,14 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
             }
         }
         keyboardTap.onKey = { [weak self] keyCode, modifiers, down in
-            guard let self else { return }
-            if self.handlePasteKey(keyCode: keyCode, modifiers: modifiers, down: down) { return }
-            if down { self.noteCopyKey(keyCode: keyCode, modifiers: modifiers) }
-            if down {
-                self.clientSession.sendInput(.keyDown(keyCode: keyCode, modifiers: modifiers))
-            } else {
-                self.clientSession.sendInput(.keyUp(keyCode: keyCode, modifiers: modifiers))
-            }
+            self?.forwardKey(keyCode, modifiers: modifiers, down: down)
         }
         keyboardTapActive = keyboardTap.start()
 
-        // Capture toggled off (hotkey or HUD button): whatever is held on the
-        // host would otherwise stay latched until the session ends.
-        clientSession.$inputCaptureEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .filter { !$0 }
-            .sink { [weak self] _ in self?.releaseHeldModifiers() }
-            .store(in: &cancellables)
+        ViewerInputRouting.observeCaptureLoss(in: clientSession) { [weak self] in
+            self?.releaseHeldInput()
+        }
+        .store(in: &cancellables)
 
         // Keep local escape/toggle shortcuts installed even when the tap exists.
         // A tap passes events through while capture is off; without this monitor
@@ -346,95 +289,28 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                     return nil
                 }
 
-                guard self.clientSession.canControl, self.clientSession.inputCaptureEnabled else { return event }
-                if self.clientSession.isOverlayActive { return event }
-
-                guard !self.keyboardTapActive else { return event }
+                guard self.capturesRemoteInput, window.isKeyWindow, !self.keyboardTapActive else { return event }
                 self.handleKeyEvent(event)
                 return nil
             }
         localMonitors.append(keyMonitor as Any)
     }
     
-    private func handleMouseEvent(
-        _ event: NSEvent,
-        at point: NSPoint,
-        videoRect: CGRect,
-        contentViewIsFlipped: Bool
-    ) {
-        guard videoRect.width > 0, videoRect.height > 0 else { return }
-
-        let rawX = (point.x - videoRect.minX) / videoRect.width
-        let yFromBottom = (point.y - videoRect.minY) / videoRect.height
-        // The remote expects top-left origin (y down). NSHostingView is usually
-        // flipped, so its converted point is already top-origin. When it is not
-        // flipped, convert from AppKit's bottom-origin coordinates.
-        let rawY = contentViewIsFlipped ? yFromBottom : (1.0 - yFromBottom)
-        // Clamp into [0,1] rather than dropping clicks in the letterbox bars, so
-        // a mouse-up that lands on a bar can't leave a stuck button on the host.
-        let relativeX = min(max(rawX, 0), 1)
-        let relativeY = min(max(rawY, 0), 1)
-
-        switch event.type {
-        case .scrollWheel:
-            // Carry the hit point in the same packet as the deltas: mouse-move
-            // packets can be lost, and the host user may have moved the cursor.
-            guard videoRect.contains(point) else { return }
-            clientSession.sendInput(.scroll(
-                deltaX: event.scrollingDeltaX,
-                deltaY: event.scrollingDeltaY,
-                precise: event.hasPreciseScrollingDeltas,
-                position: CGPoint(x: relativeX, y: relativeY)
-            ))
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
-            clientSession.sendInput(.mouseMove(x: relativeX, y: relativeY))
-        case .leftMouseDown:
-            clientSession.sendInput(.mouseDown(button: 0, x: relativeX, y: relativeY))
-        case .leftMouseUp:
-            clientSession.sendInput(.mouseUp(button: 0, x: relativeX, y: relativeY))
-        case .rightMouseDown:
-            clientSession.sendInput(.mouseDown(button: 1, x: relativeX, y: relativeY))
-        case .rightMouseUp:
-            clientSession.sendInput(.mouseUp(button: 1, x: relativeX, y: relativeY))
-        default:
-            break
+    private func handleKeyEvent(_ event: NSEvent) {
+        let modifiers = UInt64(event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue)
+        if event.type == .flagsChanged {
+            guard let down = ModifierKey.isPress(keyCode: event.keyCode, flags: CGEventFlags(rawValue: modifiers)) else { return }
+            forwardKey(event.keyCode, modifiers: modifiers, down: down)
+        } else {
+            forwardKey(event.keyCode, modifiers: modifiers, down: event.type == .keyDown)
         }
     }
 
-    private func handleKeyEvent(_ event: NSEvent) {
-        let keyCode = event.keyCode
-        // Keep only the standard, device-independent modifier bits (shift,
-        // control, option, command, caps lock). Their raw values line up with
-        // CGEventFlags on the host; passing the full rawValue can include
-        // device-dependent low bits that set spurious flags.
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue
-        if event.type == .keyDown || event.type == .keyUp,
-           handlePasteKey(keyCode: keyCode, modifiers: UInt64(modifiers), down: event.type == .keyDown) {
-            return
-        }
-        
-        switch event.type {
-        case .keyDown:
-            noteCopyKey(keyCode: keyCode, modifiers: UInt64(modifiers))
-            clientSession.sendInput(.keyDown(keyCode: keyCode, modifiers: UInt64(modifiers)))
-        case .keyUp:
-            clientSession.sendInput(.keyUp(keyCode: keyCode, modifiers: UInt64(modifiers)))
-        case .flagsChanged:
-            // One event type covers both press and release, so the direction
-            // comes from whether this key's own bit survives in the new flag
-            // set. Sending a key-down for the release latched the modifier on
-            // the host and made the keyboard look dead.
-            let flags = CGEventFlags(rawValue: UInt64(modifiers))
-            guard let isDown = ModifierKey.isPress(keyCode: keyCode, flags: flags) else { break }
-            if isDown {
-                fallbackHeldModifiers.insert(keyCode)
-                clientSession.sendInput(.keyDown(keyCode: keyCode, modifiers: UInt64(modifiers)))
-            } else {
-                fallbackHeldModifiers.remove(keyCode)
-                clientSession.sendInput(.keyUp(keyCode: keyCode, modifiers: UInt64(modifiers)))
-            }
-        default:
-            break
+    private func forwardKey(_ keyCode: UInt16, modifiers: UInt64, down: Bool) {
+        if handlePasteKey(keyCode: keyCode, modifiers: modifiers, down: down) { return }
+        if down { noteCopyKey(keyCode: keyCode, modifiers: modifiers) }
+        if let input = inputRouting.key(keyCode, modifiers: modifiers, down: down) {
+            clientSession.sendInput(input)
         }
     }
 
@@ -456,23 +332,17 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     }
 
     private func noteCopyKey(keyCode: UInt16, modifiers: UInt64) {
-        if (keyCode == 8 || keyCode == 7), CGEventFlags(rawValue: modifiers).contains(.maskCommand) {
+        if keyCode == 8 || keyCode == 7, CGEventFlags(rawValue: modifiers).contains(.maskCommand) {
             clientSession.noteRemoteCopy()
         }
     }
 
-    /// Send a release for every modifier either keyboard path reported as
-    /// pressed. Called when capture disengages for any reason.
-    private func releaseHeldModifiers() {
+    private func releaseHeldInput() {
         interceptedPasteKey = false
         keyboardTap.releaseHeldModifiers()
-        let stuck = fallbackHeldModifiers
-        fallbackHeldModifiers.removeAll()
-        for keyCode in stuck {
-            clientSession.sendInput(.keyUp(keyCode: keyCode, modifiers: 0))
-        }
+        inputRouting.releaseAll().forEach(clientSession.sendInput)
     }
-    
+
     deinit {
         cleanup()
     }
@@ -502,7 +372,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         }
 
         cancellables.removeAll()
-        releaseHeldModifiers()
+        releaseHeldInput()
         keyboardTap.stop()
         keyboardTapActive = false
         pendingViewerSizeSend?.cancel()
@@ -607,11 +477,11 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
     }
 
     /// Losing key (Cmd+Tab, clicking another window) means no release for a
-    /// held modifier will reach either keyboard path. Let the host go, and
+    /// held key or mouse button will reach the viewer. Let the host go, and
     /// stop the session-wide tap from touching every keystroke meant for
     /// other apps.
     func windowDidResignKey(_ notification: Notification) {
-        releaseHeldModifiers()
+        releaseHeldInput()
         keyboardTap.setEnabled(false)
     }
 
@@ -689,6 +559,7 @@ struct LocalCastContentView: View {
     var body: some View {
         ZStack {
             MetalViewRepresentable(mtkView: mtkView)
+                .allowsHitTesting(false)
             
             if let message = session.capturePauseMessage {
                 Text(message)
@@ -698,6 +569,7 @@ struct LocalCastContentView: View {
                     .frame(maxWidth: 380)
             } else if !session.isConnected {
                 connectionStatusOverlay
+                    .reportOverlayFrame()
             }
             
             // Top edge: the chevron opens the tabbed Stream Controls popup
@@ -765,6 +637,10 @@ struct LocalCastContentView: View {
         }
         .onPreferenceChange(OverlayFramePreferenceKey.self) { frames in
             overlayFrames.frames = frames
+        }
+        .onChange(of: session.isConnected) { connected in
+            // Do not leave Stream Controls covering Retry Video after a stall.
+            if !connected { showControlsPanel = false }
         }
         .onChange(of: showControlsPanel) { _ in syncOverlayState() }
         .onReceive(tuning.objectWillChange.debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)) { _ in
@@ -1163,6 +1039,8 @@ extension LocalCastContentView {
             if session.canRetryPicture || session.connectionPhase == .videoTimeout {
                 Button("Retry Video") { session.retryPicture() }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(showControlsPanel)
             }
             if session.connectionPhase == .videoTimeout || session.connectionPhase == .firewallBlocked {
                 Button(openingScreenSharing ? "Opening Screen Sharing…" : "Open macOS Screen Sharing") {
@@ -1210,7 +1088,7 @@ struct MetalViewRepresentable: NSViewRepresentable {
     let mtkView: MTKView
     
     func makeNSView(context: Context) -> MTKView {
-        return mtkView
+        mtkView
     }
     
     func updateNSView(_ nsView: MTKView, context: Context) {}
