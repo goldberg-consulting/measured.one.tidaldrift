@@ -172,8 +172,9 @@ enum SessionCrypto {
 /// Sliding-window rate limiter for input events.
 /// Thread-safe via NSLock.
 final class InputRateLimiter {
-    private let maxPerSecond: Int
+    let maxPerSecond: Int
     private var timestamps: [TimeInterval] = []
+    private var firstActive = 0
     private let lock = NSLock()
     
     /// Create a rate limiter. Pass 0 for unlimited.
@@ -181,23 +182,27 @@ final class InputRateLimiter {
         self.maxPerSecond = maxPerSecond
     }
     
-    /// Returns `true` if the event should be allowed, `false` if rate-limited.
-    func shouldAllow() -> Bool {
+    /// All priorities share one sliding budget. A caller can leave slots
+    /// available to higher priority events, never exceed the configured cap.
+    func shouldAllow(reserving slots: Int = 0, at time: TimeInterval? = nil) -> Bool {
         guard maxPerSecond > 0 else { return true } // 0 = unlimited
         
         lock.lock()
         defer { lock.unlock() }
         
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = time ?? ProcessInfo.processInfo.systemUptime
         let windowStart = now - 1.0
-        
-        // Evict timestamps older than 1 second
-        timestamps.removeAll { $0 < windowStart }
-        
-        if timestamps.count < maxPerSecond {
-            timestamps.append(now)
-            return true
+
+        // Skip expired entries once, even under a high-rate pointer flood.
+        while firstActive < timestamps.count, timestamps[firstActive] < windowStart {
+            firstActive += 1
         }
-        return false
+        if firstActive > 0, firstActive >= timestamps.count / 2 {
+            timestamps.removeFirst(firstActive)
+            firstActive = 0
+        }
+        guard timestamps.count - firstActive < maxPerSecond - max(0, slots) else { return false }
+        timestamps.append(now)
+        return true
     }
 }

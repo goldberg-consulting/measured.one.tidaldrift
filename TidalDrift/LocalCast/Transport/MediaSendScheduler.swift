@@ -78,7 +78,7 @@ final class MediaSendScheduler {
             let key = ObjectIdentifier(connection)
             let stream = streams[key] ?? Stream(connection: connection, settings: settings)
             streams[key] = stream
-            if stream.recovery == .draining || (stream.recovery == .waitingForKeyFrame && kind != .keyFrame) {
+            if stream.recovery != .normal && kind != .keyFrame {
                 dropped()
                 return
             }
@@ -96,6 +96,9 @@ final class MediaSendScheduler {
             // additional frames must fit the time budget and the hard memory cap.
             let timeBudgetBytes = Int(stream.budget.rateMbps * 125 * Double(settings.queueMilliseconds))
             let limit = settings.enabled ? min(Self.maximumQueuedBytes, max(bytes, timeBudgetBytes)) : Self.maximumQueuedBytes
+            if kind == .keyFrame, stream.recovery == .draining || stream.queuedBytes + bytes > limit {
+                replaceUnstartedFrames(in: stream, keyFrameBytes: bytes, limit: limit)
+            }
             guard stream.queuedBytes + bytes <= limit else {
                 dropped()
                 stream.recovery = .draining
@@ -112,6 +115,23 @@ final class MediaSendScheduler {
             stream.recovery = .normal
             if idle { drain(key, generation: stream.generation) }
         }
+    }
+
+    /// A sync picture can replace an unsent backlog even while draining. Finish
+    /// any picture already on the wire. If the two cannot fit together, leave
+    /// the FIFO intact and request another keyframe once it drains.
+    private func replaceUnstartedFrames(in stream: Stream, keyFrameBytes: Int, limit: Int) {
+        var keep = 0
+        var remaining = 0
+        if let head = stream.frames.first, head.index > 0 {
+            keep = 1
+            remaining = head.fragments.dropFirst(head.index).reduce(0) { $0 + $1.count }
+        }
+        guard remaining + keyFrameBytes <= limit else { return }
+        let skipped = stream.frames.count - keep
+        stream.frames.removeLast(skipped)
+        stream.queuedBytes = remaining
+        for _ in 0..<skipped { dropped() }
     }
 
     private func requestKeyFrame(for stream: Stream) {

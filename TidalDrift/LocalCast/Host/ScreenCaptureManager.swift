@@ -45,17 +45,18 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     // only public entry points enqueue, so internal start/stop cannot recurse.
     private let captureOperations = CaptureTransitionQueue()
     private let outputStreamLock = NSLock()
-    private var outputStreamID: ObjectIdentifier?
+    private weak var outputStream: SCStream?
+    var currentOutputStream: SCStream? { outputStreamLock.withLock { outputStream } }
 
     func setOutputStream(_ stream: SCStream?) {
         outputStreamLock.lock()
-        outputStreamID = stream.map(ObjectIdentifier.init)
+        outputStream = stream
         outputStreamLock.unlock()
     }
 
     func isCurrentOutputStream(_ stream: SCStream) -> Bool {
         outputStreamLock.lock(); defer { outputStreamLock.unlock() }
-        return outputStreamID == ObjectIdentifier(stream)
+        return outputStream === stream
     }
     private let captureQueue = DispatchQueue(label: "com.tidaldrift.localcast.capture", qos: .userInteractive)
 
@@ -73,6 +74,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// before the `didOutput` delegate call (single capture queue), so the
     /// delegate can read it synchronously for the same frame.
     private(set) var lastFrameChange: FrameChangeInfo?
+    private(set) var lastFrameStatus: SCFrameStatus?
 
     // Rolling coverage stats for Phase 0 instrumentation.
     private var statFrames = 0
@@ -436,7 +438,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     func enqueueFrameRate(_ fps: Int) {
         // Preserve the adaptive controller's order. A pending 120 Hz update
         // for the previous stream must never reach a replacement H.264 stream.
-        guard let id = outputStreamLock.withLock({ outputStreamID }) else { return }
+        guard let id = currentOutputStream.map(ObjectIdentifier.init) else { return }
         captureOperations.enqueue { [weak self] in
             guard let self, let stream = self.stream, ObjectIdentifier(stream) == id else { return }
             await self.performUpdateFrameRate(fps)
@@ -539,6 +541,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// rolling stats so we can confirm the region-aware payoff and tune the
     /// TILE/VIDEO threshold against real usage.
     private func parseFrameChange(_ sampleBuffer: CMSampleBuffer) -> FrameChangeInfo {
+        lastFrameStatus = nil
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let info = attachments.first else {
             // No metadata is a possible full picture, including when leaving
@@ -548,9 +551,8 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         // Non-complete frames (idle/blank/suspended) carry no new content.
-        if let statusRaw = info[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
-           status != .complete {
+        lastFrameStatus = (info[.status] as? Int).flatMap(SCFrameStatus.init(rawValue:))
+        if let status = lastFrameStatus, status != .complete {
             recordStat(coverage: 0, idle: true)
             return FrameChangeInfo(dirtyRects: [], coverage: 0, isIdle: true)
         }

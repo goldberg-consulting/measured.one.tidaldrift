@@ -22,6 +22,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// NV12 frames carry a luma (`texture`, plane 0) and chroma (`chromaTexture`,
     /// plane 1); BGRA frames (region-aware tiles' heal path) carry only `texture`.
     private struct DecodedFrame {
+        var sequence: UInt32?
         let texture: MTLTexture
         let chromaTexture: MTLTexture?
         let cvTextures: [CVMetalTexture]
@@ -83,6 +84,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private(set) var lastPresentationTime: TimeInterval?
     var onRenderError: ((String) -> Void)?
     private var presentation = MetalPresentation()
+    var displayedSequence: UInt32? { presentation.displayedSequence }
     private var presentationDirty = true
     private var lastErrorTime: CFTimeInterval?
     private var canvasTexture: MTLTexture? // Main thread only
@@ -482,7 +484,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         self.vertices = device.makeBuffer(bytes: vertexData, length: vertexData.count * MemoryLayout<Float>.stride, options: [])
     }
     
-    func update(with imageBuffer: CVImageBuffer) {
+    func update(with imageBuffer: CVImageBuffer, sequence: UInt32? = nil) {
         frameQueueLock.lock()
         let generation = streamGeneration
         let disconnected = pauseReasons.contains(.disconnected)
@@ -506,7 +508,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        guard let frame = isNV12
+        guard var frame = isNV12
             ? makeNV12Frame(imageBuffer, width: width, height: height, cache: cache)
             : makeBGRAFrame(imageBuffer, width: width, height: height, cache: cache, pixelFormat: pixelFormat) else {
             reportDecodeFailure("Could not create a Metal texture for the decoded frame.", generation: generation)
@@ -527,6 +529,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         pendingTiles = PendingCanvasTiles()
         let cap = VideoPlaybackClock.capacity(_latencyMode)
         playback.arrived(at: now)
+        frame.sequence = sequence
         frameQueue.append(frame)
         // Drop-to-newest if the queue outgrows the cap (we're behind).
         if frameQueue.count > cap {
@@ -585,7 +588,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         if dequeued { canvasTexture = nil }
         let patched = !patches.tiles.isEmpty && composeCanvas(seed: frame, tiles: patches.tiles)
         if dequeued || patched {
-            presentation.pictureChanged()
+            presentation.pictureChanged(sequence: patched ? (patches.sequence ?? frame.sequence) : frame.sequence)
             presentationDirty = true
         }
         // No GPU work on a static screen, except after a resize, recovery or
@@ -769,14 +772,14 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
     /// Called from the serial decode worker. The display link is the only
     /// writer of the canvas, so an old tile cannot race a full-frame heal.
-    func applyTile(x: Int, y: Int, width: Int, height: Int, bgra: Data) {
+    func applyTile(x: Int, y: Int, width: Int, height: Int, bgra: Data, sequence: UInt32? = nil) {
         guard x >= 0, y >= 0, width > 0, height > 0, width <= 16_384, height <= 16_384,
               bgra.count == width * height * 4 else { return }
         frameQueueLock.lock()
         defer { frameQueueLock.unlock() }
         guard !pauseReasons.contains(.disconnected), let seed = frameQueue.last ?? lastPresentedFrame,
               x <= seed.width - width, y <= seed.height - height else { return }
-        pendingTiles.append(.init(x: x, y: y, width: width, height: height, bgra: bgra))
+        pendingTiles.append(.init(x: x, y: y, width: width, height: height, bgra: bgra), sequence: sequence)
     }
 
     /// Append the whole optional pass atomically. Incoming ordinary tiles and

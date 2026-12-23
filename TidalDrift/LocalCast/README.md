@@ -13,6 +13,8 @@ LocalCast is the engine behind TidalDrift’s **Metal Streaming** feature. For s
 
 - [HostSession.swift](Host/HostSession.swift) and its adjacent extensions: client authentication, capture transitions, app enumeration/retargeting, input routing, and recovery.
 - [ScreenCaptureManager.swift](Host/ScreenCaptureManager.swift): ScreenCaptureKit capture and live updates.
+- [HostPictureHealth.swift](Host/HostPictureHealth.swift) tracks requested keyframes. [IdlePicture.swift](Core/IdlePicture.swift) pairs an idle capture with the last media sequence.
+- [HostInputPolicy.swift](Host/HostInputPolicy.swift) identifies local endpoints and reserves input capacity for clicks and key releases.
 - [VideoEncoder.swift](Host/VideoEncoder.swift): required hardware H.264/HEVC encoding and access units.
 - [InputInjector.swift](Host/InputInjector.swift): remote keyboard/pointer events and app/window actions.
 - [VideoDecoder.swift](Client/VideoDecoder.swift): hardware decode, codec detection, and decoder replacement.
@@ -24,6 +26,7 @@ LocalCast is the engine behind TidalDrift’s **Metal Streaming** feature. For s
 ## Viewer, transport, and clipboard
 
 - [ClientSession.swift](Client/ClientSession.swift): connection/authentication, recovery, stream requests, statistics, and clipboard integration.
+- [ViewerInputRouting.swift](Views/ViewerInputRouting.swift) tracks remote presses and releases them when capture ends.
 - [LocalCastViewerWindow.swift](Views/LocalCastViewerWindow.swift) and [RemoteKeyboardTap.swift](Client/RemoteKeyboardTap.swift): viewer window, Stream Controls, input capture, and drops.
 - [LocalCastSettingsView.swift](Views/LocalCastSettingsView.swift): Metal Streaming settings UI.
 - [PacketProtocol.swift](Transport/PacketProtocol.swift) and [UDPTransport.swift](Transport/UDPTransport.swift): wire packets, bounded fragmentation/reassembly, pacing, and FEC.

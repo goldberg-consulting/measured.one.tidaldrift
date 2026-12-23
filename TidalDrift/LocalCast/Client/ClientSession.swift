@@ -168,11 +168,7 @@ class ClientSession: ObservableObject {
     /// (keyed sessions only).
     private static let stage2StallThreshold: TimeInterval = 6.0
 
-    /// Media stale for this long while pongs stay fresh means the host's
-    /// pipeline died with its listener alive; nudge it with a keyframe request.
-    private static let mediaStallNudgeThreshold: TimeInterval = 5.0
-    private static let mediaStallNudgeInterval: TimeInterval = 3.0
-    private var lastMediaStallNudge: Date = .distantPast
+    private var pictureRefresh = ViewerPictureRefresh() // guarded by mediaClockLock
 
     /// Floor between authRequest re-drives so a persistent stall cannot storm
     /// the host.
@@ -1331,25 +1327,20 @@ class ClientSession: ObservableObject {
         let pongAge = lastPong.map { now.timeIntervalSince($0) } ?? .greatestFiniteMagnitude
         let mediaAge = lastMedia.map { now.timeIntervalSince($0) } ?? .greatestFiniteMagnitude
 
-        // Pipeline-dead detection: a healthy host emits at least one media
-        // frame per second (the idle heartbeat), so fresh pongs with stale
-        // media means the host's capture/encode pipeline died while its UDP
-        // listener stayed up (encoder wedged, capture restart budget
-        // exhausted). Total-silence logic below never fires for this case, so
-        // nudge the host with a keyframe request; it forces a full refresh
-        // and heals any recoverable pipeline stall. Rate-limited so a truly
-        // dead pipeline is poked, not stormed.
-        if mediaAge >= Self.mediaStallNudgeThreshold,
-           pongAge < Self.stage1StallThreshold,
-           now.timeIntervalSince(lastMediaStallNudge) >= Self.mediaStallNudgeInterval {
-            lastMediaStallNudge = now
-            logger.warning("Media stalled with live pongs. Requesting a fresh picture.")
-            if mediaAge >= 10, renderer?.isPresentationPaused == false, isConnected {
-                isConnected = false
-                connectionPhase = .videoTimeout
-                pictureIssue = "The host is responding but has stopped sending pictures."
+        if pongAge < Self.stage1StallThreshold, renderer?.isPresentationPaused != true {
+            let action = mediaClockLock.withLock {
+                pictureRefresh.check(at: now, mediaAge: mediaAge, live: isConnected)
             }
-            requestKeyFrame()
+            if action != .wait {
+                logger.warning("Media stalled with live pongs. Requesting a fresh picture.")
+                if action == .timeout {
+                    isConnected = false
+                    connectionPhase = .videoTimeout
+                    connectionStatus = connectionPhase.rawValue
+                    pictureIssue = connectionStatus
+                }
+                requestKeyFrame()
+            }
         }
 
         // Fire only on total silence: both pongs and media stale. A static or
@@ -1540,6 +1531,7 @@ class ClientSession: ObservableObject {
         deliveryLock.unlock()
         mediaClockLock.lock()
         pictureWatchdog = PictureWatchdog()
+        pictureRefresh = ViewerPictureRefresh()
         receivedCodec = "—"
         lastDecodedSequence = nil
         timings = ViewerTimings()
@@ -1605,7 +1597,8 @@ class ClientSession: ObservableObject {
             mediaClockLock.lock()
             pictureWatchdog.producedPicture()
             mediaClockLock.unlock()
-            renderer?.applyTile(x: tile.x, y: tile.y, width: tile.width, height: tile.height, bgra: tile.bgra)
+            renderer?.applyTile(x: tile.x, y: tile.y, width: tile.width, height: tile.height, bgra: tile.bgra,
+                                sequence: packet.sequenceNumber)
         default: break
         }
     }
@@ -1630,6 +1623,7 @@ class ClientSession: ObservableObject {
         mediaClockLock.lock()
         presentedCount += 1
         if collectNetworkDetails, let time = renderer?.lastPresentationTime { timings.displayed(at: time) }
+        pictureRefresh.displayedSequence = renderer?.displayedSequence
         pictureWatchdog.presented()
         mediaClockLock.unlock()
         if pictureIssue != nil { pictureIssue = nil }
@@ -1698,9 +1692,11 @@ class ClientSession: ObservableObject {
     }
 
     func retryPicture() {
-        guard hostEndpoint != nil, !isAuthenticating, authError == nil else { return }
-        resetMediaPipeline(access: authenticated ? .authenticated : .viewOnly)
+        guard hostEndpoint != nil, !isAuthenticating, authError == nil, capturePauseMessage == nil else { return }
         isConnected = false
+        let rebuild = canRetryPicture
+        resetMediaPipeline(access: authenticated ? .authenticated : .viewOnly)
+        if rebuild { renderer?.rebuildPresentation() }
         connectionPhase = .waitingForVideo
         connectionStatus = connectionPhase.rawValue
         connectionStartTime = Date()
@@ -1823,8 +1819,13 @@ extension ClientSession: UDPTransportDelegate {
             pauseForHostCapture()
             return
         }
-        // Pong received - record round-trip latency for the HUD.
-        recordHeartbeatResponse(Date())
+        let now = Date()
+        recordHeartbeatResponse(now)
+        if authenticated, isConnected, !paused, connectionPhase == .streaming {
+            mediaClockLock.withLock {
+                pictureRefresh.confirmIdle(packet, at: now, live: !pictureWatchdog.hasPendingPicture)
+            }
+        }
         if let flags = packet.payload.first {
             // Current hosts echo the ping's own send timestamp, so the RTT
             // is measured against the exact packet that came back rather
@@ -1955,6 +1956,6 @@ extension ClientSession: VideoDecoderDelegate {
         // IMPORTANT: Update renderer synchronously (or at least within the same callback scope)
         // to prevent VideoToolbox from recycling the buffer before we create the Metal texture.
         // The renderer's update method creates a Metal texture which retains the buffer contents.
-        self.renderer?.update(with: imageBuffer)
+        self.renderer?.update(with: imageBuffer, sequence: decodingSequence)
     }
 }

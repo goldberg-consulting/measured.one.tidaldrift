@@ -166,13 +166,17 @@ The receiver ignores late parity for completed pictures. Adaptive bitrate uses t
 
 ### Diagnosing a stalled picture
 
+If the host still answers but the picture stops changing, choose **Retry Video** or press Return when that button appears. Remote clicks pause during a video timeout. The viewer releases held buttons and keys and resumes remote control after Metal displays a picture, provided input capture and host Accessibility access are enabled. Starting another cast to the same Mac replaces a timed-out viewer.
+
+When both Macs are updated and the viewer has authenticated, the host can confirm an unchanged desktop by sending the last picture number with its heartbeat. The viewer checks that number against the picture Metal displayed. If no picture or matching confirmation arrives for five seconds while the host keeps answering, the viewer requests a fresh keyframe. The host checks once per second and restarts capture if that request has been pending for at least two seconds. It keeps the current session and capture target. Stopping sharing in macOS still pauses the stream until you reconnect.
+
 Open **Stream Controls → Info**. **Received** counts complete media updates, including region tiles. **Decoded** counts full pictures that VideoToolbox produced. **Displayed** counts distinct pictures after Metal completes the command and confirms presentation. Multiple tiles can appear together in one picture. A static desktop can have very low counts. Network RTT measures the heartbeat round trip and excludes capture, decoding and presentation.
 
 Enable **Collect connection details** on the viewer before connecting. During continuous motion, compare **Decode p95** with **Display Δ p95**, the 95th percentile of time between presentations. A steady 120 Hz stream has about 8.3 ms between pictures, or 16.7 ms at 60 Hz. Intervals over 250 ms are excluded, so check stalls separately. **Queue skips** counts local decode backlog drops. **Sharpened** counts lossless patches applied in the latest reporting window.
 
 | During visible motion | What to check |
 | --- | --- |
-| Received stays at zero | Check the host’s capture permission, selected display and network route. |
+| Received stays at zero while the host responds | Check the host’s selected display and capture state. On the host, search Console for “Restarting capture for unanswered refresh” to distinguish missing capture surfaces from missing encoder output. |
 | Received advances, Decoded stays at zero in full-frame mode | The viewer requests a fresh keyframe and can restart the decoder. An authenticated viewer can request H.264 for this session if HEVC keeps failing. |
 | Decoded advances, Displayed stays at zero in a visible window | The viewer retries the retained picture and can rebuild its Metal queue and texture cache. |
 
