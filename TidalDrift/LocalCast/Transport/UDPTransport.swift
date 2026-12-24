@@ -35,6 +35,8 @@ protocol UDPTransportDelegate: AnyObject {
     /// reassembly. The host should reduce encode load (bitrate, then
     /// resolution) so keyframes fit. The transport rate-limits this signal.
     func udpTransportFrameExceededCapacity(_ transport: UDPTransport, fragments: Int, limit: Int)
+    /// Called when an outgoing UDP connection fails or cannot bind to a local LAN interface.
+    func udpTransport(_ transport: UDPTransport, didFailToConnect endpoint: NWEndpoint, message: String)
 }
 
 extension UDPTransportDelegate {
@@ -42,6 +44,7 @@ extension UDPTransportDelegate {
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {}
     func udpTransportNeedsMediaRefresh(_ transport: UDPTransport) {}
     func udpTransportFrameExceededCapacity(_ transport: UDPTransport, fragments: Int, limit: Int) {}
+    func udpTransport(_ transport: UDPTransport, didFailToConnect endpoint: NWEndpoint, message: String) {}
 }
 
 // Fragment header for large packets
@@ -166,26 +169,33 @@ class UDPTransport {
     var onListenerFailed: (() -> Void)?
 
     /// NWListener exposes no public state getter, so the last state seen by
-    /// the update handler is tracked here (transport queue writes, any-thread
-    /// reads). Guarded by `listenerStateLock`.
-    private var _listenerState: NWListener.State = .setup
+    /// each listener's update handler is tracked here (transport queue writes,
+    /// any-thread reads). Guarded by `listenerStateLock`.
+    private var _listenerStates: [ObjectIdentifier: NWListener.State] = [:]
     private let listenerStateLock = NSLock()
 
-    /// True when the host listener has terminally died (failed or cancelled
-    /// while still installed). `.setup`/`.waiting`/`.ready` all count as
-    /// alive so the watchdog cannot mistake a listener that is still binding
-    /// for a dead one and restart-loop. Used to catch listeners killed across
-    /// a sleep/DarkWake cycle whose failure callback was missed.
+    /// True when the primary host listener (or every installed listener) has
+    /// terminally died (failed or cancelled while still installed).
+    /// `.setup`/`.waiting`/`.ready` all count as alive so the watchdog cannot
+    /// mistake a listener that is still binding for a dead one and restart-loop.
     var isListenerDead: Bool {
-        guard listener != nil else { return false }
         listenerStateLock.lock()
         defer { listenerStateLock.unlock() }
-        switch _listenerState {
-        case .failed, .cancelled:
-            return true
-        default:
-            return false
+        guard !listeners.isEmpty else { return false }
+        let isTerminal: (NWListener) -> Bool = { listener in
+            switch self._listenerStates[ObjectIdentifier(listener)] {
+            case .failed, .cancelled: return true
+            default: return false
+            }
         }
+        if let primary = listeners.first, isTerminal(primary) { return true }
+        return listeners.allSatisfy(isTerminal)
+    }
+
+    var boundListenerCount: Int {
+        listenerStateLock.lock()
+        defer { listenerStateLock.unlock() }
+        return listeners.count
     }
     
     /// When set, all outgoing packets are encrypted and incoming packets are decrypted.
@@ -244,7 +254,7 @@ class UDPTransport {
         qParityBuffers.removeValue(forKey: frameId)
     }
     
-    private var listener: NWListener?
+    private var listeners: [NWListener] = []
     private var connections: [String: NWConnection] = [:] // Key by endpoint description for reliable lookup
     private var incomingConnections: [String: NWConnection] = [:] // Connections from clients (for host to reply on)
     private let queue = DispatchQueue(label: "com.tidaldrift.localcast.udp", qos: .userInteractive)
@@ -452,7 +462,9 @@ class UDPTransport {
     private var _fecRecovered = 0  // guarded by fragmentLock
     
     var localPort: UInt16? {
-        listener?.port?.rawValue
+        listenerStateLock.lock()
+        defer { listenerStateLock.unlock() }
+        return listeners.first?.port?.rawValue
     }
     
     /// Configure UDP parameters optimized for high-throughput streaming.
@@ -474,40 +486,73 @@ class UDPTransport {
     
     #if os(macOS)
     func startListening(port: UInt16) throws {
-        let params = configuredUDPParameters()
         guard let route = MetalTrust.shared.current else {
             throw LocalCastError.connectionFailed("No trusted Metal network.")
         }
         let nwPort = port == 0 ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: port)!
-        route.bind(params, listener: true, port: nwPort)
-        listener = try NWListener(using: params)
+        let sources = port == 0 ? [route.source] : route.listenerSources
+        var created: [(source: String, listener: NWListener)] = []
+        for (index, source) in sources.enumerated() {
+            let params = configuredUDPParameters()
+            route.bind(params, listener: true, port: nwPort, source: source)
+            do {
+                let bound = try NWListener(using: params)
+                created.append((source, bound))
+            } catch {
+                if index == 0 {
+                    throw error
+                }
+                logger.warning("UDP listener could not bind secondary trusted IP \(source):\(port): \(error.localizedDescription)")
+            }
+        }
+
         listenerStateLock.lock()
-        _listenerState = .setup
+        listeners = created.map(\.listener)
+        _listenerStates = Dictionary(uniqueKeysWithValues: created.map { (ObjectIdentifier($0.listener), .setup) })
         listenerStateLock.unlock()
-        
-        listener?.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+
+        for (index, entry) in created.enumerated() {
+            attachListener(entry.listener, source: entry.source, isPrimary: index == 0)
+        }
+    }
+
+    private func attachListener(_ listener: NWListener, source: String, isPrimary: Bool) {
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener else { return }
+            let id = ObjectIdentifier(listener)
             self.listenerStateLock.lock()
-            self._listenerState = state
+            guard self.listeners.contains(where: { $0 === listener }) else {
+                self.listenerStateLock.unlock()
+                return
+            }
+            self._listenerStates[id] = state
+            let allDead = self.listeners.allSatisfy { item in
+                switch self._listenerStates[ObjectIdentifier(item)] {
+                case .failed, .cancelled: return true
+                default: return false
+                }
+            }
             self.listenerStateLock.unlock()
             switch state {
             case .ready:
-                if let port = self.listener?.port {
-                    self.logger.info("UDP transport listening on port \(port.rawValue)")
+                if let boundPort = listener.port {
+                    self.logger.info("UDP transport listening on \(source):\(boundPort.rawValue)")
                 }
             case .failed(let error):
-                self.logger.error("UDP listener failed: \(error.localizedDescription) — notifying owner to rebind")
-                self.onListenerFailed?()
+                if isPrimary || allDead {
+                    self.logger.error("UDP listener on \(source) failed: \(error.localizedDescription) — notifying owner to rebind")
+                    self.onListenerFailed?()
+                } else {
+                    self.logger.warning("Secondary UDP listener on \(source) failed: \(error.localizedDescription)")
+                }
             default:
                 break
             }
         }
-        
-        listener?.newConnectionHandler = { [weak self] connection in
+        listener.newConnectionHandler = { [weak self] connection in
             self?.handleIncomingConnection(connection)
         }
-        
-        listener?.start(queue: queue)
+        listener.start(queue: queue)
     }
     
     private func handleIncomingConnection(_ connection: NWConnection) {
@@ -549,8 +594,12 @@ class UDPTransport {
         if plaintextMode != .viewer { sendQueue.sync {} }
         scheduler()?.stop()
 
-        listener?.cancel()
-        listener = nil
+        listenerStateLock.lock()
+        let activeListeners = listeners
+        listeners.removeAll()
+        _listenerStates.removeAll()
+        listenerStateLock.unlock()
+        activeListeners.forEach { $0.cancel() }
         
         connectionsLock.lock()
         connections.values.forEach { $0.cancel() }
@@ -1008,7 +1057,14 @@ class UDPTransport {
             connectionsLock.unlock()
             let params = configuredUDPParameters()
             #if os(iOS)
-            guard MobileLAN.bind(params, to: endpoint) else { return }
+            guard MobileLAN.bind(params, to: endpoint) else {
+                delegate?.udpTransport(
+                    self,
+                    didFailToConnect: endpoint,
+                    message: "Join the same Wi-Fi or Ethernet subnet as your Mac."
+                )
+                return
+            }
             #else
             guard let route = MetalTrust.shared.current,
                   let peer = ClipboardBulkPeerAddress.hostString(from: endpoint), route.allows(peer) else { return }
@@ -1060,6 +1116,9 @@ class UDPTransport {
                 self?.logger.error("UDP outgoing connection failed: \(error.localizedDescription) — evicting \(endpointKey)")
                 connection.cancel()
                 self?.removeOutgoingConnection(connection, endpointKey: endpointKey)
+                if let self {
+                    self.delegate?.udpTransport(self, didFailToConnect: connection.endpoint, message: error.localizedDescription)
+                }
             case .cancelled:
                 self?.removeOutgoingConnection(connection, endpointKey: endpointKey)
             default:

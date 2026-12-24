@@ -41,17 +41,31 @@ struct MetalRoute: Equatable {
     let network: TrustedNetwork
     let source: String
     let interface: String
+    var additionalSources: [String] = []
     var tunnel: Bool { interface.hasPrefix("utun") }
+
+    /// Every local IPv4 address attached to this same trusted gateway.
+    /// The primary `source` comes first; additional `en*` interfaces sharing
+    /// the gateway fingerprint follow so multi-homed Macs accept Metal traffic
+    /// on both Ethernet and Wi-Fi without opening sockets on untrusted networks.
+    var listenerSources: [String] {
+        var seen: Set<String> = [source]
+        var result = [source]
+        for candidate in additionalSources where seen.insert(candidate).inserted {
+            result.append(candidate)
+        }
+        return result
+    }
 
     func allows(_ peer: String) -> Bool {
         if network.lan.contains(peer) { return true }
         return !tunnel && network.vpn.flatMap(TrustedNetwork.vpnRange)?.contains(peer) == true
     }
 
-    func bind(_ params: NWParameters, listener: Bool, port: NWEndpoint.Port = .any) {
+    func bind(_ params: NWParameters, listener: Bool, port: NWEndpoint.Port = .any, source: String? = nil) {
         LocalLink.restrict(params, listener: listener, routed: tunnel || network.vpn != nil)
         if !tunnel { params.prohibitedInterfaceTypes = [.other, .cellular] }
-        params.requiredLocalEndpoint = .hostPort(host: .init(source), port: port)
+        params.requiredLocalEndpoint = .hostPort(host: .init(source ?? self.source), port: port)
     }
 }
 
@@ -115,7 +129,16 @@ struct NetworkInventory: Equatable {
     func select(_ saved: [TrustedNetwork]) -> MetalRoute? {
         for link in home {
             if let known = saved.first(where: { $0.matches(link.network) }) {
-                return MetalRoute(network: known, source: link.source, interface: link.interface)
+                var extras: [String] = []
+                for other in home where other.network.matches(known) && other.source != link.source {
+                    if !extras.contains(other.source) { extras.append(other.source) }
+                }
+                return MetalRoute(
+                    network: known,
+                    source: link.source,
+                    interface: link.interface,
+                    additionalSources: extras
+                )
             }
         }
         for known in saved {
@@ -247,7 +270,15 @@ final class TrustedNetworks: ObservableObject {
         MetalTrust.shared.update(route)
         let previous = active
         active = route
-        if previous != nil { LocalCastService.shared.trustChanged() }
+        guard let previous else { return }
+        let sameTrustedNetwork = route.map {
+            $0.network.matches(previous.network) && $0.tunnel == previous.tunnel
+        } ?? false
+        if sameTrustedNetwork {
+            LocalCastService.shared.trustedInterfacesChanged()
+        } else {
+            LocalCastService.shared.trustChanged()
+        }
     }
 
     func requireTrust() async throws {

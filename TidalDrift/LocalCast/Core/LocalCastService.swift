@@ -109,8 +109,17 @@ class LocalCastService: ObservableObject {
     /// helper or a DHCP change silently made the host undiscoverable or
     /// advertised a stale address while `isHosting` stayed true.
     private var advertisementMonitor: Timer?
+    private var advertisementPipe: Pipe?
     private var advertisedIP: String?
+    private var advertisedName: String?
     private var advertisedAuthEnabled = false
+    private var advertisementRegistered = false
+    private var advertisementLaunchedAt: Date?
+    private var advertisementFailedAttempts = 0
+    @Published private(set) var isAdvertisementRegistered = false
+    static let advertisementRegistrationGrace: TimeInterval = 5
+    static let advertisementFailureWarning =
+        "Metal hosting is running, but Bonjour advertisement failed to register. Devices can still connect by IP address."
 
     /// In-flight teardown from `stopHosting`. `startHosting` awaits it so a
     /// quick stop-then-start cannot bind a second listener on port 5904 while
@@ -130,6 +139,20 @@ class LocalCastService: ObservableObject {
         stopHosting()
         closeViewers()
         hostingError = "Metal stopped because the trusted network changed."
+    }
+
+    /// Rebind listeners and refresh Bonjour when local interfaces change on the
+    /// exact same trusted gateway (for example, Ethernet plugged/unplugged while
+    /// Wi-Fi stays on the same trusted LAN).
+    func trustedInterfacesChanged() {
+        guard isHosting else { return }
+        logger.info("Trusted LAN interfaces changed — rebinding LocalCast listeners and advertisement")
+        Task { await self.restartHostingAfterNetworkLoss() }
+    }
+
+    func refreshAdvertisementIfHosting() {
+        guard isHosting else { return }
+        advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: advertisedAuthEnabled)
     }
 
     func closeViewers() {
@@ -502,42 +525,140 @@ class LocalCastService: ObservableObject {
         logger.info("Hosting stopped")
     }
 
-    private func advertiseLocalCast(port: UInt16, authEnabled: Bool) {
-        let displayName = NetworkUtils.sanitizedComputerName
-        stopAdvertisement()
+    struct AdvertisementSpec {
+        let displayName: String
+        var serviceType = "_tidaldrift-cast._udp"
+        let port: UInt16
+        let appVersion: String
+        let codec: LocalCastConfiguration.Codec
+        let fps: Int
+        let ip: String
+        let authEnabled: Bool
+        var peerId: String?
+        var customDisplayName = ""
+    }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
-        let codec = configuration.codec == .hevc ? "hevc" : "h264"
+    nonisolated static func advertisedServiceName(
+        customDisplayName: String,
+        fallbackName: String = NetworkUtils.sanitizedComputerName
+    ) -> String {
+        let sanitized = NetworkUtils.sanitizeServiceName(customDisplayName)
+        return sanitized.isEmpty ? fallbackName : sanitized
+    }
+
+    nonisolated static func advertisementArguments(for spec: AdvertisementSpec) -> [String] {
+        var args = [
+            "-R", spec.displayName, spec.serviceType, "local.", "\(spec.port)",
+            "version=\(spec.appVersion)",
+            "codec=\(spec.codec == .hevc ? "hevc" : "h264")",
+            "fps=\(spec.fps)",
+            "ip=\(spec.ip)",
+            "auth=\(spec.authEnabled ? "1" : "0")"
+        ]
+        if let peerId = spec.peerId, !peerId.isEmpty {
+            args.append("peerId=\(peerId)")
+        }
+        let trimmedCustom = spec.customDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCustom.isEmpty {
+            args.append("tdname=\(trimmedCustom)")
+        }
+        return args
+    }
+
+    nonisolated static func advertisementLineConfirmsRegistration(_ line: String) -> Bool {
+        line.localizedCaseInsensitiveContains("registered and active")
+    }
+
+    nonisolated static func advertisementLineIndicatesFailure(_ line: String) -> Bool {
+        line.localizedCaseInsensitiveContains("DNSServiceRegister failed")
+            || line.localizedCaseInsensitiveContains("register failed")
+    }
+
+    private func advertiseLocalCast(port: UInt16, authEnabled: Bool, resetFailureCount: Bool = true) {
+        let customName = AppState.shared.settings.tidalDriftDisplayName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = Self.advertisedServiceName(customDisplayName: customName)
+        stopAdvertisement()
+        if resetFailureCount { advertisementFailedAttempts = 0 }
+
         let ip = MetalTrust.shared.current?.source ?? ""
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        process.arguments = [
-            "-R", displayName, serviceType, "local.", "\(port)",
-            "version=\(appVersion)",
-            "codec=\(codec)",
-            "fps=\(configuration.targetFrameRate)",
-            "ip=\(ip)",
-            "auth=\(authEnabled ? "1" : "0")"
-        ]
+        let spec = AdvertisementSpec(
+            displayName: displayName, serviceType: serviceType, port: port,
+            appVersion: appVersion, codec: configuration.codec, fps: configuration.targetFrameRate,
+            ip: ip, authEnabled: authEnabled, peerId: TidalDriftPeerService.localPeerId,
+            customDisplayName: customName
+        )
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
+        process.arguments = Self.advertisementArguments(for: spec)
+        let pipe = attachAdvertisementPipe(to: process, displayName: displayName)
 
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        advertisementRegistered = false
+        isAdvertisementRegistered = false
+        advertisementLaunchedAt = Date()
 
         do {
             try process.run()
-            self.advertisementProcess = process
-            self.advertisedIP = ip
-            self.advertisedAuthEnabled = authEnabled
-            logger.info("LocalCast advertised: \(displayName) on port \(port) [\(codec), \(self.configuration.targetFrameRate)fps, ip=\(ip)]")
+            advertisementProcess = process
+            advertisementPipe = pipe
+            advertisedIP = ip
+            advertisedName = displayName
+            advertisedAuthEnabled = authEnabled
+            let codecName = configuration.codec == .hevc ? "hevc" : "h264"
+            logger.info("LocalCast advertising: \(displayName) on port \(port) [\(codecName), \(self.configuration.targetFrameRate)fps, ip=\(ip)]")
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            advertisementFailedAttempts += 1
+            hostingError = Self.advertisementFailureWarning
             logger.error("Failed to start Bonjour advertisement: \(error.localizedDescription)")
         }
-
         startAdvertisementMonitor()
     }
 
-    /// Watchdog: relaunch the advertisement when the helper dies and
-    /// re-register it when the local IP changes out from under the TXT `ip=`.
+    private func attachAdvertisementPipe(to process: Process, displayName: String) -> Pipe {
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        let lineBuffer = DiscoveryLineBuffer()
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            for line in lineBuffer.append(data) {
+                if Self.advertisementLineConfirmsRegistration(line) {
+                    Task { @MainActor [weak self, weak process] in
+                        self?.handleAdvertisementConfirmed(for: process, displayName: displayName)
+                    }
+                } else if Self.advertisementLineIndicatesFailure(line) {
+                    Task { @MainActor [weak self, weak process] in
+                        self?.handleAdvertisementOutputError(for: process, line: line)
+                    }
+                }
+            }
+        }
+        return pipe
+    }
+
+    private func handleAdvertisementConfirmed(for process: Process?, displayName: String) {
+        guard let process, advertisementProcess === process else { return }
+        advertisementRegistered = true
+        isAdvertisementRegistered = true
+        advertisementFailedAttempts = 0
+        if hostingError == Self.advertisementFailureWarning { hostingError = nil }
+        logger.info("LocalCast Bonjour registration confirmed for '\(displayName)'")
+    }
+
+    private func handleAdvertisementOutputError(for process: Process?, line: String) {
+        guard let process, advertisementProcess === process else { return }
+        logger.error("LocalCast Bonjour registration error: \(line)")
+        hostingError = Self.advertisementFailureWarning
+    }
+
+    /// Watchdog: relaunch the advertisement when the helper dies or fails to
+    /// confirm registration, and re-register when the local IP or display name changes.
     private func startAdvertisementMonitor() {
         advertisementMonitor?.invalidate()
         resumeDetector.resetBaseline()
@@ -546,6 +667,19 @@ class LocalCastService: ObservableObject {
                 self?.checkAdvertisementHealth()
             }
         }
+    }
+
+    private func recordAdvertisementFailureAndRelaunch(_ reason: String) {
+        advertisementFailedAttempts += 1
+        logger.warning("\(reason) — relaunching (attempt \(self.advertisementFailedAttempts))")
+        if advertisementFailedAttempts >= 2 {
+            hostingError = Self.advertisementFailureWarning
+        }
+        advertiseLocalCast(
+            port: LocalCastConfiguration.hostPort,
+            authEnabled: advertisedAuthEnabled,
+            resetFailureCount: false
+        )
     }
 
     private func checkAdvertisementHealth() {
@@ -570,12 +704,24 @@ class LocalCastService: ObservableObject {
         }
 
         if let process = advertisementProcess, !process.isRunning {
-            logger.warning("LocalCast advertisement helper died (exit \(process.terminationStatus)) — relaunching")
-            advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: advertisedAuthEnabled)
+            recordAdvertisementFailureAndRelaunch("LocalCast advertisement helper died (exit \(process.terminationStatus))")
             return
         }
         if advertisementProcess == nil {
-            logger.warning("LocalCast advertisement missing while hosting — relaunching")
+            recordAdvertisementFailureAndRelaunch("LocalCast advertisement missing while hosting")
+            return
+        }
+        if !advertisementRegistered,
+           let launched = advertisementLaunchedAt,
+           Date().timeIntervalSince(launched) > Self.advertisementRegistrationGrace {
+            recordAdvertisementFailureAndRelaunch(
+                "LocalCast Bonjour registration unconfirmed after \(Int(Self.advertisementRegistrationGrace))s"
+            )
+            return
+        }
+        let expectedName = Self.advertisedServiceName(customDisplayName: AppState.shared.settings.tidalDriftDisplayName)
+        if advertisedName != expectedName {
+            logger.info("Display name changed (\(self.advertisedName ?? "nil") → \(expectedName)) — re-advertising LocalCast")
             advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: advertisedAuthEnabled)
             return
         }
@@ -588,11 +734,17 @@ class LocalCastService: ObservableObject {
     private func stopAdvertisement() {
         advertisementMonitor?.invalidate()
         advertisementMonitor = nil
+        advertisementPipe?.fileHandleForReading.readabilityHandler = nil
+        advertisementPipe = nil
         if let process = advertisementProcess, process.isRunning {
             process.terminate()
         }
         advertisementProcess = nil
         advertisedIP = nil
+        advertisedName = nil
+        advertisementRegistered = false
+        isAdvertisementRegistered = false
+        advertisementLaunchedAt = nil
     }
 
     // MARK: - Client Mode
