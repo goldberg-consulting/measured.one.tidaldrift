@@ -39,26 +39,26 @@ struct WelcomeStepView: View {
         VStack(alignment: .leading, spacing: 10) {
             FeatureRow(
                 icon: "network",
-                title: "VPN & VNET Ready",
-                description: "Designed for internal corporate networks"
-            )
-            
-            FeatureRow(
-                icon: "rectangle.on.rectangle",
-                title: "One-Click Screen Sharing",
-                description: "Connect to any Mac on your network instantly"
+                title: "LAN & VPN Ready",
+                description: "Works seamlessly across home, studio, and VPN networks"
             )
             
             FeatureRow(
                 icon: "bolt.fill",
-                title: "Auto Discovery",
-                description: "No manual IP addresses needed"
+                title: "Fast LocalCast & Screen Sharing",
+                description: "Stream Mac desktops at high FPS or connect via VNC & SSH"
+            )
+            
+            FeatureRow(
+                icon: "shippingbox.fill",
+                title: "Encrypted Tidal Transfer",
+                description: "Send files and folders directly between Macs on your network"
             )
             
             FeatureRow(
                 icon: "lock.shield.fill",
                 title: "Secure & Local",
-                description: "All traffic stays on your network"
+                description: "All traffic stays on your trusted local network"
             )
         }
         .padding(.top, 12)

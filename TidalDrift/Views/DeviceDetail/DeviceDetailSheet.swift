@@ -234,12 +234,9 @@ struct DeviceDetailSheet: View {
             }
 
             HStack {
-                Toggle("Trust this device", isOn: Binding(
-                    get: { viewModel.isTrusted },
-                    set: { _ in viewModel.toggleTrust() }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                Text("Check reachability before connecting")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 Spacer()
 
@@ -607,36 +604,44 @@ struct DeviceDetailSheet: View {
                 }
             }
 
-            Divider()
+            if device.supportsLocalCastHost {
+                Divider()
 
-            Button {
-                isOpeningAppControl = true
-                Task { @MainActor in
-                    defer { isOpeningAppControl = false }
-                    do { try await LocalCastService.shared.openAppControl(for: device) }
-                    catch is CancellationError { return }
-                    catch { viewModel.connectionError = error.localizedDescription }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isOpeningAppControl {
-                        ProgressView().scaleEffect(0.6)
-                    } else {
-                        Image(systemName: "macwindow.on.rectangle")
+                Button {
+                    isOpeningAppControl = true
+                    Task { @MainActor in
+                        defer { isOpeningAppControl = false }
+                        do { try await LocalCastService.shared.openAppControl(for: device) }
+                        catch is CancellationError { return }
+                        catch { viewModel.connectionError = error.localizedDescription }
                     }
-                    Text("LocalCast + App Control")
+                } label: {
+                    HStack(spacing: 6) {
+                        if isOpeningAppControl {
+                            ProgressView().scaleEffect(0.6)
+                        } else {
+                            Image(systemName: "macwindow.on.rectangle")
+                        }
+                        Text("LocalCast + App Control")
+                    }
                 }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(isOpeningAppControl || device.localCastAuthRequired == false)
-            .help("Show the LocalCast viewer with a panel to focus or isolate a remote app.")
+                .buttonStyle(.borderedProminent)
+                .disabled(isOpeningAppControl || device.localCastAuthRequired == false)
+                .help("Open the LocalCast viewer with a panel to focus or isolate a remote app.")
 
-            Text(device.localCastAuthRequired == false
-                 ? "This Mac is sharing a view-only stream. Enable authentication on the host to control its apps."
-                 : "Start Metal Streaming on the remote Mac. The viewer and app controls share one connection. Isolate hides the other apps on the host.")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(device.localCastAuthRequired == false
+                     ? "This Mac is sharing a view-only stream. Set a LocalCast password on the host to control its apps."
+                     : "Requires LocalCast Host enabled on the remote Mac. Isolate hides other apps on the host.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Divider()
+                Text("Linux and Raspberry Pi hosts support Screen Share (VNC) and SSH. LocalCast requires a Mac host.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(16)
         .background(
@@ -678,8 +683,12 @@ struct DeviceDetailSheet: View {
                         PeerInfoRow(label: "Memory", value: "\(memory) GB RAM", icon: "memorychip")
                     }
 
-                    if let macOS = device.peerMacOSVersion, !macOS.isEmpty {
-                        PeerInfoRow(label: "macOS", value: macOS, icon: "applelogo")
+                    if let osVersion = device.peerMacOSVersion, !osVersion.isEmpty {
+                        PeerInfoRow(
+                            label: device.isLinuxPeer ? "OS" : "macOS",
+                            value: osVersion,
+                            icon: device.isLinuxPeer ? "terminal" : "applelogo"
+                        )
                     }
 
                     if let user = device.peerUserName, !user.isEmpty {
@@ -725,7 +734,7 @@ struct DeviceDetailSheet: View {
                             Task { await viewModel.updateLogin(.forget) }
                         }
                     } message: {
-                        Text("Remove the saved username and any password stored by older versions of TidalDrift. Your Metal Streaming password stays saved.")
+                        Text("Remove the saved username and any password stored by older versions of TidalDrift. Your LocalCast password stays saved.")
                     }
                 }
             }
@@ -752,25 +761,27 @@ struct DeviceDetailSheet: View {
                     .foregroundColor(.secondary)
             }
 
-            Divider()
-            Text("Metal Streaming uses a separate password. Start a cast to enter it.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-            Button(forgotMetalPassword ? "Metal Streaming Password Forgotten" : "Forget Metal Streaming Password") {
-                let account = LocalCastViewerLogin(device: device).account
-                Task { @MainActor in
-                    do {
-                        try await Task.detached {
-                            try KeychainService.shared.deleteCredential(for: account)
-                        }.value
-                        forgotMetalPassword = true
-                    } catch {
-                        viewModel.credentialError = error.localizedDescription
+            if device.supportsLocalCastHost {
+                Divider()
+                Text("LocalCast uses a separate host password. Start a LocalCast session to enter it.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Button(forgotMetalPassword ? "LocalCast Password Forgotten" : "Forget LocalCast Password") {
+                    let account = LocalCastViewerLogin(device: device).account
+                    Task { @MainActor in
+                        do {
+                            try await Task.detached {
+                                try KeychainService.shared.deleteCredential(for: account)
+                            }.value
+                            forgotMetalPassword = true
+                        } catch {
+                            viewModel.credentialError = error.localizedDescription
+                        }
                     }
                 }
+                .disabled(forgotMetalPassword)
+                .controlSize(.small)
             }
-            .disabled(forgotMetalPassword)
-            .controlSize(.small)
 
             if let credentialError = viewModel.credentialError {
                 Text(credentialError)

@@ -6,6 +6,8 @@ struct MenuBarView: View {
     @ObservedObject private var trust = TrustedNetworks.shared
     @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
     @ObservedObject private var discovery = NetworkDiscoveryService.shared
+    @ObservedObject private var transferInbox = TidalTransferInbox.shared
+    @AppStorage(TidalDropService.legacyPreference) private var allowLegacyDrops = false
     @State private var isTogglingLocalCast = false
     @State private var isEditingName = false
     @State private var editingNameText = ""
@@ -104,9 +106,42 @@ struct MenuBarView: View {
             Spacer()
             
             HStack(spacing: 6) {
-                StatusDot(on: appState.screenSharingEnabled, label: "Screen")
-                StatusDot(on: appState.fileSharingEnabled, label: "File")
-                StatusDot(on: appState.tidalDropListening, label: "Drop")
+                StatusDot(
+                    on: appState.screenSharingEnabled,
+                    label: "Screen",
+                    tooltip: appState.screenSharingEnabled
+                        ? "macOS Screen Sharing is on — click to open Network settings"
+                        : "macOS Screen Sharing is off — click to open Network settings"
+                ) {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        UserDefaults.standard.set(SettingsTab.network.rawValue, forKey: "settingsSelectedTab")
+                        (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                    }
+                }
+                StatusDot(
+                    on: appState.fileSharingEnabled,
+                    label: "File",
+                    tooltip: appState.fileSharingEnabled
+                        ? "macOS File Sharing is on — click to open Network settings"
+                        : "macOS File Sharing is off — click to open Network settings"
+                ) {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        UserDefaults.standard.set(SettingsTab.network.rawValue, forKey: "settingsSelectedTab")
+                        (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                    }
+                }
+                let transferReady = transferInbox.enabled || allowLegacyDrops
+                StatusDot(
+                    on: transferReady,
+                    label: "Transfer",
+                    tooltip: transferReady
+                        ? "Tidal Transfer is accepting incoming files — click to open"
+                        : "Tidal Transfer inbox is paused — click to open and allow incoming batches"
+                ) {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        TidalTransferWindow.shared.show()
+                    }
+                }
             }
         }
     }
@@ -127,7 +162,7 @@ struct MenuBarView: View {
                 Image(systemName: "bolt.fill")
                     .foregroundColor(localCast.isHosting ? .yellow : .secondary)
                     .font(.system(size: 12))
-                Text("Metal Streaming Host")
+                Text("LocalCast Host")
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
 
@@ -224,11 +259,11 @@ struct MenuBarView: View {
                     alert.messageText = "Host password saved"
                     alert.informativeText = localCast.isHosting
                         ? "Reconnect your devices using the new password."
-                        : "Turn on Metal Streaming Host on a trusted network to connect."
+                        : "Turn on LocalCast Host on a trusted network to connect."
                 } catch is CancellationError {
                     return
                 } catch {
-                    alert.messageText = "Metal Streaming"
+                    alert.messageText = "LocalCast"
                     alert.informativeText = error.localizedDescription
                 }
                 alert.runModal()
@@ -249,22 +284,19 @@ struct MenuBarView: View {
                 (NSApp.delegate as? AppDelegate)?.showMetalStreamingPermissionAlert(message: message)
             } catch {
                 let alert = NSAlert()
-                alert.messageText = "Couldn’t start Metal Streaming"
+                alert.messageText = "Couldn’t start LocalCast"
                 alert.informativeText = error.localizedDescription
                 alert.runModal()
             }
         }
     }
 
-    // Show the security state of the running session. Changes are made while
-    // stopped, so editing a password cannot accidentally widen the share.
     private var localCastAuthControl: some View {
-        Label(localCast.isAuthEnabled ? "Password protected" : "Unencrypted · View only",
-              systemImage: localCast.isAuthEnabled ? "lock.fill" : "lock.open")
+        Label("Encrypted · Password protected", systemImage: "lock.fill")
             .font(.system(size: 11))
-            .foregroundColor(localCast.isAuthEnabled ? .secondary : .orange)
+            .foregroundColor(.secondary)
             .padding(.leading, 20)
-            .help("Stop hosting to change the password in Metal Streaming settings.")
+            .help("All LocalCast sessions use AES-256-GCM encryption. Use the options menu above or Settings → Security to change the host password.")
     }
 
     /// Host-side picker: choose whether to share the whole desktop or a single
@@ -501,16 +533,26 @@ struct MenuBarView: View {
 struct StatusDot: View {
     let on: Bool
     let label: String
+    var tooltip: String = ""
+    var action: (() -> Void)?
     
     var body: some View {
-        VStack(spacing: 2) {
-            Circle()
-                .fill(on ? Color.green : Color.secondary.opacity(0.3))
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 8))
-                .foregroundColor(.secondary)
+        Button {
+            action?()
+        } label: {
+            VStack(spacing: 2) {
+                Circle()
+                    .fill(on ? Color.green : Color.secondary.opacity(0.3))
+                    .frame(width: 6, height: 6)
+                Text(label)
+                    .font(.system(size: 8))
+                    .foregroundColor(.secondary)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(action == nil)
+        .help(tooltip)
     }
 }
 
@@ -555,10 +597,13 @@ struct MenuBarDeviceRow: View {
     @State private var isHovering = false
     
     private var showLocalCast: Bool {
-        device.services.contains(.localCast)
+        device.supportsLocalCastHost && device.services.contains(.localCast)
     }
     private var showSSH: Bool {
         device.services.contains(.ssh) || device.isTidalDriftPeer
+    }
+    private var showFileShare: Bool {
+        device.supportsFileShare
     }
 
     private var rowTint: Color {
@@ -590,15 +635,15 @@ struct MenuBarDeviceRow: View {
                                     .foregroundColor(.primary)
                                     .lineLimit(1)
 
-                                if device.isTidalDriftPeer {
-                                    Text("TD")
+                                if let badge = device.peerBadgeLabel {
+                                    Text(badge)
                                         .font(.system(size: 8, weight: .bold, design: .rounded))
-                                        .foregroundColor(.accentColor)
+                                        .foregroundColor(device.isLinuxPeer ? .orange : .accentColor)
                                         .padding(.horizontal, 4)
                                         .padding(.vertical, 1)
                                         .background(
                                             Capsule()
-                                                .fill(Color.accentColor.opacity(0.12))
+                                                .fill((device.isLinuxPeer ? Color.orange : Color.accentColor).opacity(0.12))
                                         )
                                 }
                             }
@@ -611,7 +656,7 @@ struct MenuBarDeviceRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(showLocalCast ? "Click to start LocalCast" : "Click to open Screen Share (VNC)")
+                .help(showLocalCast ? "Click to connect via LocalCast (fast Mac-to-Mac)" : "Click to open Screen Share (VNC)")
                 
                 // Inline quick-action buttons (visible on hover)
                 if isHovering {
@@ -620,14 +665,24 @@ struct MenuBarDeviceRow: View {
                             connectScreenShare()
                         }
                         
-                        QuickActionIcon(icon: "bolt.fill", color: .purple, tooltip: showLocalCast ? "Start Cast (Metal Stream)" : "Start Cast (remote must enable Metal Streaming Host)") {
-                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                startMetalStreaming()
+                        if device.supportsLocalCastHost {
+                            QuickActionIcon(
+                                icon: "bolt.fill",
+                                color: .purple,
+                                tooltip: showLocalCast
+                                    ? "LocalCast (fast Mac-to-Mac)"
+                                    : "Start LocalCast (requires LocalCast Host on remote Mac)"
+                            ) {
+                                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                                    startMetalStreaming()
+                                }
                             }
                         }
                         
-                        QuickActionIcon(icon: "folder", color: .orange, tooltip: "File Share") {
-                            connectFileShare()
+                        if showFileShare {
+                            QuickActionIcon(icon: "folder", color: .orange, tooltip: "File Share") {
+                                connectFileShare()
+                            }
                         }
                         
                         if showSSH {
@@ -648,7 +703,7 @@ struct MenuBarDeviceRow: View {
                     // self-explanatory without hovering.
                     HStack(spacing: 5) {
                         if showLocalCast {
-                            QuickActionIcon(icon: "bolt.fill", color: .purple, tooltip: "Metal Stream (high-fps)") {
+                            QuickActionIcon(icon: "bolt.fill", color: .purple, tooltip: "LocalCast (fast Mac-to-Mac)") {
                                 (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                                     startMetalStreaming()
                                 }
@@ -672,20 +727,22 @@ struct MenuBarDeviceRow: View {
             )
             .contentShape(Rectangle())
             .contextMenu {
-                if showLocalCast {
-                    Button("Connect via Metal Stream") {
+                if device.supportsLocalCastHost {
+                    Button(showLocalCast ? "Connect via LocalCast" : "Try LocalCast…") {
                         (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                             startMetalStreaming()
                         }
                     }
                 }
                 Button("Screen Share (VNC)") { connectScreenShare() }
-                Button("File Share") { connectFileShare() }
+                if showFileShare {
+                    Button("File Share") { connectFileShare() }
+                }
                 if showSSH {
                     Button("SSH in Terminal") { connectSSH() }
                 }
                 if device.services.contains(.tidalDrop) {
-                    Button("Send Files…") {
+                    Button("Send Files (Tidal Transfer)…") {
                         (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                             TidalTransferWindow.shared.show()
                         }
@@ -728,7 +785,7 @@ struct MenuBarDeviceRow: View {
                 } catch is CancellationError {
                     return
                 } catch {
-                    await presentConnectionError(error, action: "Screen Share")
+                    presentConnectionError(error, action: "Screen Share")
                 }
             }
         }
@@ -744,7 +801,7 @@ struct MenuBarDeviceRow: View {
                 } catch is CancellationError {
                     return
                 } catch {
-                    await presentConnectionError(error, action: "File Share")
+                    presentConnectionError(error, action: "File Share")
                 }
             }
         }

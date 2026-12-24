@@ -576,8 +576,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func showMetalStreamUnavailableAlert() {
         DispatchQueue.main.async { [weak self] in
             _ = self?.presentModalAlert { alert in
-                alert.messageText = "Metal Stream Unavailable"
-                alert.informativeText = "Could not connect to the remote Metal streaming host. Make sure TidalDrift is running on the remote Mac with Metal Streaming hosting enabled."
+                alert.messageText = "LocalCast Unavailable"
+                alert.informativeText = "Could not connect to the remote LocalCast host. Make sure TidalDrift is running on the remote Mac with LocalCast Host enabled."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "OK")
             }
@@ -588,8 +588,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let response = self.presentModalAlert { alert in
-                alert.messageText = "Metal Streaming Permission Required"
-                alert.informativeText = message + "\n\nGrant Screen Recording to host Metal streams, and Accessibility to accept remote input control from clients."
+                alert.messageText = "LocalCast Permission Required"
+                alert.informativeText = message + "\n\nGrant Screen Recording to host LocalCast streams, and Accessibility to accept remote input control from viewers."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "Open Screen Recording Settings")
                 alert.addButton(withTitle: "Open Accessibility Settings")
@@ -770,7 +770,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             Text("TidalDrift Permissions")
                 .font(.title2)
                 .fontWeight(.bold)
-            Text("This build reset TidalDrift’s macOS permissions so Screen Recording, Local Network, Accessibility, and Input Monitoring can be granted to the installed app.")
+            Text("Review and repair macOS permissions for Screen Recording, Local Network, Accessibility, and Input Monitoring.")
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let message {

@@ -284,11 +284,11 @@ struct GeneralSettingsView: View {
                     .foregroundColor(.secondary)
             }
             
-            Section("TidalDrop") {
-                Toggle("Receive legacy TidalDrop files", isOn: $allowLegacyDrops)
-                Text("Older versions send unencrypted files without asking for approval. Leave this off unless you need to receive a file from an older Mac on a trusted network.")
-                    .font(.caption).foregroundColor(.secondary)
+            Section("Tidal Transfer") {
                 TidalDropFolderPicker()
+                Toggle("Receive legacy TidalDrop files", isOn: $allowLegacyDrops)
+                Text("Older versions send unencrypted single files without asking for approval. Leave this off unless you need to receive a file from an older Mac on a trusted network.")
+                    .font(.caption).foregroundColor(.secondary)
             }
             
             Section("Experimental Features") {
@@ -515,7 +515,7 @@ struct SecuritySettingsView: View {
 
     var body: some View {
         Form {
-            Section("Metal Streaming") {
+            Section("LocalCast Security") {
                 MetalPasswordControls()
             }
             Section("Authentication") {
@@ -536,21 +536,6 @@ struct SecuritySettingsView: View {
                 }
 
                 Toggle("Log connection attempts", isOn: $appState.settings.enableConnectionLogging)
-            }
-            
-            Section("Trusted Devices") {
-                HStack {
-                    Text("Trusted devices")
-                    Spacer()
-                    Text("\(appState.trustedDevices.count)")
-                        .foregroundColor(.secondary)
-                }
-                
-                Button("Clear All Trusted Devices") {
-                    appState.clearTrustedDevices()
-                }
-                .foregroundColor(.red)
-                .disabled(appState.trustedDevices.isEmpty)
             }
             
             Section("Saved Credentials") {
@@ -836,11 +821,11 @@ struct AboutView: View {
                 .foregroundColor(.secondary)
             
             VStack(spacing: 8) {
-                Text("VPN & VNET Screen Sharing Made Simple")
+                Text("Fast Local Screen Sharing & Transfers")
                     .font(.headline)
                     .foregroundColor(.primary)
                 
-                Text("Built for internal corporate networks where screen sharing typically stinks. Discover, connect, and share with other Macs instantly.")
+                Text("Built for home studios, LANs, and VPN networks. Discover, stream, control, and transfer files with Macs and Linux machines on your network.")
                     .font(.body)
                     .multilineTextAlignment(.center)
                     .foregroundColor(.secondary)

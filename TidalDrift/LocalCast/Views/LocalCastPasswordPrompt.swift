@@ -20,8 +20,8 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
         alert.informativeText = message
         alert.addButton(withTitle: action).isEnabled = false
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        password.placeholderString = "Metal Streaming host password"
-        password.setAccessibilityLabel("Metal Streaming host password")
+        password.placeholderString = "LocalCast host password"
+        password.setAccessibilityLabel("LocalCast host password")
         password.delegate = self
         let stack = NSStackView(views: [password])
         stack.orientation = .vertical
@@ -64,7 +64,7 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
     static func newHostPassword(action: String, restarting: Bool) throws -> String {
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(
-            title: restarting ? "Change Metal Streaming host password" : "Set Metal Streaming host password",
+            title: restarting ? "Change LocalCast host password" : "Set LocalCast host password",
             message: "Use at least 12 characters. Enter this same password on your iPhone, iPad or viewing Mac. It’s saved in this Mac’s Keychain." +
                 (restarting ? " Saving restarts hosting and disconnects current viewers." : ""),
             action: action
@@ -86,7 +86,7 @@ final class LocalCastViewerAuthentication {
 
     func initialPassword() async throws -> String? {
         if device.localCastAuthRequired == false {
-            throw LocalCastError.connectionFailed("This Mac offers unencrypted viewing. Set a Metal Streaming password on the host first.")
+            throw LocalCastError.connectionFailed("This Mac offers unencrypted viewing. Set a LocalCast password on the host first.")
         }
 
         guard KeychainService.shared.canRememberMetalPassword else { return try prompt(retrying: false) }
@@ -110,8 +110,8 @@ final class LocalCastViewerAuthentication {
     private func prompt(retrying: Bool) throws -> String {
         let canRemember = KeychainService.shared.canRememberMetalPassword
         var message = retrying
-            ? "The password didn’t work. Check the Metal Streaming password on the host and try again."
-            : "Enter the password set in Metal Streaming settings on the host Mac."
+            ? "The password didn’t work. Check the LocalCast password on the host and try again."
+            : "Enter the LocalCast password set on the host Mac."
         if !canRemember { message += " Touch ID storage is unavailable in this build. Connect for this session only." }
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(

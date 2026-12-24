@@ -344,8 +344,8 @@ struct TrustedNetworkControls: View {
                 Text("Trusted Networks").font(.headline)
                 Button("Refresh") { Task { await trust.refresh() } }
             }
-            Text(trust.active.map { $0.tunnel ? "UniFi VPN · \($0.source)" : "Trusted LAN · \($0.source)" }
-                 ?? "Metal blocked · No trusted connection")
+            Text(trust.active.map { $0.tunnel ? "Trusted VPN · \($0.source)" : "Trusted LAN · \($0.source)" }
+                 ?? "LocalCast blocked · No trusted network")
                 .foregroundStyle(trust.active == nil ? Color.orange : Color.green)
             ForEach(trust.saved, id: \.self) { network in
                 TrustedNetworkRow(network: network)
@@ -357,7 +357,7 @@ struct TrustedNetworkControls: View {
                 }
             }
             if trust.inventory.home.isEmpty && trust.active == nil {
-                Text("Connect to your home network and refresh to detect its gateway.").font(.caption)
+                Text("Connect to a trusted LAN and refresh to detect its gateway.").font(.caption)
             }
         }
         .task { await trust.refresh() }
@@ -393,7 +393,7 @@ private struct TrustedNetworkRow: View {
                 Button("Forget", role: .destructive) { trust.save(network, remove: true) }
             }
             HStack {
-                TextField("UniFi VPN client subnet (CIDR)", text: $range)
+                TextField("VPN client subnet (CIDR, e.g. 192.168.10.0/24)", text: $range)
                     .textFieldStyle(.roundedBorder)
                 Button("Save VPN") {
                     var edited = network
@@ -411,7 +411,7 @@ private struct TrustedNetworkRow: View {
             if !range.isEmpty && !network.acceptsVPN(range) {
                 Text("Use a private IPv4 network outside this LAN, /16 to /32.").foregroundStyle(.orange)
             }
-            Text("Use the UniFi client pool on both Macs. A remote Mac also needs a tunnel route to this gateway.")
+            Text("Optional: add your VPN client pool (such as UniFi or WireGuard) on both Macs when connecting over a tunnel to this gateway.")
                 .font(.caption).foregroundStyle(.secondary)
         }.onAppear { range = network.vpn ?? "" }
     }
