@@ -74,6 +74,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     private var onboardingWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var addDeviceWindow: NSWindow?
     private var permissionRepairWindow: NSWindow?
     private var wakeProgressWindow: NSWindow?
     private var wakeProgressCancellable: AnyCancellable?
@@ -266,6 +267,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 onboardingWindow = nil
             } else if window === settingsWindow {
                 settingsWindow = nil
+            } else if window === addDeviceWindow {
+                addDeviceWindow = nil
             } else if window === permissionRepairWindow {
                 permissionRepairWindow = nil
             }
@@ -415,6 +418,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Open TidalDrift", action: #selector(openMenuFromContextMenu(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Rescan Nearby Devices", action: #selector(rescanNearbyDevices(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Add Device by IP…", action: #selector(showAddDeviceWindow(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettingsWindow(_:)), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit TidalDrift", action: #selector(requestQuit(_:)), keyEquivalent: "q"))
@@ -422,6 +426,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         if let button = statusItem?.button {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
         }
+    }
+
+    @objc func showAddDeviceWindow(_ sender: Any?) {
+        hideMenuPanel()
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = addDeviceWindow {
+            existing.orderFrontRegardless()
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let sheet = AddDeviceSheet { [weak self] in
+            self?.addDeviceWindow?.close()
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 470),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Add Device by IP"
+        window.contentView = NSHostingView(rootView: sheet)
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.delegate = self
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        addDeviceWindow = window
     }
 
     @objc func rescanNearbyDevices(_ sender: Any?) {

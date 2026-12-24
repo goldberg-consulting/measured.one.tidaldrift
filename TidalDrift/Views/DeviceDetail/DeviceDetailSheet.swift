@@ -22,6 +22,7 @@ struct DeviceDetailSheet: View {
     @State private var isOpeningAppControl = false
     @State private var forgotMetalPassword = false
     @State private var confirmForgetLogin = false
+    @State private var showAddressesPopover = false
 
     enum WakeResult {
         case success
@@ -109,13 +110,47 @@ struct DeviceDetailSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(device.name)
+                Text(device.displayName)
                     .font(.title2)
                     .fontWeight(.semibold)
 
-                Text(device.ipAddress)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    Text(device.ipAddress)
+                        .font(.subheadline.monospaced())
+                        .foregroundColor(.secondary)
+
+                    if device.connectionAddresses.count > 1 {
+                        Button {
+                            showAddressesPopover.toggle()
+                        } label: {
+                            Label("\(device.connectionAddresses.count) addresses", systemImage: "network")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .popover(isPresented: $showAddressesPopover) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("\(device.displayName) Addresses").font(.headline)
+                                Text("TidalDrift automatically picks a reachable route.")
+                                    .font(.caption).foregroundColor(.secondary)
+                                ForEach(device.connectionAddresses, id: \.self) { address in
+                                    let kind = device.networkAddresses?.first { $0.address == address }?.kind ?? .other
+                                    HStack {
+                                        Image(systemName: kind == .wifi ? "wifi" : "network")
+                                        Text(kind.label)
+                                        Spacer()
+                                        Text(address).monospaced()
+                                        if device.lastConnectedAddress == address {
+                                            Image(systemName: "checkmark").help("Last used route")
+                                        }
+                                    }
+                                    .font(.caption)
+                                }
+                            }
+                            .padding(14)
+                            .frame(minWidth: 280)
+                        }
+                    }
+                }
 
                 HStack(spacing: 6) {
                     StatusIndicator(isOnline: device.isOnline, size: 8)
@@ -141,20 +176,29 @@ struct DeviceDetailSheet: View {
 
 
     private var connectionSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Quick Connect")
                 .font(.headline)
 
-            HStack(spacing: 12) {
+            LazyVGrid(columns: columns, spacing: 10) {
+                if device.services.contains(.localCast) {
+                    ConnectButton(
+                        title: "LocalCast",
+                        icon: "bolt.fill",
+                        isLoading: viewModel.isConnecting
+                    ) {
+                        Task { await viewModel.connect(to: .localCast) }
+                    }
+                }
+
                 if device.services.contains(.screenSharing) {
                     ConnectButton(
-                        title: "Screen Share",
+                        title: "Screen Share (VNC)",
                         icon: "rectangle.on.rectangle",
                         isLoading: viewModel.isConnecting
                     ) {
-                        Task {
-                            await viewModel.connect(to: .screenSharing)
-                        }
+                        Task { await viewModel.connect(to: .screenSharing) }
                     }
                 }
 
@@ -164,9 +208,27 @@ struct DeviceDetailSheet: View {
                         icon: "folder",
                         isLoading: viewModel.isConnecting
                     ) {
-                        Task {
-                            await viewModel.connect(to: .fileSharing)
-                        }
+                        Task { await viewModel.connect(to: .fileSharing) }
+                    }
+                }
+
+                if device.services.contains(.ssh) || device.isTidalDriftPeer {
+                    ConnectButton(
+                        title: "SSH",
+                        icon: "terminal",
+                        isLoading: viewModel.isConnecting
+                    ) {
+                        Task { await viewModel.connect(to: .ssh) }
+                    }
+                }
+
+                if device.services.contains(.tidalDrop) {
+                    ConnectButton(
+                        title: "Send Files",
+                        icon: "shippingbox",
+                        isLoading: false
+                    ) {
+                        TidalTransferWindow.shared.show()
                     }
                 }
             }
@@ -685,7 +747,7 @@ struct DeviceDetailSheet: View {
                     .font(.caption)
                     .foregroundColor(.orange)
             } else {
-                Text("Save a username in Keychain for connections from Details. Screen Sharing, Finder and Terminal handle passwords.")
+                Text("Used automatically for Screen Share, File Share, and SSH connections from the menu bar and Details. macOS handles passwords.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
