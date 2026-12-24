@@ -82,7 +82,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         menuBarLogger.info("applicationDidFinishLaunching")
         configureAppearance()
         setupStatusItem()
-        setMenuBarIconVisible(AppState.shared.settings.showMenuBarIcon)
+        // TidalDrift is an accessory-only menu bar app with no Dock icon;
+        // always keep the status item visible so a stale preference can never
+        // lock the user out of the app.
+        setMenuBarIconVisible(true)
 
         UNUserNotificationCenter.current().delegate = self
 

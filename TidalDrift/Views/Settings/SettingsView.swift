@@ -149,6 +149,7 @@ struct SettingsTabButton: View {
 struct MaintenanceSettingsView: View {
     @State private var showCleanup = false
     @State private var duplicateCount = 0
+    @State private var showResetConfirmation = false
     
     var body: some View {
         Form {
@@ -199,8 +200,8 @@ struct MaintenanceSettingsView: View {
                     HStack {
                         Spacer()
                         
-                        Button("Reset All Settings") {
-                            resetApp()
+                        Button("Reset All Settings…", role: .destructive) {
+                            showResetConfirmation = true
                         }
                         .buttonStyle(.bordered)
                         .foregroundColor(.red)
@@ -212,6 +213,14 @@ struct MaintenanceSettingsView: View {
         .formStyle(.grouped)
         .sheet(isPresented: $showCleanup) {
             CleanupDuplicatesView()
+        }
+        .alert("Reset All Settings?", isPresented: $showResetConfirmation) {
+            Button("Reset All Settings", role: .destructive) {
+                resetApp()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears all TidalDrift preferences and connection history and restarts the Setup Wizard. Saved Keychain passwords are not deleted.")
         }
         .onAppear {
             checkForDuplicates()
@@ -237,6 +246,7 @@ struct GeneralSettingsView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
     @State private var launchAtLoginError: String?
+    @State private var showResetConfirmation = false
 
     private var launchAtLoginBinding: Binding<Bool> {
         Binding(
@@ -262,8 +272,6 @@ struct GeneralSettingsView: View {
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
-                
-                Toggle("Show menu bar icon", isOn: $appState.settings.showMenuBarIcon)
                 
                 Toggle("Show notifications", isOn: $appState.settings.showNotifications)
             }
@@ -344,14 +352,22 @@ struct GeneralSettingsView: View {
                 }
                 
                 Button(role: .destructive) {
-                    appState.resetAllSettingsAndShowOnboarding()
+                    showResetConfirmation = true
                 } label: {
-                    Label("Reset All Settings", systemImage: "trash")
+                    Label("Reset All Settings…", systemImage: "trash")
                 }
             }
         }
         .formStyle(.grouped)
         .padding()
+        .alert("Reset All Settings?", isPresented: $showResetConfirmation) {
+            Button("Reset All Settings", role: .destructive) {
+                appState.resetAllSettingsAndShowOnboarding()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears all TidalDrift preferences and connection history and restarts the Setup Wizard. Saved Keychain passwords are not deleted.")
+        }
         .onAppear {
             appState.settings.launchAtLogin = SettingsService.shared.isLaunchAtLoginEnabled()
             SettingsService.shared.applyTheme(appState.settings.theme)
@@ -531,7 +547,7 @@ struct SecuritySettingsView: View {
                 }
                 
                 Button("Clear All Trusted Devices") {
-                    appState.trustedDevices.removeAll()
+                    appState.clearTrustedDevices()
                 }
                 .foregroundColor(.red)
                 .disabled(appState.trustedDevices.isEmpty)
@@ -559,7 +575,7 @@ struct SecuritySettingsView: View {
                 }
                 
                 Button("Clear History") {
-                    appState.connectionHistory.removeAll()
+                    appState.clearConnectionHistory()
                 }
                 .foregroundColor(.red)
                 .disabled(appState.connectionHistory.isEmpty)
