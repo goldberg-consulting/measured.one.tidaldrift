@@ -414,11 +414,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private func showStatusContextMenu() {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Open TidalDrift", action: #selector(openMenuFromContextMenu(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Rescan Nearby Devices", action: #selector(rescanNearbyDevices(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettingsWindow(_:)), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit TidalDrift", action: #selector(requestQuit(_:)), keyEquivalent: "q"))
         menu.items.forEach { $0.target = self }
         if let button = statusItem?.button {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
+        }
+    }
+
+    @objc func rescanNearbyDevices(_ sender: Any?) {
+        let discovery = NetworkDiscoveryService.shared
+        discovery.refreshScan()
+        Task {
+            guard let ip = NetworkUtils.getLocalIPAddress() else { return }
+            await discovery.scanSubnet(baseIP: ip)
         }
     }
 

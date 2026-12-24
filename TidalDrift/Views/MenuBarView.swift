@@ -29,17 +29,11 @@ struct MenuBarView: View {
 
             Divider().padding(.vertical, 6)
 
-            MetalNetworkStatus()
-                .padding(.bottom, 8)
-            localCastSection
-
-            Divider().padding(.vertical, 6)
-
             devicesSection
 
             Divider().padding(.vertical, 6)
 
-            quickSettingsSection
+            localCastSection
 
             Divider().padding(.vertical, 6)
 
@@ -128,13 +122,43 @@ struct MenuBarView: View {
     
     private var localCastSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "bolt.fill")
                     .foregroundColor(localCast.isHosting ? .yellow : .secondary)
                     .font(.system(size: 12))
                 Text("Metal Streaming Host")
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
+
+                Menu {
+                    Button {
+                        editHostPasswordFromMenu()
+                    } label: {
+                        Label(
+                            localCast.isHosting ? "Change Host Password…" : "Set Host Password…",
+                            systemImage: "key"
+                        )
+                    }
+                    .disabled(localCast.isStartingHosting || isTogglingLocalCast)
+
+                    Button {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
+                            (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                        }
+                    } label: {
+                        Label("Manage Trusted Networks…", systemImage: "lock.shield")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Host password and network options")
+                .accessibilityLabel("Host options")
                 
                 if isTogglingLocalCast || localCast.isStartingHosting {
                     ProgressView().scaleEffect(0.6).frame(width: 36)
@@ -157,30 +181,10 @@ struct MenuBarView: View {
                     .disabled(!localCast.isHosting && (trust.checking || trust.active == nil))
                 }
             }
-            Button {
-                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                    Task { @MainActor in
-                        let alert = NSAlert()
-                        do {
-                            try await localCast.editHostPassword()
-                            alert.messageText = "Host password saved"
-                            alert.informativeText = localCast.isHosting
-                                ? "Reconnect your devices using the new password."
-                                : "Turn on Metal Streaming Host on a trusted network to connect."
-                        } catch is CancellationError {
-                            return
-                        } catch {
-                            alert.messageText = "Metal Streaming"
-                            alert.informativeText = error.localizedDescription
-                        }
-                        alert.runModal()
-                    }
-                }
-            } label: {
-                Label(localCast.isHosting ? "Change Host Password…" : "Set Host Password…", systemImage: "key")
-            }
-            .buttonStyle(.link).font(.caption).padding(.leading, 20)
-            .disabled(localCast.isStartingHosting || isTogglingLocalCast)
+
+            MetalNetworkStatus()
+                .padding(.leading, 18)
+
             if localCast.isHosting {
                 shareTargetPicker
                 localCastAuthControl
@@ -189,6 +193,44 @@ struct MenuBarView: View {
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .padding(.leading, 20)
+            }
+
+            HStack {
+                Image(systemName: "doc.on.clipboard")
+                    .frame(width: 14)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                Text("Clipboard Sync")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Toggle("", isOn: $clipboardPreferences.isEnabled)
+                    .toggleStyle(.switch)
+                    .scaleEffect(0.58)
+                    .labelsHidden()
+            }
+            .padding(.leading, 18)
+            .help("Sync copied text, images, and files during password-protected streaming sessions")
+        }
+    }
+
+    private func editHostPasswordFromMenu() {
+        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+            Task { @MainActor in
+                let alert = NSAlert()
+                do {
+                    try await localCast.editHostPassword()
+                    alert.messageText = "Host password saved"
+                    alert.informativeText = localCast.isHosting
+                        ? "Reconnect your devices using the new password."
+                        : "Turn on Metal Streaming Host on a trusted network to connect."
+                } catch is CancellationError {
+                    return
+                } catch {
+                    alert.messageText = "Metal Streaming"
+                    alert.informativeText = error.localizedDescription
+                }
+                alert.runModal()
             }
         }
     }
@@ -370,31 +412,6 @@ struct MenuBarView: View {
         }
     }
     
-    // MARK: - Quick Settings
-    
-    private var quickSettingsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Quick Settings")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-                .textCase(.uppercase)
-                .padding(.bottom, 2)
-            
-            HStack {
-                Image(systemName: "doc.on.clipboard")
-                    .frame(width: 16)
-                    .font(.system(size: 10))
-                Text("Clipboard Sync")
-                    .font(.system(size: 12))
-                Spacer()
-                Toggle("", isOn: $clipboardPreferences.isEnabled)
-                    .toggleStyle(.switch)
-                    .scaleEffect(0.6)
-                    .labelsHidden()
-            }
-        }
-    }
-    
     // MARK: - Actions
     
     private var actionsSection: some View {
@@ -404,7 +421,7 @@ struct MenuBarView: View {
                     TidalTransferWindow.shared.show()
                 }
             }
-            MenuBarActionButton(icon: "gearshape", label: "Settings...") {
+            MenuBarActionButton(icon: "gearshape", label: "Settings…") {
                 (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                     // Route directly to the AppDelegate instead of walking the
                     // responder chain via NSApp.sendAction. On macOS Sonoma+,
@@ -417,12 +434,6 @@ struct MenuBarView: View {
                     // frozen. Direct delegate dispatch bypasses SwiftUI's
                     // interception and always reaches our showSettings().
                     (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
-                }
-            }
-            
-            MenuBarActionButton(icon: "arrow.counterclockwise", label: "Run Setup Wizard") {
-                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                    (NSApp.delegate as? AppDelegate)?.showOnboarding()
                 }
             }
             
@@ -699,12 +710,34 @@ private struct MetalNetworkStatus: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if trust.checking {
-                Label("Checking networks…", systemImage: "shield").foregroundStyle(.secondary)
-            } else {
-                if let route = trust.active, route.tunnel {
-                    Label("Trusted VPN · \(route.network.displayName)", systemImage: "checkmark.shield.fill")
+                Label("Checking network…", systemImage: "shield")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else if let route = trust.active {
+                // On a trusted network, keep the status to a single compact
+                // badge so Nearby Devices stays above the fold.
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 11))
                         .foregroundStyle(.green)
+                    Text(route.tunnel ? "Trusted VPN · \(route.network.displayName)" : "Trusted network · \(route.network.displayName)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Manage") {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
+                            (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10))
                 }
+                .help("Allowed via \(route.source) (\(route.network.mac))")
+            } else {
+                // Only expand full network verification controls when hosting
+                // is currently blocked on an untrusted/unverified network.
                 ForEach(trust.inventory.networks) { lan in
                     networkRow(lan)
                 }
@@ -717,26 +750,22 @@ private struct MetalNetworkStatus: View {
                             NSApp.activate(ignoringOtherApps: true)
                             permission.request()
                         }
+                        .buttonStyle(.link)
+                        .font(.caption)
                         .help("macOS requires Location Services permission to show Wi-Fi names.")
                     }
                 }
                 HStack {
-                    if let route = trust.active {
-                        Text("Metal allowed · \(route.source)")
-                        Spacer()
-                        Button("Manage") {
-                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
-                                (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
-                            }
-                        }
-                    } else if trust.inventory.home.isEmpty {
-                        Label("Network unverified · Metal blocked", systemImage: "shield.slash")
+                    if trust.inventory.home.isEmpty {
+                        Label("Network unverified · Hosting blocked", systemImage: "shield.slash")
+                            .font(.system(size: 11))
                             .foregroundStyle(.orange)
                         Spacer()
                         Button("Retry") { trust.refreshForMenu() }
                     } else {
-                        Text("Metal blocked until you trust a network.").foregroundStyle(.secondary)
+                        Text("Trust a network above to host or connect.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
