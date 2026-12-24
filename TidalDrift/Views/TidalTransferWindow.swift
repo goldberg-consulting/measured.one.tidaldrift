@@ -189,8 +189,14 @@ private struct TidalTransferView: View {
 
     private var receiving: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle("Allow incoming Tidal Transfer batches", isOn: $inbox.enabled).toggleStyle(.switch)
-                .accessibilityHint("You approve each incoming batch while this window is open.")
+            HStack {
+                Toggle("Allow incoming Tidal Transfer batches", isOn: $inbox.enabled).toggleStyle(.switch)
+                    .accessibilityHint("You approve each incoming batch while this window is open.")
+                Spacer()
+                Text("Pauses when closed")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             if inbox.enabled {
                 Text("Save to \(appState.settings.tidalDropFolder.path)")
                     .lineLimit(1).truncationMode(.middle).help(appState.settings.tidalDropFolder.path)
@@ -204,7 +210,18 @@ private struct TidalTransferView: View {
                     if inbox.offer?.id == offer.id { inbox.respond(accept: matches) }
                 }
             }
-            if let status = inbox.status { Text(status).font(.callout).textSelection(.enabled) }
+            if let status = inbox.status {
+                HStack(spacing: 8) {
+                    Text(status).font(.callout).textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    if let savedURL = inbox.lastSavedURL {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
         }
     }
 

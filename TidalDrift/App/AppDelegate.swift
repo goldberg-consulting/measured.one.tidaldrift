@@ -78,6 +78,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var permissionRepairWindow: NSWindow?
     private var wakeProgressWindow: NSWindow?
     private var wakeProgressCancellable: AnyCancellable?
+    private var statusBadgeCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menuBarLogger.info("applicationDidFinishLaunching")
@@ -101,6 +102,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // surfaced in Settings > Troubleshooting.
         startNetworkServices()
         observeWakeProgress()
+        observeLiveStatusBadge()
 
         // Show onboarding on first launch
         if !AppState.shared.hasCompletedOnboarding {
@@ -577,7 +579,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         DispatchQueue.main.async { [weak self] in
             _ = self?.presentModalAlert { alert in
                 alert.messageText = "LocalCast Unavailable"
-                alert.informativeText = "Could not connect to the remote LocalCast host. Make sure TidalDrift is running on the remote Mac with LocalCast Host enabled."
+                alert.informativeText = "Could not connect to the remote LocalCast host. "
+                    + "Make sure TidalDrift is running on the remote Mac with LocalCast Host enabled."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "OK")
             }
@@ -589,7 +592,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             guard let self else { return }
             let response = self.presentModalAlert { alert in
                 alert.messageText = "LocalCast Permission Required"
-                alert.informativeText = message + "\n\nGrant Screen Recording to host LocalCast streams, and Accessibility to accept remote input control from viewers."
+                alert.informativeText = message
+                    + "\n\nGrant Screen Recording to host LocalCast streams, "
+                    + "and Accessibility to accept remote input control from viewers."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "Open Screen Recording Settings")
                 alert.addButton(withTitle: "Open Accessibility Settings")
@@ -719,6 +724,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
         window.orderFrontRegardless()
         wakeProgressWindow = window
+    }
+
+    @MainActor
+    private func observeLiveStatusBadge() {
+        statusBadgeCancellable = Publishers.CombineLatest3(
+            LocalCastService.shared.$isHosting,
+            LocalCastService.shared.$viewerState,
+            TidalTransferInbox.shared.$enabled
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] isHosting, viewerState, transferReceiving in
+            guard let button = self?.statusItem?.button else { return }
+            let isActive = isHosting || transferReceiving
+            button.image = TidalDriftMenuBarIcon.image(active: isActive)
+
+            var states: [String] = []
+            if isHosting {
+                states.append(viewerState == .streaming ? "Sharing via LocalCast" : "Hosting LocalCast")
+            }
+            if transferReceiving {
+                states.append("Receiving Tidal Transfer")
+            }
+            button.toolTip = states.isEmpty ? "TidalDrift" : "TidalDrift · " + states.joined(separator: " · ")
+        }
     }
 
     private func hideWakeProgressHUD() {

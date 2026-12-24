@@ -18,6 +18,7 @@ struct DeviceDetailSheet: View {
     @State private var speedTestError: String?
     @State private var speedTestProgress = ""
     @State private var speedTestTask: Task<Void, Never>?
+    @State private var showSpeedTestDetails = false
     @State private var optimizedApplied = false
     @State private var isOpeningAppControl = false
     @State private var forgotMetalPassword = false
@@ -450,21 +451,32 @@ struct DeviceDetailSheet: View {
             .help("Choose a higher rate to check delivery closer to your streaming settings. The test stays below half the measured TCP speed.")
 
             if let r = speedTestResult {
-                VStack(alignment: .leading, spacing: 6) {
-                    speedRow("Latency", String(format: "%.1f ms (±%.1f jitter)", r.rttMs, r.jitterMs))
-                    speedRow("TCP down", String(format: "%.1f Mbps", r.downloadMbps))
-                    speedRow("TCP up", String(format: "%.1f Mbps", r.uploadMbps))
-                    speedRow("UDP down", deliverySummary(r.downloadUDP))
-                    speedRow("UDP up", deliverySummary(r.uploadUDP))
-                    Text(String(format: "UDP targets: ↓ %.1f Mbps · ↑ %.1f Mbps", r.downloadUDP.targetMbps, r.uploadUDP.targetMbps))
-                        .font(.caption)
-                    Text(String(format: "UDP jitter: ↓ %.2f ms · ↑ %.2f ms", r.downloadUDP.jitterMs, r.uploadUDP.jitterMs))
-                        .font(.caption)
-                    Text(r.route).font(.caption2).textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        speedMetricCard(title: "Latency", value: String(format: "%.1f ms", r.rttMs))
+                        speedMetricCard(title: "Download", value: String(format: "%.0f Mbps", r.downloadMbps))
+                        speedMetricCard(title: "Upload", value: String(format: "%.0f Mbps", r.uploadMbps))
+                    }
+
                     Text(r.deliveryVerdict)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    DisclosureGroup("Technical Details (iperf3)", isExpanded: $showSpeedTestDetails) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            speedRow("RTT jitter", String(format: "±%.1f ms", r.jitterMs))
+                            speedRow("UDP down", deliverySummary(r.downloadUDP))
+                            speedRow("UDP up", deliverySummary(r.uploadUDP))
+                            Text(String(format: "UDP targets: ↓ %.1f Mbps · ↑ %.1f Mbps", r.downloadUDP.targetMbps, r.uploadUDP.targetMbps))
+                                .font(.caption)
+                            Text(String(format: "UDP jitter: ↓ %.2f ms · ↑ %.2f ms", r.downloadUDP.jitterMs, r.uploadUDP.jitterMs))
+                                .font(.caption)
+                            Text(r.route).font(.caption2).textSelection(.enabled)
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption)
                 }
 
                 if r.downloadMbps > 0 {
@@ -475,7 +487,7 @@ struct DeviceDetailSheet: View {
             } else if let speedTestError {
                 Text(speedTestError).font(.caption).foregroundColor(.orange)
             } else {
-                Text("Tests TCP speed and paced UDP delivery with iperf3 in about 30 seconds. Both Macs need the current app. Choose the delivery test rate above; slower connections are tested at a lower rate.")
+                Text("Measures LAN latency, throughput, and UDP packet delivery (~30s). Requires TidalDrift on both Macs.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -519,7 +531,7 @@ struct DeviceDetailSheet: View {
                 .disabled(optimizedApplied)
 
                 if optimizedApplied {
-                    Text("Applies on the next session")
+                    Text("Applied to LocalCast settings")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -536,7 +548,26 @@ struct DeviceDetailSheet: View {
         defaults.set(rec.dropToNewest, forKey: "localCastDropToNewest")
         defaults.set(rec.lossRecovery, forKey: "localCastLossRecovery")
         defaults.set(rec.codec, forKey: "localCastCodec")
+        LocalCastService.shared.streamingTuning.maxDimensionOverride = nil
+        LocalCastService.shared.applyLiveResilienceSettingsFromDefaults()
+        LocalCastService.shared.scheduleStreamingSettingsApply()
         optimizedApplied = true
+    }
+
+    private func speedMetricCard(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
     }
 
     private func speedRow(_ label: String, _ value: String) -> some View {
@@ -611,9 +642,13 @@ struct DeviceDetailSheet: View {
                     isOpeningAppControl = true
                     Task { @MainActor in
                         defer { isOpeningAppControl = false }
-                        do { try await LocalCastService.shared.openAppControl(for: device) }
-                        catch is CancellationError { return }
-                        catch { viewModel.connectionError = error.localizedDescription }
+                        do {
+                            try await LocalCastService.shared.openAppControl(for: device)
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            viewModel.connectionError = error.localizedDescription
+                        }
                     }
                 } label: {
                     HStack(spacing: 6) {

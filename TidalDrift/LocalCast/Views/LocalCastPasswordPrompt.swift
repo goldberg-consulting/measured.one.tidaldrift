@@ -7,6 +7,7 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
     private let alert = NSAlert()
     private let password = NSSecureTextField()
     private let confirmation = NSSecureTextField()
+    private let validationHint = NSTextField(labelWithString: "")
     private var creating = false
     private var valid: Bool {
         !password.stringValue.isEmpty && (!creating ||
@@ -39,6 +40,10 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
             confirmation.delegate = self
             stack.addArrangedSubview(confirmation)
             confirmation.widthAnchor.constraint(equalTo: password.widthAnchor).isActive = true
+            validationHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            validationHint.textColor = .secondaryLabelColor
+            updateValidationHint()
+            stack.addArrangedSubview(validationHint)
         }
         stack.frame.size = stack.fittingSize
         alert.accessoryView = stack
@@ -59,6 +64,28 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
 
     func controlTextDidChange(_ notification: Notification) {
         alert.buttons.first?.isEnabled = valid
+        if creating { updateValidationHint() }
+    }
+
+    private func updateValidationHint() {
+        let count = password.stringValue.count
+        if count == 0 {
+            validationHint.stringValue = "At least 12 characters required"
+            validationHint.textColor = .secondaryLabelColor
+        } else if count < 12 {
+            let remaining = 12 - count
+            validationHint.stringValue = "\(remaining) more character\(remaining == 1 ? "" : "s") needed"
+            validationHint.textColor = .systemOrange
+        } else if confirmation.stringValue.isEmpty {
+            validationHint.stringValue = "Re-enter password to confirm"
+            validationHint.textColor = .secondaryLabelColor
+        } else if password.stringValue != confirmation.stringValue {
+            validationHint.stringValue = "Passwords don’t match"
+            validationHint.textColor = .systemRed
+        } else {
+            validationHint.stringValue = "Password ready"
+            validationHint.textColor = .systemGreen
+        }
     }
 
     static func newHostPassword(action: String, restarting: Bool) throws -> String {

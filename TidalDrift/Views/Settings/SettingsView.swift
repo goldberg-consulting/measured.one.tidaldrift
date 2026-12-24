@@ -328,8 +328,11 @@ struct GeneralSettingsView: View {
             Section("Tidal Transfer") {
                 TidalDropFolderPicker()
                 Toggle("Receive legacy TidalDrop files", isOn: $allowLegacyDrops)
-                Text("Older versions send unencrypted single files without asking for approval. Leave this off unless you need to receive a file from an older Mac on a trusted network.")
-                    .font(.caption).foregroundColor(.secondary)
+                Text(
+                    "Older versions send unencrypted single files without asking for approval. "
+                    + "Leave this off unless you need to receive a file from an older Mac on a trusted network."
+                )
+                .font(.caption).foregroundColor(.secondary)
             }
             
             #if DEBUG

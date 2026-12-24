@@ -36,7 +36,11 @@ struct PermissionDiagnosticView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This resets macOS permission grants for:\n• Screen Recording\n• Local Network\n• Accessibility\n• Input Monitoring\n\nQuit and reopen TidalDrift afterward to re-grant permissions cleanly.")
+            Text(
+                "This resets macOS permission grants for:\n"
+                + "• Screen Recording\n• Local Network\n• Accessibility\n• Input Monitoring\n\n"
+                + "Quit and reopen TidalDrift afterward to re-grant permissions cleanly."
+            )
         }
     }
 

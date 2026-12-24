@@ -56,9 +56,13 @@ struct LocalCastSettingsView: View {
                             set: { newValue in
                                 Task {
                                     if newValue {
-                                        do { try await service.startHostingInteractively() }
-                                        catch is CancellationError { return }
-                                        catch { service.hostingError = error.localizedDescription }
+                                    do {
+                                        try await service.startHostingInteractively()
+                                    } catch is CancellationError {
+                                        return
+                                    } catch {
+                                        service.hostingError = error.localizedDescription
+                                    }
                                     } else {
                                         service.stopHosting()
                                     }
@@ -285,11 +289,6 @@ struct LocalCastSettingsView_Previews: PreviewProvider {
             .frame(width: 450, height: 700)
     }
 }
-
-
-
-
-
 
 struct MetalPasswordControls: View {
     @ObservedObject private var service = LocalCastService.shared
