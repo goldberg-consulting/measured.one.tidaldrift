@@ -9,7 +9,7 @@ struct StreamingThermalPolicy: Equatable {
     init(state: ProcessInfo.ThermalState, enabled: Bool) {
         switch enabled ? state : .nominal {
         case .fair:
-            frameRateCap = 45
+            frameRateCap = 60
             bitrateScale = 0.75
         case .serious:
             frameRateCap = 30

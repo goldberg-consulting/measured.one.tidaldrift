@@ -436,7 +436,7 @@ class LocalCastService: ObservableObject {
         }
 
         configuration.requireAuthentication = true
-        configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 120
+        configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 0
         configuration.adaptiveQuality = defaults.object(forKey: "localCastAdaptive") as? Bool ?? true
         configuration.maxDimensionOverride = defaults.object(forKey: "localCastMaxDimension") as? Int ?? 0
         configuration.matchViewerDisplay = defaults.bool(forKey: "localCastMatchViewerDisplay")

@@ -742,10 +742,30 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// TILE/VIDEO threshold against real usage.
     private func parseFrameChange(_ sampleBuffer: CMSampleBuffer) -> FrameChangeInfo {
         lastFrameStatus = nil
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+        guard let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+              CFArrayGetCount(rawAttachments) > 0 else {
+            if regionAwareCapture { recordStat(coverage: 1, idle: false) }
+            return FrameChangeInfo(dirtyRects: [], coverage: 1, isIdle: false)
+        }
+
+        // Fast path when region-aware tiling is disabled: read only the frame
+        // status directly from the CFDictionary without bridging dirtyRects or
+        // allocating [CGRect] on the 120 fps capture hot path.
+        if !regionAwareCapture {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(rawAttachments, 0), to: CFDictionary.self)
+            let statusKey = Unmanaged.passUnretained(SCStreamFrameInfo.status.rawValue as CFString).toOpaque()
+            if let rawStatus = CFDictionaryGetValue(dict, statusKey) {
+                let statusNumber = unsafeBitCast(rawStatus, to: NSNumber.self)
+                lastFrameStatus = SCFrameStatus(rawValue: statusNumber.intValue)
+            }
+            if let status = lastFrameStatus, status != .complete {
+                return FrameChangeInfo(dirtyRects: [], coverage: 0, isIdle: true)
+            }
+            return FrameChangeInfo(dirtyRects: [], coverage: 1, isIdle: false)
+        }
+
+        guard let attachments = rawAttachments as? [[SCStreamFrameInfo: Any]],
               let info = attachments.first else {
-            // No metadata is a possible full picture, including when leaving
-            // tile mode. Start the next video run with a fresh base.
             recordStat(coverage: 1, idle: false)
             return FrameChangeInfo(dirtyRects: [], coverage: 1, isIdle: false)
         }

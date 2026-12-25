@@ -37,8 +37,16 @@ struct VirtualDisplaySpec: Equatable, Sendable {
         self.pixelsWide = min(max(pixelsWide, 640), 6144) & ~1
         self.pixelsHigh = min(max(pixelsHigh, 480), 3456) & ~1
         let clampedHz = refreshRate.isFinite ? min(max(refreshRate, 30.0), 120.0) : 60.0
-        self.refreshRate = clampedHz.rounded()
+        self.refreshRate = Double(Self.harmonicRefreshRate(clampedHz))
         self.hiDPI = hiDPI
+    }
+
+    /// Snap virtual-display refresh rate to a display-harmonic cadence (30/60/120 Hz).
+    static func harmonicRefreshRate(_ hz: Double) -> Int {
+        guard hz.isFinite else { return 60 }
+        if hz >= 90.0 { return 120 }
+        if hz >= 45.0 { return 60 }
+        return 30
     }
 
     init(profile: ViewerDisplayProfile) {
@@ -180,23 +188,16 @@ final class VirtualDisplayController {
         // Mode: initWithWidth:height:refreshRate: takes three arguments, so
         // it goes through the raw IMP instead of perform(_:with:with:).
         let modeInitSel = NSSelectorFromString("initWithWidth:height:refreshRate:")
-        guard
-            let modeAlloc = (modeClass as AnyObject).perform(allocSel)?.takeUnretainedValue(),
-            let modeMethod = class_getInstanceMethod(modeClass, modeInitSel)
-        else {
+        guard let modeMethod = class_getInstanceMethod(modeClass, modeInitSel) else {
             logger.error("CGVirtualDisplayMode init unavailable")
             return nil
         }
         typealias ModeInit = @convention(c) (AnyObject, Selector, UInt, UInt, Double) -> Unmanaged<AnyObject>?
         let modeInit = unsafeBitCast(method_getImplementation(modeMethod), to: ModeInit.self)
-        guard let mode = modeInit(modeAlloc, modeInitSel, UInt(spec.pixelsWide), UInt(spec.pixelsHigh), spec.refreshRate)?.takeRetainedValue() else {
-            logger.error("CGVirtualDisplayMode creation failed")
-            return nil
+        func makeMode(refreshRate: Double) -> AnyObject? {
+            guard let alloc = (modeClass as AnyObject).perform(allocSel)?.takeUnretainedValue() else { return nil }
+            return modeInit(alloc, modeInitSel, UInt(spec.pixelsWide), UInt(spec.pixelsHigh), refreshRate)?.takeRetainedValue()
         }
-
-        let settings = settingsClass.init()
-        settings.setValue([mode], forKey: "modes")
-        settings.setValue(spec.hiDPI ? 1 : 0, forKey: "hiDPI")
 
         // applySettings: returns BOOL; go through the IMP for the result.
         let applySel = NSSelectorFromString("applySettings:")
@@ -206,9 +207,39 @@ final class VirtualDisplayController {
         }
         typealias ApplySettings = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
         let apply = unsafeBitCast(method_getImplementation(applyMethod), to: ApplySettings.self)
-        guard apply(instance, applySel, settings) else {
-            logger.error("CGVirtualDisplay applySettings: rejected")
+
+        // Request 120 Hz first when the viewer supports ProMotion, falling back
+        // to 60 Hz if this macOS/GPU rejects 120 Hz on a virtual display.
+        var appliedHz = spec.refreshRate
+        guard let primaryMode = makeMode(refreshRate: spec.refreshRate) else {
+            logger.error("CGVirtualDisplayMode creation failed")
             return nil
+        }
+        let modes: [AnyObject]
+        if spec.refreshRate > 60.0, let fallback60 = makeMode(refreshRate: 60.0) {
+            modes = [primaryMode, fallback60]
+        } else {
+            modes = [primaryMode]
+        }
+
+        let settings = settingsClass.init()
+        settings.setValue(modes, forKey: "modes")
+        settings.setValue(spec.hiDPI ? 1 : 0, forKey: "hiDPI")
+
+        if !apply(instance, applySel, settings) {
+            guard spec.refreshRate > 60.0, let fallbackMode = makeMode(refreshRate: 60.0) else {
+                logger.error("CGVirtualDisplay applySettings: rejected")
+                return nil
+            }
+            let fallbackSettings = settingsClass.init()
+            fallbackSettings.setValue([fallbackMode], forKey: "modes")
+            fallbackSettings.setValue(spec.hiDPI ? 1 : 0, forKey: "hiDPI")
+            guard apply(instance, applySel, fallbackSettings) else {
+                logger.error("CGVirtualDisplay applySettings: rejected (60 Hz fallback)")
+                return nil
+            }
+            appliedHz = 60.0
+            logger.warning("🖥️ Virtual display 120 Hz mode rejected; fell back to 60 Hz")
         }
 
         guard let idNumber = instance.value(forKey: "displayID") as? NSNumber else {
@@ -217,10 +248,16 @@ final class VirtualDisplayController {
         }
 
         let id = CGDirectDisplayID(idNumber.uint32Value)
+        let appliedSpec = VirtualDisplaySpec(
+            pixelsWide: spec.pixelsWide,
+            pixelsHigh: spec.pixelsHigh,
+            refreshRate: appliedHz,
+            hiDPI: spec.hiDPI
+        )
         display = instance
         displayID = id
-        activeSpec = spec
-        logger.info("🖥️ Virtual display created: ID \(id) (\(spec.pixelsWide)x\(spec.pixelsHigh)@\(Int(spec.refreshRate))Hz, hiDPI=\(spec.hiDPI))")
+        activeSpec = appliedSpec
+        logger.info("🖥️ Virtual display created: ID \(id) (\(appliedSpec.pixelsWide)x\(appliedSpec.pixelsHigh)@\(Int(appliedSpec.refreshRate))Hz, hiDPI=\(appliedSpec.hiDPI))")
         return id
     }
 

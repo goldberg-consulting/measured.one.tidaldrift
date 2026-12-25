@@ -22,10 +22,10 @@ struct LocalCastConfiguration: Codable {
 
         var displayName: String {
             switch self {
-            case .auto: return "Auto (Best Hardware)"
+            case .auto: return "Auto (Low-Latency Main10)"
             case .standard8Bit: return "8-bit 4:2:0 (Standard)"
             case .highColor10Bit: return "10-bit 4:2:0 (Main10)"
-            case .chroma42210Bit: return "10-bit 4:2:2 (Sharp Text)"
+            case .chroma42210Bit: return "10-bit 4:2:2 (Sharp Text, +Latency)"
             }
         }
     }
@@ -85,8 +85,10 @@ struct LocalCastConfiguration: Codable {
     /// visual quality. The encoder falls back to H.264 if HEVC setup fails.
     var codec: Codec = .hevc
     /// Negotiated bit depth and chroma subsampling when streaming HEVC. Auto
-    /// upgrades to 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) when both
-    /// host encode and authenticated viewer decode support it in hardware.
+    /// selects 10-bit 4:2:0 (Main10) when both host encode and authenticated
+    /// viewer decode support it in hardware, preserving zero-copy YCbCr capture
+    /// and VideoToolbox low-latency rate control. 10-bit 4:2:2 (Main42210) is
+    /// available as an explicit opt-in for ultra-sharp chroma at higher latency.
     var colorMode: ColorMode = .auto
     /// Capture, encode, and presentation color gamut / dynamic range. Defaults
     /// to `.srgb` for exact backward compatibility; `.displayP3` enables wide
@@ -132,9 +134,10 @@ struct LocalCastConfiguration: Codable {
     var forwardErrorCorrection: Bool = true
 
     /// Thermal throttling: when macOS reports fair or higher thermal pressure,
-    /// the host steps the stream's frame rate and bitrate down (45 fps / 75% at fair, 30 fps / half
-    /// bitrate at serious, 15 fps / quarter bitrate at critical) and restores
-    /// them when the machine cools. Host-side and safe to update live.
+    /// the host steps the stream's frame rate and bitrate down on display-harmonic
+    /// steps (60 fps / 75% at fair, 30 fps / half bitrate at serious, 15 fps /
+    /// quarter bitrate at critical) and restores them when the machine cools.
+    /// Host-side and safe to update live.
     var thermalThrottle: Bool = true
 
     /// Client-side presentation policy. Low Latency (default) keeps the buffer
@@ -151,7 +154,7 @@ struct LocalCastConfiguration: Codable {
 
     // Security
     var requireAuthentication: Bool = true
-    var inputRateLimit: Int = 120  // events per second, 0 = unlimited
+    var inputRateLimit: Int = 0    // events per second, 0 = unlimited (authenticated LAN default)
     
     // Derived properties
     var bitrateMbps: Int {
@@ -218,7 +221,7 @@ struct LocalCastConfiguration: Codable {
     }
     
     /// Preset choices for the input rate-limit picker in settings UI.
-    static let inputRateLimitOptions: [Int] = [60, 120, 240, 500, 0]
+    static let inputRateLimitOptions: [Int] = [120, 240, 500, 1000, 0]
     
     static let `default` = LocalCastConfiguration()
     
@@ -290,10 +293,36 @@ class StreamingTuning: ObservableObject {
     
     // MARK: - Resolved (effective) values
     
-    /// Effective FPS (override or interpolated from master slider).
+    /// Effective FPS (override or display-harmonic step derived from master slider).
+    /// Discrete 30/60/120 Hz steps evenly divide 60 Hz and 120 Hz ProMotion
+    /// panels so capture cadence never beats against scanout.
     var effectiveFps: Int {
         if let fps = fpsOverride { return min(max(fps, 15), 120) }
-        return Self.interpolate(low: 15, high: 120, t: quality)
+        return Self.harmonicFps(forQuality: quality)
+    }
+
+    /// Map master slider quality (0...1) to display-harmonic frame rates.
+    static func harmonicFps(forQuality quality: Double) -> Int {
+        let clamped = quality.clamped(to: 0...1)
+        if clamped < 0.25 { return 30 }
+        if clamped < 0.75 { return 60 }
+        return 120
+    }
+
+    /// Snap a requested FPS to the highest harmonic divisor of `displayRefreshRate`
+    /// that does not exceed `requested` (e.g. 120/60/30/15 for 120 Hz, 60/30/15 for 60 Hz).
+    static func harmonicFps(requested: Int, displayRefreshRate: Int) -> Int {
+        let clampedRequested = min(max(requested, 15), 120)
+        let baseHz = min(max(displayRefreshRate, 30), 120)
+        var candidates: [Int] = []
+        if baseHz >= 120 {
+            candidates = [120, 60, 30, 15]
+        } else if baseHz >= 60 {
+            candidates = [60, 30, 15]
+        } else {
+            candidates = [baseHz, max(15, baseHz / 2), 15]
+        }
+        return candidates.first(where: { $0 <= clampedRequested }) ?? candidates.last ?? 15
     }
     
     /// Effective bitrate in Mbps (override or interpolated).

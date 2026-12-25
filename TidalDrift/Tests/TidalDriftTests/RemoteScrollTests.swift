@@ -8,7 +8,7 @@ final class RemoteScrollTests: XCTestCase {
             deltaX: 2, deltaY: -4, precise: true, position: CGPoint(x: 0.25, y: 0.75)
         ).serialize()
         XCTAssertEqual(packet.count, 34)
-        guard case .scroll(let dx, let dy, let precise, let position)? =
+        guard case .scroll(let dx, let dy, let precise, let position, let phase, let momentumPhase)? =
                 InputInjector.RemoteInput.deserialize(packet) else {
             return XCTFail("Positioned scroll did not decode")
         }
@@ -16,6 +16,8 @@ final class RemoteScrollTests: XCTestCase {
         XCTAssertEqual(dy, -4)
         XCTAssertTrue(precise)
         XCTAssertEqual(position, CGPoint(x: 0.25, y: 0.75))
+        XCTAssertEqual(phase, 0)
+        XCTAssertEqual(momentumPhase, 0)
         var builder = RemoteScrollEventBuilder()
         let target = CGPoint(x: 420, y: 730)
         let event = try XCTUnwrap(builder.makeEvent(deltaX: dx, deltaY: dy, precise: precise, location: target))
@@ -26,13 +28,15 @@ final class RemoteScrollTests: XCTestCase {
     func testLegacyScrollPacketsRemainReadable() {
         let original = InputInjector.RemoteInput.scroll(deltaX: 0, deltaY: 3, precise: false).serialize()
         for count in [17, 18] {
-            guard case .scroll(_, let dy, let precise, let position)? =
+            guard case .scroll(_, let dy, let precise, let position, let phase, let momentumPhase)? =
                     InputInjector.RemoteInput.deserialize(Data(original.prefix(count))) else {
                 return XCTFail("Legacy scroll did not decode")
             }
             XCTAssertEqual(dy, 3)
             XCTAssertEqual(precise, count == 17)
             XCTAssertNil(position)
+            XCTAssertEqual(phase, 0)
+            XCTAssertEqual(momentumPhase, 0)
         }
     }
 

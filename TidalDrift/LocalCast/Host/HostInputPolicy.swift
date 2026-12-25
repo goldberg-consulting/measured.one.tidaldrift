@@ -71,17 +71,18 @@ private struct ViewerHostAddress {
 }
 
 extension InputRateLimiter {
-    /// Reserve capacity for clicks and keystrokes, then for releases even
-    /// during key repeat. A 120/s budget admits 106 moves, 7 downs and 7 ups.
+    /// Route continuous pointer/scroll traffic through a smooth 50 ms token
+    /// bucket and discrete clicks/keystrokes through an independent bucket so
+    /// high-polling mice and 120 Hz trackpads never suffer 800 ms blackouts or
+    /// starve clicks and key releases.
     func shouldAllow(_ input: InputInjector.RemoteInput?, at time: TimeInterval? = nil) -> Bool {
-        let reserve = min(maxPerSecond / 3, max(1, maxPerSecond / 16))
         switch input {
         case .mouseUp, .keyUp:
-            return shouldAllow(at: time)
+            return shouldAllowDiscrete(isRelease: true, at: time)
         case .mouseDown, .keyDown:
-            return shouldAllow(reserving: reserve, at: time)
+            return shouldAllowDiscrete(isRelease: false, at: time)
         case .mouseMove, .scroll, nil:
-            return shouldAllow(reserving: 2 * reserve, at: time)
+            return shouldAllowContinuous(at: time)
         }
     }
 }

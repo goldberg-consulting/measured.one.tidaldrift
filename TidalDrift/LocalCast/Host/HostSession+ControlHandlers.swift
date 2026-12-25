@@ -89,6 +89,7 @@ extension HostSession {
         }
 
         beginCaptureForClient()
+        updateCursorShapeSync()
         startClipboardSyncIfEligible()
         drivePathMTUProbeIfNeeded()
     }
@@ -130,8 +131,11 @@ extension HostSession {
     func handleWindowResize(payload: Data) {
         guard payload.count >= 16 else { return }
 
-        let width = Double(bitPattern: payload.subdata(in: 0..<8).withUnsafeBytes { $0.load(as: UInt64.self).bigEndian })
-        let height = Double(bitPattern: payload.subdata(in: 8..<16).withUnsafeBytes { $0.load(as: UInt64.self).bigEndian })
+        let (width, height) = payload.withUnsafeBytes { raw -> (Double, Double) in
+            let wBits = raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self).bigEndian
+            let hBits = raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self).bigEndian
+            return (Double(bitPattern: wBits), Double(bitPattern: hBits))
+        }
         guard width.isFinite, height.isFinite,
               (64...16384).contains(width), (64...16384).contains(height) else {
             logger.warning("📐 Resize request rejected: \(width)x\(height) out of range")

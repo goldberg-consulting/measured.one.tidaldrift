@@ -6,18 +6,33 @@ import QuartzCore
 
 protocol VideoDecoderDelegate: AnyObject {
     func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer)
+    func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer, sequence: UInt32?)
 }
 
-/// Decodes complete access units with mandatory hardware acceleration.
-/// Session operations are serialized with teardown; output callbacks do not take
-/// the session lock because VideoToolbox may invoke them on another thread.
+extension VideoDecoderDelegate {
+    func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer, sequence: UInt32?) {
+        videoDecoder(decoder, didDecode: imageBuffer)
+    }
+}
+
+/// Decodes complete access units with mandatory hardware acceleration and
+/// bounded asynchronous pipelining so VideoAccessUnit parsing and CMBlockBuffer
+/// preparation overlap with Apple Silicon AVE hardware execution.
 final class VideoDecoder {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "VideoDecoder")
     weak var delegate: VideoDecoderDelegate?
-    /// Called on the decode worker. The owner must move UI updates to MainActor.
+    /// Called on the decode worker or VideoToolbox callback thread. Owners must
+    /// hop UI updates to MainActor.
     var onError: ((String) -> Void)?
 
+    /// When true (default), submits frames with `._EnableAsynchronousDecompression`
+    /// bounded to 2 in-flight pictures. Because the encoder enforces
+    /// `AllowFrameReordering = false`, VideoToolbox delivers decoded buffers in
+    /// strict submission order.
+    let asynchronousDecompression: Bool
+
     private let sessionLock = NSRecursiveLock()
+    private let inFlightSemaphore = DispatchSemaphore(value: 2)
     private var decompressionSession: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
     private var parameterSets: [Int: Data] = [:]
@@ -26,6 +41,11 @@ final class VideoDecoder {
     private var hardwareAccelerated = false
     private var lastError: String?
     private var needsKeyFrame = true
+    private var sessionGeneration: UInt64 = 0
+
+    init(asynchronous: Bool = true) {
+        self.asynchronousDecompression = asynchronous
+    }
 
     var waitingForKeyframe: Bool {
         sessionLock.lock(); defer { sessionLock.unlock() }
@@ -48,19 +68,27 @@ final class VideoDecoder {
     }
 
     deinit {
-        if let session = decompressionSession { VTDecompressionSessionInvalidate(session) }
+        let session = sessionLock.withLock { () -> VTDecompressionSession? in
+            sessionGeneration &+= 1
+            let current = decompressionSession
+            decompressionSession = nil
+            return current
+        }
+        if let session { VTDecompressionSessionInvalidate(session) }
     }
 
-    func decode(_ data: Data) {
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
+    func decode(_ data: Data, sequence: UInt32? = nil) {
         guard let accessUnit = VideoAccessUnit(data: data) else {
             failPicture("Invalid compressed video. Waiting for a fresh keyframe.")
             return
         }
 
+        var retiredSession: VTDecompressionSession?
+        var prepared: (session: VTDecompressionSession, format: CMVideoFormatDescription, block: CMBlockBuffer, generation: UInt64)?
+
+        sessionLock.lock()
         if let incomingCodec = accessUnit.codecHint, incomingCodec != codec {
-            resetSession()
+            retiredSession = detachSessionLocked()
             parameterSets.removeAll()
             codec = incomingCodec
         }
@@ -68,28 +96,76 @@ final class VideoDecoder {
         let parameterTypes = VideoAccessUnit.parameterTypes(codec)
         guard let nextSets = accessUnit.parameterSets(codec: codec),
               nextSets.isEmpty || nextSets.count == parameterTypes.count else {
-            failPicture("Incomplete video configuration. Waiting for a fresh keyframe.")
+            let old = detachSessionLocked()
+            sessionLock.unlock()
+            if let old { VTDecompressionSessionInvalidate(old) }
+            if let retiredSession { VTDecompressionSessionInvalidate(retiredSession) }
+            reportError("Incomplete video configuration. Waiting for a fresh keyframe.")
             return
         }
         // Apply the complete set atomically so a changed SPS cannot be paired
         // with an old PPS. Ordinary predicted pictures carry no parameter sets.
         if !nextSets.isEmpty, nextSets != parameterSets {
-            resetSession()
+            let old = detachSessionLocked()
+            if let old {
+                sessionLock.unlock()
+                VTDecompressionSessionInvalidate(old)
+                sessionLock.lock()
+            }
             parameterSets = nextSets
         }
-        if needsKeyFrame, !accessUnit.isRandomAccess(codec: codec) { return }
-        if decompressionSession == nil {
-            guard parameterTypes.allSatisfy({ parameterSets[$0] != nil }) else { return }
-            guard createSession(parameterTypes: parameterTypes) else { return }
-        }
-        guard let block = accessUnit.pictureBlock(codec: codec) else {
-            failPicture("Incomplete video picture. Waiting for a fresh keyframe.")
+        let isSync = accessUnit.isRandomAccess(codec: codec)
+        if needsKeyFrame, !isSync {
+            sessionLock.unlock()
+            if let retiredSession { VTDecompressionSessionInvalidate(retiredSession) }
             return
         }
-        decodePicture(block)
+        if decompressionSession == nil {
+            guard parameterTypes.allSatisfy({ parameterSets[$0] != nil }) else {
+                sessionLock.unlock()
+                if let retiredSession { VTDecompressionSessionInvalidate(retiredSession) }
+                return
+            }
+            guard createSessionLocked(parameterTypes: parameterTypes) else {
+                sessionLock.unlock()
+                if let retiredSession { VTDecompressionSessionInvalidate(retiredSession) }
+                return
+            }
+        }
+        guard let block = accessUnit.pictureBlock(codec: codec) else {
+            let old = detachSessionLocked()
+            sessionLock.unlock()
+            if let old { VTDecompressionSessionInvalidate(old) }
+            if let retiredSession { VTDecompressionSessionInvalidate(retiredSession) }
+            reportError("Incomplete video picture. Waiting for a fresh keyframe.")
+            return
+        }
+        if let session = decompressionSession, let format = formatDescription {
+            if isSync { needsKeyFrame = false }
+            prepared = (session, format, block, sessionGeneration)
+        }
+        sessionLock.unlock()
+
+        if let retiredSession { VTDecompressionSessionInvalidate(retiredSession) }
+        guard let prepared else { return }
+        decodePicture(
+            session: prepared.session,
+            formatDescription: prepared.format,
+            block: prepared.block,
+            generation: prepared.generation,
+            sequence: sequence
+        )
     }
 
-    private func createSession(parameterTypes: [Int]) -> Bool {
+    /// Block until every in-flight asynchronous decode callback has completed.
+    /// Useful for teardown boundaries and deterministic hardware tests.
+    func waitForAsynchronousFrames() {
+        let session = sessionLock.withLock { decompressionSession }
+        guard let session else { return }
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+    }
+
+    private func createSessionLocked(parameterTypes: [Int]) -> Bool {
         let sets = parameterTypes.compactMap { parameterSets[$0] }.map { $0 as NSData }
         let pointers = sets.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
         let sizes = sets.map(\.length)
@@ -117,9 +193,6 @@ final class VideoDecoder {
         let specification: [CFString: Any] = [
             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true
         ]
-        var callback = VTDecompressionOutputCallbackRecord(
-            decompressionOutputCallback: Self.decompressionCallback,
-            decompressionOutputRefCon: nil)
         var createdSession: VTDecompressionSession?
         var selectedPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         var lastStatus: OSStatus = noErr
@@ -133,14 +206,16 @@ final class VideoDecoder {
             let status = VTDecompressionSessionCreate(
                 allocator: kCFAllocatorDefault, formatDescription: description,
                 decoderSpecification: specification as CFDictionary,
-                imageBufferAttributes: attributes as CFDictionary, outputCallback: &callback,
+                imageBufferAttributes: attributes as CFDictionary, outputCallback: nil,
                 decompressionSessionOut: &candidate)
             lastStatus = status
             guard status == noErr, let candidate else { continue }
             var hardware: CFTypeRef?
-            let hardwareStatus = VTSessionCopyProperty(candidate,
+            let hardwareStatus = VTSessionCopyProperty(
+                candidate,
                 key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                allocator: kCFAllocatorDefault, valueOut: &hardware)
+                allocator: kCFAllocatorDefault, valueOut: &hardware
+            )
             if hardwareStatus == noErr, hardware as? Bool == true {
                 createdSession = candidate
                 selectedPixelFormat = pixelFormat
@@ -153,12 +228,14 @@ final class VideoDecoder {
             return false
         }
         VTSessionSetProperty(createdSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        // Prevent macOS from downclocking AVE on battery/quiet power profiles.
+        VTSessionSetProperty(createdSession, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         decompressionSession = createdSession
         formatDescription = description
         colorProfile = Self.colorProfile(forOutputFormat: selectedPixelFormat)
         hardwareAccelerated = true
         lastError = nil
-        logger.info("Hardware \(self.codecName) decoder ready (\(self.colorProfile.displayName))")
+        logger.info("Hardware \(self.codecName) decoder ready (\(self.colorProfile.displayName), async=\(self.asynchronousDecompression))")
         return true
     }
 
@@ -175,47 +252,109 @@ final class VideoDecoder {
         }
     }
 
-    private struct Output {
-        var status: OSStatus = noErr
-        var image: CVImageBuffer?
-    }
-
-    private func decodePicture(_ block: CMBlockBuffer) {
-        guard let session = decompressionSession, let formatDescription else { return }
+    private func decodePicture(
+        session: VTDecompressionSession,
+        formatDescription: CMVideoFormatDescription,
+        block: CMBlockBuffer,
+        generation: UInt64,
+        sequence: UInt32?
+    ) {
         var sample: CMSampleBuffer?
-        var timing = CMSampleTimingInfo(duration: .invalid,
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
             presentationTimeStamp: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000),
-            decodeTimeStamp: .invalid)
+            decodeTimeStamp: .invalid
+        )
         var size = CMBlockBufferGetDataLength(block)
         let sampleStatus = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: formatDescription,
             sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
+            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample
+        )
         guard sampleStatus == noErr, let sample else {
             failPicture("Invalid video sample (\(sampleStatus)). Waiting for a fresh keyframe.")
             return
         }
-        // Both asynchronous and temporal processing flags must stay clear:
-        // VideoToolbox then completes the callback before this stack value goes
-        // out of scope. Submission success alone does not mean a picture exists.
-        var output = Output()
-        var flags = VTDecodeInfoFlags()
-        let status = withUnsafeMutablePointer(to: &output) { result in
-            VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
-                flags: [], frameRefcon: result, infoFlagsOut: &flags)
-        }
-        let error = status != noErr ? status : output.status
-        guard error == noErr, !flags.contains(.frameDropped), let image = output.image else {
-            failPicture(error == noErr ? "Video frame dropped. Waiting for a fresh keyframe."
-                                      : "Video decoder needs a fresh keyframe (\(error)).")
+
+        if asynchronousDecompression {
+            // Bound in-flight pictures to 2 so parsing overlaps AVE execution
+            // without accumulating decoder backlog or stalling teardown.
+            inFlightSemaphore.wait()
+            let stillCurrent = sessionLock.withLock { sessionGeneration == generation }
+            guard stillCurrent else {
+                inFlightSemaphore.signal()
+                return
+            }
+            var flagsOut = VTDecodeInfoFlags()
+            let status = VTDecompressionSessionDecodeFrame(
+                session,
+                sampleBuffer: sample,
+                flags: [._EnableAsynchronousDecompression],
+                infoFlagsOut: &flagsOut
+            ) { [weak self] outputStatus, outputFlags, imageBuffer, _, _ in
+                guard let self else { return }
+                defer { self.inFlightSemaphore.signal() }
+                let current = self.sessionLock.withLock { self.sessionGeneration == generation }
+                guard current else { return }
+                guard outputStatus == noErr, !outputFlags.contains(.frameDropped), let image = imageBuffer else {
+                    self.failPicture(
+                        outputStatus == noErr
+                            ? "Video frame dropped. Waiting for a fresh keyframe."
+                            : "Video decoder needs a fresh keyframe (\(outputStatus)).",
+                        ifGeneration: generation
+                    )
+                    return
+                }
+                self.sessionLock.withLock {
+                    if self.sessionGeneration == generation { self.needsKeyFrame = false }
+                }
+                self.delegate?.videoDecoder(self, didDecode: image, sequence: sequence)
+            }
+            if status != noErr {
+                inFlightSemaphore.signal()
+                failPicture("Video decoder needs a fresh keyframe (\(status)).", ifGeneration: generation)
+            }
             return
         }
-        needsKeyFrame = false
-        delegate?.videoDecoder(self, didDecode: image)
+
+        var outputStatus: OSStatus = noErr
+        var outputFlags = VTDecodeInfoFlags()
+        var decodedImage: CVImageBuffer?
+        var flagsOut = VTDecodeInfoFlags()
+        let status = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sample,
+            flags: [],
+            infoFlagsOut: &flagsOut
+        ) { cbStatus, cbFlags, imageBuffer, _, _ in
+            outputStatus = cbStatus
+            outputFlags = cbFlags
+            if cbStatus == noErr, !cbFlags.contains(.frameDropped) {
+                decodedImage = imageBuffer
+            }
+        }
+        let error = status != noErr ? status : outputStatus
+        guard error == noErr, !outputFlags.contains(.frameDropped), !flagsOut.contains(.frameDropped),
+              let image = decodedImage else {
+            failPicture(
+                error == noErr
+                    ? "Video frame dropped. Waiting for a fresh keyframe."
+                    : "Video decoder needs a fresh keyframe (\(error)).",
+                ifGeneration: generation
+            )
+            return
+        }
+        sessionLock.withLock { needsKeyFrame = false }
+        delegate?.videoDecoder(self, didDecode: image, sequence: sequence)
     }
 
-    private func failPicture(_ message: String) {
-        resetSession()
+    private func failPicture(_ message: String, ifGeneration expectedGeneration: UInt64? = nil) {
+        let old: VTDecompressionSession? = sessionLock.withLock {
+            if let expectedGeneration, sessionGeneration != expectedGeneration { return nil }
+            return detachSessionLocked()
+        }
+        if let old { VTDecompressionSessionInvalidate(old) }
+        if let expectedGeneration, sessionLock.withLock({ sessionGeneration == expectedGeneration }) { return }
         reportError(message)
     }
 
@@ -228,33 +367,35 @@ final class VideoDecoder {
     }
 
     func invalidate() {
-        sessionLock.lock(); defer { sessionLock.unlock() }
-        resetSession()
-        parameterSets.removeAll()
-        codec = .h264
-        lastError = nil
+        let old: VTDecompressionSession? = sessionLock.withLock {
+            let session = detachSessionLocked()
+            parameterSets.removeAll()
+            codec = .h264
+            lastError = nil
+            return session
+        }
+        if let old { VTDecompressionSessionInvalidate(old) }
     }
 
-    private func resetSession() {
-        if let session = decompressionSession { VTDecompressionSessionInvalidate(session) }
+    private func detachSessionLocked() -> VTDecompressionSession? {
+        sessionGeneration &+= 1
+        let old = decompressionSession
         decompressionSession = nil
         formatDescription = nil
         colorProfile = .sdr8Bit420
         hardwareAccelerated = false
         needsKeyFrame = true
+        return old
     }
 
     private func reportError(_ message: String) {
-        guard message != lastError else { return }
-        lastError = message
+        let shouldReport: Bool = sessionLock.withLock {
+            guard message != lastError else { return false }
+            lastError = message
+            return true
+        }
+        guard shouldReport else { return }
         logger.error("\(message)")
         onError?(message)
-    }
-
-    private static let decompressionCallback: VTDecompressionOutputCallback = {
-        _, frameRefcon, status, flags, imageBuffer, _, _ in
-        guard let output = frameRefcon?.assumingMemoryBound(to: Output.self) else { return }
-        output.pointee.status = status
-        if status == noErr && !flags.contains(.frameDropped) { output.pointee.image = imageBuffer }
     }
 }
