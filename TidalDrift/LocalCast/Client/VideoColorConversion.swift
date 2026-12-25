@@ -8,6 +8,25 @@ struct VideoColorConversion {
     var green: SIMD4<Float>
     var blue: SIMD4<Float>
 
+    static func isVideoRange(_ pixelFormat: OSType) -> Bool {
+        pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+    }
+
+    static func is10BitBiPlanar(_ pixelFormat: OSType) -> Bool {
+        pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+            || pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+    }
+
+    static func isBiPlanarYCbCr(_ pixelFormat: OSType) -> Bool {
+        pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || is10BitBiPlanar(pixelFormat)
+    }
+
     init(pixelFormat: OSType, matrix: CFString? = nil) {
         let kr: Float
         let kb: Float
@@ -16,11 +35,32 @@ struct VideoColorConversion {
         case kCVImageBufferYCbCrMatrix_ITU_R_2020: (kr, kb) = (0.2627, 0.0593)
         default: (kr, kb) = (0.2126, 0.0722)
         }
-        let videoRange = pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        let yScale: Float = videoRange ? 255.0 / 219.0 : 1
-        let chromaScale: Float = videoRange ? 255.0 / 224.0 : 1
-        let yOffset: Float = videoRange ? 16.0 / 255.0 : 0
-        let chromaOffset: Float = 128.0 / 255.0
+        let videoRange = Self.isVideoRange(pixelFormat)
+        let is10Bit = Self.is10BitBiPlanar(pixelFormat)
+        let yScale: Float
+        let chromaScale: Float
+        let yOffset: Float
+        let chromaOffset: Float
+        if is10Bit {
+            // CoreVideo P010/P210 packs 10-bit values in the upper 10 bits of
+            // 16-bit unsigned integers (sample << 6), sampled via r16Unorm/rg16Unorm.
+            let maxUnorm: Float = 65_535.0
+            chromaOffset = Float(512 << 6) / maxUnorm
+            if videoRange {
+                yOffset = Float(64 << 6) / maxUnorm
+                yScale = maxUnorm / Float((940 - 64) << 6)
+                chromaScale = maxUnorm / Float((960 - 64) << 6)
+            } else {
+                yOffset = 0
+                yScale = maxUnorm / Float(1023 << 6)
+                chromaScale = maxUnorm / Float(1023 << 6)
+            }
+        } else {
+            yScale = videoRange ? 255.0 / 219.0 : 1
+            chromaScale = videoRange ? 255.0 / 224.0 : 1
+            yOffset = videoRange ? 16.0 / 255.0 : 0
+            chromaOffset = 128.0 / 255.0
+        }
         let kg = 1 - kr - kb
         func row(cb: Float, cr: Float) -> SIMD4<Float> {
             SIMD4(yScale, cb * chromaScale, cr * chromaScale,

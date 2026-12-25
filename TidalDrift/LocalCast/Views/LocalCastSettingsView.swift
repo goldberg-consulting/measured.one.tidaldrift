@@ -3,6 +3,7 @@ import SwiftUI
 struct LocalCastSettingsView: View {
     @AppStorage("localCastQuality") var quality: LocalCastConfiguration.QualityPreset = .ultra
     @AppStorage("localCastCodec") var codec: LocalCastConfiguration.Codec = .hevc
+    @AppStorage("localCastColorMode") var colorMode: LocalCastConfiguration.ColorMode = .auto
     @AppStorage("localCastAdaptive") var adaptiveQuality = true
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
@@ -129,6 +130,17 @@ struct LocalCastSettingsView: View {
                         Text("H.264 (Compatibility)").tag(LocalCastConfiguration.Codec.h264)
                         Text("HEVC (Efficiency)").tag(LocalCastConfiguration.Codec.hevc)
                     }
+
+                    Picker("Color Depth & Chroma", selection: $colorMode) {
+                        ForEach(LocalCastConfiguration.ColorMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .disabled(codec != .hevc)
+                    .help(
+                        "HEVC color profile. Auto negotiates 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) "
+                        + "when both Macs support it in hardware; falls back to 8-bit 4:2:0 for H.264 or older hardware."
+                    )
                     
                     Toggle("Auto-host on launch", isOn: $autoHost)
                         .help("Automatically start hosting when TidalDrift launches")
@@ -286,6 +298,7 @@ struct LocalCastSettingsView: View {
         // shouldn't have to find and click a button. Re-apply them automatically
         // (debounced) so changing them while hosting "just works".
         .onChange(of: codec) { _ in service.scheduleStreamingSettingsApply() }
+        .onChange(of: colorMode) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: maxDimension) { _ in
             service.streamingTuning.maxDimensionOverride = nil
             service.scheduleStreamingSettingsApply()

@@ -109,6 +109,7 @@ class VideoEncoder {
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
     private var currentCodec: LocalCastConfiguration.Codec = .h264
+    private var currentColorProfile: VideoColorProfile = .sdr8Bit420
     private var allowAutomaticFallback = true
     private var currentBitrateMbps: Int = 50
     private var currentFps: Int = 60
@@ -151,6 +152,11 @@ class VideoEncoder {
         return currentCodec == .hevc ? "HEVC" : "H.264"
     }
 
+    var activeColorProfile: VideoColorProfile {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return currentColorProfile
+    }
+
     deinit {
         // SAFETY: The VTCompressionSession callback holds an unretained pointer to
         // self (passUnretained). We MUST invalidate the session before deallocation
@@ -174,24 +180,90 @@ class VideoEncoder {
     /// Disable same-size H.264 fallback when the host must renegotiate
     /// capture dimensions before switching away from HEVC.
     @discardableResult
-    func setup(width: Int, height: Int, codec: LocalCastConfiguration.Codec, bitrateMbps: Int, fps: Int, quality: Float = 0.8, allowDimensionFallback: Bool = true) -> Bool {
+    func setup(
+        width: Int, height: Int, codec: LocalCastConfiguration.Codec,
+        bitrateMbps: Int, fps: Int, quality: Float = 0.8, allowDimensionFallback: Bool = true
+    ) -> Bool {
+        setup(
+            width: width, height: height, codec: codec, bitrateMbps: bitrateMbps,
+            fps: fps, quality: quality, allowDimensionFallback: allowDimensionFallback,
+            colorProfile: .sdr8Bit420
+        )
+    }
+
+    /// Creates a hardware session with an explicit negotiated color profile,
+    /// stepping down through the HEVC profile chain before falling back to H.264.
+    @discardableResult
+    func setup(
+        width: Int, height: Int, codec: LocalCastConfiguration.Codec,
+        bitrateMbps: Int, fps: Int, quality: Float = 0.8,
+        allowDimensionFallback: Bool = true, colorProfile: VideoColorProfile
+    ) -> Bool {
         sessionLock.lock()
         defer { sessionLock.unlock() }
-        // An explicit settings change permits a retry after resources or codec
-        // choices change. Automatic attempts record failure after setup returns.
         failedAutomaticDimensions = nil
         lastSubmissionFailure = nil
         guard width > 0, height > 0, width <= Int(Int32.max), height <= Int(Int32.max),
               bitrateMbps > 0, bitrateMbps <= 1_000, fps > 0, fps <= 240,
               quality.isFinite, (0...1).contains(quality) else { return false }
 
+        let candidates: [VideoColorProfile] = codec == .hevc ? colorProfile.fallbackChain : [.sdr8Bit420]
+        var prepared: (session: VTCompressionSession, lowLatency: Bool, profile: VideoColorProfile)?
+        for candidate in candidates {
+            if let built = createConfiguredSession(
+                width: width, height: height, codec: codec,
+                bitrateMbps: bitrateMbps, fps: fps, quality: quality, colorProfile: candidate
+            ) {
+                prepared = (built.session, built.lowLatency, candidate)
+                break
+            }
+        }
+        guard let prepared else {
+            if codec == .hevc, allowDimensionFallback {
+                return setup(
+                    width: width, height: height, codec: .h264,
+                    bitrateMbps: bitrateMbps, fps: fps, quality: quality,
+                    allowDimensionFallback: false, colorProfile: .sdr8Bit420
+                )
+            }
+            return false
+        }
+
+        if let old = self.session { VTCompressionSessionInvalidate(old) }
+        self.session = prepared.session
+        hardwareAccelerated = true
+        usingLowLatencyRateControl = prepared.lowLatency
+        currentWidth = width
+        currentHeight = height
+        currentCodec = codec
+        currentColorProfile = prepared.profile
+        allowAutomaticFallback = allowDimensionFallback
+        currentBitrateMbps = bitrateMbps
+        currentFps = fps
+        currentQuality = quality
+        lastKeyframeTimestamp = .invalid
+        keyframeLock.withLock { outputRecovery = VideoOutputRecovery(awaitingSync: true) }
+        let profileDesc = codec == .hevc ? "HEVC \(prepared.profile.displayName)" : "H.264 High"
+        logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), lowLatency=\(prepared.lowLatency), profile=\(profileDesc)")
+        return true
+    }
+
+    private func createConfiguredSession(
+        width: Int, height: Int, codec: LocalCastConfiguration.Codec,
+        bitrateMbps: Int, fps: Int, quality: Float, colorProfile: VideoColorProfile
+    ) -> (session: VTCompressionSession, lowLatency: Bool)? {
         let vtCodec: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        // Apple's low-latency rate controller silently downgrades HEVC Main42210
+        // to 8-bit 4:2:0; standard real-time mode preserves true 10-bit 4:2:2.
+        let lowLatencyModes = (codec == .hevc && colorProfile == .hevc10Bit422) ? [false] : [true, false]
+        let imageAttributes: [CFString: Any]? = codec == .hevc
+            ? colorProfile.encoderSourcePixelFormat.map { [kCVPixelBufferPixelFormatTypeKey: $0] }
+            : nil
+
         var createdSession: VTCompressionSession?
         var selectedLowLatency = false
-        // LowLatencyRateControl is a requirement, not a preference. Retry the
-        // same codec without it before sacrificing HEVC compression efficiency.
         var status: OSStatus = kVTVideoEncoderNotAvailableNowErr
-        for lowLatency in [true, false] {
+        for lowLatency in lowLatencyModes {
             var specification: [CFString: Any] = [
                 kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
             ]
@@ -201,10 +273,11 @@ class VideoEncoder {
             status = VTCompressionSessionCreate(
                 allocator: kCFAllocatorDefault, width: Int32(width), height: Int32(height),
                 codecType: vtCodec, encoderSpecification: specification as CFDictionary,
-                imageBufferAttributes: nil, compressedDataAllocator: nil,
+                imageBufferAttributes: imageAttributes as CFDictionary?, compressedDataAllocator: nil,
                 outputCallback: compressionCallback,
                 refcon: Unmanaged.passUnretained(self).toOpaque(),
-                compressionSessionOut: &createdSession)
+                compressionSessionOut: &createdSession
+            )
             if status == noErr, createdSession != nil {
                 selectedLowLatency = lowLatency
                 break
@@ -213,27 +286,32 @@ class VideoEncoder {
             createdSession = nil
         }
         guard status == noErr, let session = createdSession else {
-            logger.error("Hardware encoder creation failed for \(width)x\(height): \(status)")
-            if codec == .hevc, allowDimensionFallback {
-                return setup(width: width, height: height, codec: .h264,
-                    bitrateMbps: bitrateMbps, fps: fps, quality: quality,
-                    allowDimensionFallback: false)
-            }
-            // A smaller encoder cannot accept the larger capture buffers. Fail
-            // explicitly so the host can renegotiate capture instead of freezing.
-            return false
+            logger.error("Hardware encoder creation failed for \(width)x\(height) (\(colorProfile.rawValue)): \(status)")
+            return nil
         }
+        guard configureSession(
+            session, codec: codec, bitrateMbps: bitrateMbps, fps: fps,
+            quality: quality, colorProfile: colorProfile, lowLatency: selectedLowLatency
+        ) else {
+            VTCompressionSessionInvalidate(session)
+            return nil
+        }
+        return (session, selectedLowLatency)
+    }
+
+    private func configureSession(
+        _ session: VTCompressionSession, codec: LocalCastConfiguration.Codec,
+        bitrateMbps: Int, fps: Int, quality: Float,
+        colorProfile: VideoColorProfile, lowLatency: Bool
+    ) -> Bool {
         var hardware: CFTypeRef?
-        let hardwareStatus = VTSessionCopyProperty(session,
+        let hardwareStatus = VTSessionCopyProperty(
+            session,
             key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-            allocator: kCFAllocatorDefault, valueOut: &hardware)
-        // The low-latency hardware encoder can reject this diagnostic property
-        // (-12900) even though creation with RequireHardware succeeded. That
-        // specification forbids software fallback; a missing diagnostic is not
-        // evidence that hardware is unavailable. Still reject an explicit false.
+            allocator: kCFAllocatorDefault, valueOut: &hardware
+        )
         guard (hardwareStatus == noErr && hardware as? Bool == true)
                 || hardwareStatus == kVTPropertyNotSupportedErr else {
-            VTCompressionSessionInvalidate(session)
             logger.error("VideoToolbox could not verify hardware encoding")
             return false
         }
@@ -241,15 +319,16 @@ class VideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (bitrateMbps * 1000 * 1000) as CFNumber)
-        // High profile gives better quality per bit than Main at the same bitrate
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
+        let profileLevel = codec == .hevc ? colorProfile.vtHEVCProfileLevel : kVTProfileLevel_H264_High_AutoLevel
+        let profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
+        if codec == .hevc && colorProfile.is10Bit && profileStatus != noErr {
+            logger.warning("Hardware encoder rejected HEVC \(colorProfile.rawValue) profile (\(profileStatus)); stepping down")
+            return false
+        }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Near-infinite GOP in VideoToolbox: normal loss recovery uses client
-        // keyframeRequest rather than periodic IDRs that pump text sharpness.
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Int(Int32.max) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: keyframeIntervalSeconds as CFNumber)
-        if selectedLowLatency {
-            // EnableLowLatencyRateControl rejects Quality (-12900); cap QP instead.
+        if lowLatency {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: Self.maxAllowedFrameQP(forQuality: quality) as CFNumber)
         } else {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: quality as CFNumber)
@@ -257,53 +336,25 @@ class VideoEncoder {
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, value: kVTQPModulationLevel_Default as CFNumber)
             }
         }
-        
-        // Low-latency tuning: emit each frame immediately instead of buffering
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        // The host is a desktop streaming at hundreds of Mbps; never let the
-        // encoder trade frame time for power.
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         if codec == .h264 {
-            if selectedLowLatency {
-                // Low-latency H.264 defaults to long-term references which can
-                // stall some hardware decoders; keep to short-term references.
+            if lowLatency {
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanFalse)
             }
-            // CABAC is ~10% smaller than CAVLC at equal quality and the hardware
-            // decoder handles it at any of our frame rates.
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         }
-        // Under EnableLowLatencyRateControl, a tight 100 ms DataRateLimits window
-        // makes VideoToolbox hard-drop big 4K/5K screen changes instead of letting
-        // AverageBitRate steer QP smoothly. Only apply DataRateLimits when using
-        // standard rate control or when Fast LAN supplies a receiver-cap ceiling.
-        if !selectedLowLatency || keyframeCeilingBytes != nil {
+        if !lowLatency || keyframeCeilingBytes != nil {
             let limitStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits(bitrateMbps: bitrateMbps))
             if limitStatus != noErr {
                 logger.warning("DataRateLimits rejected (\(limitStatus)); keyframe bursts are unbounded on this encoder config")
             }
         }
-        
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
         guard prepareStatus == noErr else {
-            VTCompressionSessionInvalidate(session)
-            logger.error("Hardware encoder preparation failed: \(prepareStatus)")
+            logger.error("Hardware encoder preparation failed (\(colorProfile.rawValue)): \(prepareStatus)")
             return false
         }
-        if let old = self.session { VTCompressionSessionInvalidate(old) }
-        self.session = session
-        hardwareAccelerated = true
-        usingLowLatencyRateControl = selectedLowLatency
-        currentWidth = width
-        currentHeight = height
-        currentCodec = codec
-        allowAutomaticFallback = allowDimensionFallback
-        currentBitrateMbps = bitrateMbps
-        currentFps = fps
-        currentQuality = quality
-        lastKeyframeTimestamp = .invalid
-        keyframeLock.withLock { outputRecovery = VideoOutputRecovery(awaitingSync: true) }
-        logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), lowLatency=\(selectedLowLatency), profile=\(codec == .hevc ? "HEVC Main" : "H.264 High")")
         return true
     }
     
@@ -331,7 +382,8 @@ class VideoEncoder {
                failed.width == frameWidth, failed.height == frameHeight { return }
             guard setup(width: frameWidth, height: frameHeight, codec: currentCodec,
                         bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality,
-                        allowDimensionFallback: allowAutomaticFallback) else {
+                        allowDimensionFallback: allowAutomaticFallback,
+                        colorProfile: currentColorProfile) else {
                 failedAutomaticDimensions = (frameWidth, frameHeight)
                 failureMessage = "Hardware encoding is unavailable at \(frameWidth)x\(frameHeight). Restore the previous resolution or choose a smaller capture size."
                 return

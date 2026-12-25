@@ -518,6 +518,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     func updateRuntimeConfiguration(_ newConfig: LocalCastConfiguration) async {
         let previous = configuration
         let rebuild = previous.codec != newConfig.codec
+            || previous.colorMode != newConfig.colorMode
             || previous.maxDimensionOverride != newConfig.maxDimensionOverride
             || previous.qualityPreset != newConfig.qualityPreset
             || previous.regionAware != newConfig.regionAware
@@ -1071,6 +1072,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         guard let previous = settingsRecovery.takeFallback() else { return false }
         var restored = configuration
         restored.codec = previous.configuration.codec
+        restored.colorMode = previous.configuration.colorMode
         restored.maxDimensionOverride = previous.configuration.maxDimensionOverride
         restored.qualityPreset = previous.configuration.qualityPreset
         restored.regionAware = previous.configuration.regionAware
@@ -1152,33 +1154,12 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     // MARK: - ScreenCaptureManagerDelegate
 
-    func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
-        // A previous stream may have finished a callback while it was
-        // being detached. Only this new encoder can satisfy startup.
-        pictureHealth.reset()
-        let preferred = effectiveCodec
-        let tuning = streamingParameters
-        let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
-                                             enabled: configuration.thermalThrottle)
-        let requested = min(tuning?.fps ?? frameRate, thermal.frameRateCap)
-        let bitrate = max(5, Int(Double(effectiveBitrateMbps) * thermal.bitrateScale))
-        let quality = tuning?.quality ?? configuration.encoderQuality
-        for codec in preferred == .hevc ? [preferred, .h264] : [preferred] {
-            let (w, h) = VideoStreamPolicy.fit(width: width, height: height,
-                limit: effectiveMaxCaptureDimension, codec: codec)
-            let fpsLimit = VideoStreamPolicy.fps(120, codec: codec, width: w, height: h)
-            let fps = min(requested, fpsLimit)
-            guard encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
-                                fps: fps, quality: quality, allowDimensionFallback: false) else { continue }
-            sessionStateLock.withLock {
-                videoSize = (w, h)
-                videoFpsLimit = fpsLimit
-                if codec != preferred { fallbackActive = true }
-            }
-            forceInitialKeyframes()
-            return (w, h, fps)
+    func recordPreparedVideo(width: Int, height: Int, fpsLimit: Int, fellBackToH264: Bool) {
+        sessionStateLock.withLock {
+            videoSize = (width, height)
+            videoFpsLimit = fpsLimit
+            if fellBackToH264 { fallbackActive = true }
         }
-        throw LocalCastError.encoderInitializationFailed
     }
 
     func screenCaptureManager(_ manager: ScreenCaptureManager, stream: SCStream, didOutput sampleBuffer: CMSampleBuffer) {
