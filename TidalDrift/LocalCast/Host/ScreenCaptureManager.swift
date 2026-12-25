@@ -171,7 +171,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            content = try await Self.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: true)
             logger.info("Got shareable content: \(content.displays.count) displays, \(content.windows.count) windows")
         } catch {
             logger.error("Failed to get shareable content (permission denied?): \(error.localizedDescription)")
@@ -210,7 +210,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await Self.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: false)
             logger.info("Got shareable content: \(content.windows.count) windows")
         } catch {
             logger.error("Failed to get shareable content: \(error.localizedDescription)")
@@ -274,7 +274,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await Self.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: false)
         } catch {
             logger.error("Failed to get shareable content: \(error.localizedDescription)")
             throw error
@@ -367,6 +367,8 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private static let stopCaptureTimeout: TimeInterval = 3.0
     private static let startCaptureTimeout: TimeInterval = 5.0
     private static let updateConfigurationTimeout: TimeInterval = 2.5
+    static let shareableContentTimeout: TimeInterval = 4.0
+    static let captureQueueDrainTimeout: TimeInterval = 2.0
 
     enum TimedAsyncOutcome {
         case completed
@@ -374,13 +376,19 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         case timedOut
     }
 
-    private final class TimeoutGate: @unchecked Sendable {
+    enum TimedValueOutcome<Value> {
+        case completed(Value)
+        case failed(Error)
+        case timedOut
+    }
+
+    private final class ValueTimeoutGate<Value>: @unchecked Sendable {
         private let lock = NSLock()
         private var resolved = false
         private var timer: Task<Void, Never>?
-        private let continuation: CheckedContinuation<TimedAsyncOutcome, Never>
+        private let continuation: CheckedContinuation<TimedValueOutcome<Value>, Never>
 
-        init(_ continuation: CheckedContinuation<TimedAsyncOutcome, Never>) {
+        init(_ continuation: CheckedContinuation<TimedValueOutcome<Value>, Never>) {
             self.continuation = continuation
         }
 
@@ -395,7 +403,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             lock.unlock()
         }
 
-        func finish(_ outcome: TimedAsyncOutcome) {
+        func finish(_ outcome: TimedValueOutcome<Value>) {
             lock.lock()
             guard !resolved else { lock.unlock(); return }
             resolved = true
@@ -407,22 +415,21 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Bound ScreenCaptureKit async calls so a stalled WindowServer XPC reply
-    /// cannot deadlock `CaptureTransitionQueue` for the rest of the process.
-    static func runWithTimeout(
+    /// Bound ScreenCaptureKit async calls returning a value so a stalled
+    /// WindowServer XPC reply cannot deadlock `CaptureTransitionQueue`.
+    static func runWithTimeout<Value>(
         _ seconds: TimeInterval,
-        operation: @escaping () async throws -> Void
-    ) async -> TimedAsyncOutcome {
+        operation: @escaping () async throws -> Value
+    ) async -> TimedValueOutcome<Value> {
         guard seconds.isFinite, seconds > 0 else {
             do {
-                try await operation()
-                return .completed
+                return .completed(try await operation())
             } catch {
                 return .failed(error)
             }
         }
         return await withCheckedContinuation { continuation in
-            let gate = TimeoutGate(continuation)
+            let gate = ValueTimeoutGate(continuation)
             let timer = Task.detached {
                 let nanos = UInt64(max(1, (seconds * 1_000_000_000).rounded()))
                 try? await Task.sleep(nanoseconds: nanos)
@@ -431,13 +438,62 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             gate.attach(timer: timer)
             Task.detached {
                 do {
-                    try await operation()
-                    gate.finish(.completed)
+                    gate.finish(.completed(try await operation()))
                 } catch {
                     gate.finish(.failed(error))
                 }
             }
         }
+    }
+
+    /// Bound ScreenCaptureKit async calls so a stalled WindowServer XPC reply
+    /// cannot deadlock `CaptureTransitionQueue` for the rest of the process.
+    static func runWithTimeout(
+        _ seconds: TimeInterval,
+        operation: @escaping () async throws -> Void
+    ) async -> TimedAsyncOutcome {
+        let outcome: TimedValueOutcome<Void> = await runWithTimeout(seconds, operation: operation)
+        switch outcome {
+        case .completed: return .completed
+        case .failed(let error): return .failed(error)
+        case .timedOut: return .timedOut
+        }
+    }
+
+    /// Timeout-bounded wrapper for `SCShareableContent.excludingDesktopWindows`.
+    /// WindowServer XPC can stall across lid-close sleep transitions; without a
+    /// bound, callers inside `CaptureTransitionQueue` wedge hosting permanently.
+    static func fetchShareableContent(
+        excludingDesktopWindows: Bool,
+        onScreenWindowsOnly: Bool,
+        timeout: TimeInterval = shareableContentTimeout
+    ) async throws -> SCShareableContent {
+        switch await runWithTimeout(timeout, operation: {
+            try await SCShareableContent.excludingDesktopWindows(
+                excludingDesktopWindows,
+                onScreenWindowsOnly: onScreenWindowsOnly
+            )
+        }) {
+        case .completed(let content):
+            return content
+        case .failed(let error):
+            throw error
+        case .timedOut:
+            throw LocalCastError.connectionFailed("Timed out querying displays from WindowServer.")
+        }
+    }
+
+    /// Drain in-flight work on `queue` up to `timeout` seconds so a stalled
+    /// VideoToolbox XPC call on `captureQueue` cannot hang teardown forever.
+    @discardableResult
+    static func drainQueue(_ queue: DispatchQueue, timeout: TimeInterval = captureQueueDrainTimeout) async -> Bool {
+        let outcome = await runWithTimeout(timeout) {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                queue.async { done.resume() }
+            }
+        }
+        if case .completed = outcome { return true }
+        return false
     }
 
     private func startStream(with filter: SCContentFilter, width: Int, height: Int, frameRate: Int, description: String) async throws {
@@ -724,8 +780,8 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             logger.warning("Timed out waiting for SCStream.stopCapture() — detaching stream")
         }
         try? current.removeStreamOutput(self, type: .screen)
-        await withCheckedContinuation { done in
-            captureQueue.async { done.resume() }
+        if !(await Self.drainQueue(captureQueue, timeout: Self.captureQueueDrainTimeout)) {
+            logger.warning("Timed out draining capture queue while detaching stream — continuing teardown")
         }
     }
     

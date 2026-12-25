@@ -76,6 +76,60 @@ final class LocalCastMidstreamReconnectTests: XCTestCase {
         XCTAssertTrue(ranAfterTimeout, "Subsequent queued capture transitions must still execute")
     }
 
+    func test_valueTimeoutAndQueueDrainReturnPromptlyWhenStalled() async {
+        let valueOutcome = await ScreenCaptureManager.runWithTimeout(1.0) { 42 }
+        if case .completed(let value) = valueOutcome {
+            XCTAssertEqual(value, 42)
+        } else {
+            XCTFail("Expected value timeout helper to return completed value")
+        }
+
+        let (never, releaseNever) = AsyncStream<Void>.makeStream()
+        defer { releaseNever.finish() }
+        let timedOutValue: ScreenCaptureManager.TimedValueOutcome<Int> = await ScreenCaptureManager.runWithTimeout(0.05) {
+            for await _ in never {}
+            return 7
+        }
+        if case .timedOut = timedOutValue {} else {
+            XCTFail("Expected stalled value operation to time out")
+        }
+
+        let blockedQueue = DispatchQueue(label: "com.tidaldrift.tests.blocked-capture-queue")
+        let entered = DispatchSemaphore(value: 0)
+        let unblock = DispatchSemaphore(value: 0)
+        blockedQueue.async {
+            entered.signal()
+            unblock.wait()
+        }
+        entered.wait()
+        let drainedWhileBlocked = await ScreenCaptureManager.drainQueue(blockedQueue, timeout: 0.05)
+        XCTAssertFalse(drainedWhileBlocked, "A wedged captureQueue must time out instead of deadlocking stopAndDetach")
+
+        unblock.signal()
+        let drainedAfterUnblock = await ScreenCaptureManager.drainQueue(blockedQueue, timeout: 1.0)
+        XCTAssertTrue(drainedAfterUnblock)
+    }
+
+    func test_hostStopReturnsWithinTimeoutWhenCaptureTransitionQueueIsWedged() async {
+        let host = ObservingHost(configuration: .default, password: "test-password")
+        attachAuthenticatedViewer(to: host)
+
+        let (never, releaseNever) = AsyncStream<Void>.makeStream()
+        defer { releaseNever.finish() }
+        host.captureTransitions.enqueue {
+            for await _ in never {}
+        }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        await host.stop(captureTeardownTimeout: 0.08)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        XCTAssertLessThan(elapsed, 1.5, "HostSession.stop() must not deadlock when captureTransitions is stalled")
+        XCTAssertFalse(host.isRunning)
+        XCTAssertFalse(host.hasActiveClient)
+        XCTAssertEqual(host.transport.boundListenerCount, 0)
+    }
+
     func test_retargetHoldsCaptureSlotDuringTeardownAndStartsOnceWithNewTarget() async {
         let encoder = RecordingEncoder()
         let host = ObservingHost(configuration: .default, password: "test-password", encoder: encoder)

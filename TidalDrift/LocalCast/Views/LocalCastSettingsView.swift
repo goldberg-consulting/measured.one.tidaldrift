@@ -202,7 +202,7 @@ struct LocalCastSettingsView: View {
                         .help("Automatically start hosting when TidalDrift launches on a trusted network")
 
                     Toggle("Allow a virtual display on a headless Mac", isOn: $allowHeadlessDisplay)
-                        .help("Applies the next time hosting starts. Creates a temporary display only when macOS reports no connected displays.")
+                        .help("Creates a temporary display when no active, awake physical display is available (for example, on a headless or lid-closed Mac).")
 
                     Toggle("Match viewer resolution with virtual display", isOn: $matchViewerDisplay)
                         .help(

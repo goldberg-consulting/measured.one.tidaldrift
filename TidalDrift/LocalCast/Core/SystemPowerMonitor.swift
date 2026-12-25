@@ -106,6 +106,19 @@ struct SystemResumeDetector {
         previousSample = sample
     }
 
+    /// Re-arm recovery when IOKit signals `kIOMessageSystemWillSleep`, so
+    /// repeated or sub-second sleep/wake cycles always trigger recovery.
+    mutating func noteSleep(at sample: Sample = .now()) {
+        previousSample = sample
+        recoveredSinceLastSleep = false
+    }
+
+    /// Re-arm recovery when an early wake restart fails (for example, DarkWake
+    /// before Wi-Fi reassociates) so a subsequent full wake can retry.
+    mutating func noteRecoveryFailed() {
+        recoveredSinceLastSleep = false
+    }
+
     mutating func shouldRecover(at sample: Sample = .now(), notified: Bool = false) -> Bool {
         let suspended: Bool
         if let previousSample {

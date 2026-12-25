@@ -123,6 +123,11 @@ struct NetworkInventory: Equatable {
     var tunnels: [String: String] = [:]
     var routes: [String: String] = [:]
 
+    /// True when no LAN gateway is reachable (e.g. Wi-Fi disassociated during
+    /// sleep/wake or DHCP/ARP still settling) rather than attached to an
+    /// untrusted LAN gateway.
+    var isOffline: Bool { home.isEmpty }
+
     func profileForTrust(_ selection: DetectedLAN, saved: [TrustedNetwork]) -> TrustedNetwork? {
         guard networks.contains(selection),
               !saved.contains(where: { $0.matches(selection.network) }) else { return nil }
@@ -208,21 +213,55 @@ final class MetalTrust {
 
 @MainActor
 final class TrustedNetworks: ObservableObject {
+    enum TrustChange: Equatable {
+        case unchanged
+        case interfacesChanged
+        case temporarilyOffline
+        case trustedRestored
+        case trustRevoked
+    }
+
     static let shared = TrustedNetworks()
     private let key = "trustedMetalNetworks.v1"
     private let defaults: UserDefaults
     private let monitorChanges: Bool
+    private let updateGlobalTrust: Bool
+    private let onTrustChange: (TrustChange) -> Void
     @Published private(set) var checking = false
     @Published private(set) var saved: [TrustedNetwork] = []
     @Published private(set) var inventory = NetworkInventory()
     @Published private(set) var active: MetalRoute?
+    /// Last active trusted route when the link transiently went offline (no LAN
+    /// gateway during sleep/wake). Cleared on restore, untrusted network, or
+    /// explicit revocation.
+    private(set) var suspendedRoute: MetalRoute?
     private let monitor = NWPathMonitor()
     private var revision = 0
     private var polling: Task<Void, Never>?
 
-    init(defaults: UserDefaults = .standard, monitorChanges: Bool = true) {
+    init(
+        defaults: UserDefaults = .standard,
+        monitorChanges: Bool = true,
+        updateGlobalTrust: Bool = true,
+        onTrustChange: ((TrustChange) -> Void)? = nil
+    ) {
         self.defaults = defaults
         self.monitorChanges = monitorChanges
+        self.updateGlobalTrust = updateGlobalTrust
+        self.onTrustChange = onTrustChange ?? { change in
+            switch change {
+            case .unchanged:
+                break
+            case .interfacesChanged:
+                LocalCastService.shared.trustedInterfacesChanged()
+            case .temporarilyOffline:
+                LocalCastService.shared.trustSuspendedOffline()
+            case .trustedRestored:
+                LocalCastService.shared.trustedNetworkRestored()
+            case .trustRevoked:
+                LocalCastService.shared.trustChanged()
+            }
+        }
         if let data = defaults.data(forKey: key) {
             saved = (try? JSONDecoder().decode([TrustedNetwork].self, from: data)) ?? []
         }
@@ -238,7 +277,11 @@ final class TrustedNetworks: ObservableObject {
         if !remove { saved.append(network) }
         defaults.set(try? JSONEncoder().encode(saved), forKey: key)
         revision += 1
-        if let active, active.network.matches(network) { apply(nil) }
+        if let active, active.network.matches(network) {
+            apply(nil, inventory: inventory, explicitRevocation: true)
+        } else if let suspendedRoute, suspendedRoute.network.matches(network) {
+            apply(nil, inventory: inventory, explicitRevocation: true)
+        }
         if monitorChanges { Task { await refresh() } }
     }
 
@@ -265,23 +308,79 @@ final class TrustedNetworks: ObservableObject {
         revision += 1
         checking = false
         inventory = next
-        apply(next.select(saved))
+        apply(next.select(saved), inventory: next)
     }
 
-    private func apply(_ route: MetalRoute?) {
+    @discardableResult
+    func apply(inventory next: NetworkInventory, explicitRevocation: Bool = false) -> TrustChange {
+        inventory = next
+        let route = explicitRevocation ? nil : next.select(saved)
+        return apply(route, inventory: next, explicitRevocation: explicitRevocation)
+    }
+
+    private func setActiveRoute(_ route: MetalRoute?) {
         guard route != active else { return }
-        MetalTrust.shared.update(route)
-        let previous = active
+        if updateGlobalTrust { MetalTrust.shared.update(route) }
         active = route
-        guard let previous else { return }
-        let sameTrustedNetwork = route.map {
-            $0.network.matches(previous.network) && $0.tunnel == previous.tunnel
-        } ?? false
-        if sameTrustedNetwork {
-            LocalCastService.shared.trustedInterfacesChanged()
-        } else {
-            LocalCastService.shared.trustChanged()
+    }
+
+    private func classifyActiveTransition(previous: MetalRoute?, next: MetalRoute) -> TrustChange {
+        if let previous {
+            suspendedRoute = nil
+            let same = next.network.matches(previous.network) && next.tunnel == previous.tunnel
+            return same ? .interfacesChanged : .trustRevoked
         }
+        guard let suspended = suspendedRoute else { return .unchanged }
+        suspendedRoute = nil
+        let same = next.network.matches(suspended.network) && next.tunnel == suspended.tunnel
+        return same ? .trustedRestored : .trustRevoked
+    }
+
+    private func classifyNilTransition(previous: MetalRoute?, inventory currentInventory: NetworkInventory) -> TrustChange {
+        if let previous {
+            if currentInventory.isOffline {
+                suspendedRoute = previous
+                return .temporarilyOffline
+            }
+            suspendedRoute = nil
+            return .trustRevoked
+        }
+        guard suspendedRoute != nil, !currentInventory.isOffline else { return .unchanged }
+        suspendedRoute = nil
+        return .trustRevoked
+    }
+
+    @discardableResult
+    private func apply(
+        _ route: MetalRoute?,
+        inventory currentInventory: NetworkInventory,
+        explicitRevocation: Bool = false
+    ) -> TrustChange {
+        let previous = active
+        let change: TrustChange
+
+        if explicitRevocation {
+            let hadTrust = previous != nil || suspendedRoute != nil
+            suspendedRoute = nil
+            setActiveRoute(route)
+            change = hadTrust ? .trustRevoked : .unchanged
+        } else if let route {
+            if route == previous {
+                suspendedRoute = nil
+                change = .unchanged
+            } else {
+                setActiveRoute(route)
+                change = classifyActiveTransition(previous: previous, next: route)
+            }
+        } else {
+            setActiveRoute(nil)
+            change = classifyNilTransition(previous: previous, inventory: currentInventory)
+        }
+
+        if change != .unchanged {
+            onTrustChange(change)
+        }
+        return change
     }
 
     func requireTrust() async throws {

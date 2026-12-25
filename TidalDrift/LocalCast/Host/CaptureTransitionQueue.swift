@@ -30,6 +30,19 @@ final class CaptureTransitionQueue {
         await enqueue(op).value
     }
 
+    /// Enqueue `op` in FIFO order and wait up to `timeout` seconds for it to
+    /// finish. Returns `true` if it completed before the deadline or `false`
+    /// if an earlier queued transition remained stalled.
+    @discardableResult
+    func run(timeout: TimeInterval, _ op: @escaping () async -> Void) async -> Bool {
+        let task = enqueue(op)
+        let outcome = await ScreenCaptureManager.runWithTimeout(timeout) {
+            await task.value
+        }
+        if case .completed = outcome { return true }
+        return false
+    }
+
     func runThrowing<T>(_ op: @escaping () async throws -> T) async throws -> T {
         let task = lock.withLock {
             let previous = lastTask

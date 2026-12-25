@@ -94,4 +94,18 @@ final class LocalCastWakeRecoveryTests: XCTestCase {
             "Allow the initial connection handshake to finish before retrying wake"
         )
     }
+
+    func test_wakeRestartRetryPolicyAppliesBoundedExponentialBackoff() {
+        let policy = WakeRestartRetryPolicy.default
+        XCTAssertEqual(policy.nextDelay(afterAttempt: 1, elapsed: 0), 1.0)
+        XCTAssertEqual(policy.nextDelay(afterAttempt: 2, elapsed: 1), 2.0)
+        XCTAssertEqual(policy.nextDelay(afterAttempt: 3, elapsed: 3), 4.0)
+        XCTAssertEqual(policy.nextDelay(afterAttempt: 4, elapsed: 7), 8.0)
+        XCTAssertEqual(policy.nextDelay(afterAttempt: 5, elapsed: 15), 8.0)
+        // Clamps final retry delay to remaining elapsed budget.
+        XCTAssertEqual(policy.nextDelay(afterAttempt: 6, elapsed: 25), 5.0)
+        XCTAssertNil(policy.nextDelay(afterAttempt: 6, elapsed: 30))
+        XCTAssertNil(policy.nextDelay(afterAttempt: policy.maxAttempts, elapsed: 5))
+        XCTAssertNil(policy.nextDelay(afterAttempt: 0, elapsed: 0))
+    }
 }

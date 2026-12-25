@@ -75,7 +75,12 @@ class VideoEncoder {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "VideoEncoder")
     
     weak var delegate: VideoEncoderDelegate?
-    
+
+    /// Invoked off the VideoToolbox callback thread when a fatal hardware
+    /// session error (`kVTInvalidSessionErr`, `kVTVideoEncoderMalfunctionErr`)
+    /// cannot be rebuilt in place so the host can trigger capture recovery.
+    var onFatalSessionError: ((OSStatus) -> Void)?
+
     private var session: VTCompressionSession?
 
     /// Serializes every VTCompressionSession call (create, encode, property
@@ -91,6 +96,8 @@ class VideoEncoder {
     private let sessionLock = NSRecursiveLock()
 
     private var outputRecovery = VideoOutputRecovery()
+    private var needsSessionRebuild = false
+    private var rebuildNotified = false
     private let keyframeLock = NSLock()
 
     // Read on the VideoToolbox callback, updated on viewer negotiation.
@@ -305,7 +312,11 @@ class VideoEncoder {
         currentFps = fps
         currentQuality = quality
         lastKeyframeTimestamp = .invalid
-        keyframeLock.withLock { outputRecovery = VideoOutputRecovery(awaitingSync: true) }
+        keyframeLock.withLock {
+            outputRecovery = VideoOutputRecovery(awaitingSync: true)
+            needsSessionRebuild = false
+            rebuildNotified = false
+        }
         let profileDesc = codec == .hevc ? "HEVC \(prepared.profile.displayName)" : "H.264 High"
         logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), lowLatency=\(prepared.lowLatency), profile=\(profileDesc), space=\(prepared.space.rawValue)")
         return true
@@ -464,17 +475,18 @@ class VideoEncoder {
         // at a different size than the encoder's initial placeholder (e.g. the
         // encoder was pre-created at 1920x1080 but the actual Retina capture is
         // 2880x1800).
+        let pendingRebuild = keyframeLock.withLock { needsSessionRebuild }
         let frameWidth = CVPixelBufferGetWidth(imageBuffer)
         let frameHeight = CVPixelBufferGetHeight(imageBuffer)
-        if frameWidth != currentWidth || frameHeight != currentHeight {
-            if let failed = failedAutomaticDimensions,
+        if pendingRebuild || frameWidth != currentWidth || frameHeight != currentHeight {
+            if !pendingRebuild, let failed = failedAutomaticDimensions,
                failed.width == frameWidth, failed.height == frameHeight { return }
             guard setup(width: frameWidth, height: frameHeight, codec: currentCodec,
                         bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality,
                         allowDimensionFallback: allowAutomaticFallback,
                         colorProfile: currentColorProfile,
                         colorSpaceMode: currentColorSpaceMode) else {
-                failedAutomaticDimensions = (frameWidth, frameHeight)
+                if !pendingRebuild { failedAutomaticDimensions = (frameWidth, frameHeight) }
                 failureMessage = "Hardware encoding is unavailable at \(frameWidth)x\(frameHeight). Restore the previous resolution or choose a smaller capture size."
                 return
             }
@@ -515,7 +527,13 @@ class VideoEncoder {
             if shouldForceKeyFrame { lastKeyframeTimestamp = presentationTimestamp }
         } else {
             discardInvalidOutput(status == noErr ? .dropped : .encodeError, status: status)
-            if status != noErr, lastSubmissionFailure != status {
+            if Self.isFatalSessionError(status) {
+                logger.warning("Fatal VideoToolbox submission error (\(status)) — rebuilding encoder session")
+                if !rebuildCurrentSessionLocked() {
+                    lastSubmissionFailure = nil
+                    failureMessage = "Hardware video encoder session invalidated (\(status)). Retrying stream."
+                }
+            } else if status != noErr, lastSubmissionFailure != status {
                 lastSubmissionFailure = status
                 failureMessage = "Hardware video encoding failed (\(status)). Restore the capture settings or retry the stream."
             }
@@ -661,6 +679,90 @@ class VideoEncoder {
         return VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid) == noErr
     }
 
+    /// VideoToolbox error codes indicating the hardware session was invalidated
+    /// (for example, by system sleep/wake or GPU power-down) and must be rebuilt.
+    static func isFatalSessionError(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr
+            || status == kVTVideoEncoderMalfunctionErr
+            || status == kVTVideoEncoderNotAvailableNowErr
+    }
+
+    private func rebuildCurrentSessionLocked() -> Bool {
+        guard currentWidth > 0, currentHeight > 0 else { return false }
+        return setup(
+            width: currentWidth, height: currentHeight, codec: currentCodec,
+            bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality,
+            allowDimensionFallback: allowAutomaticFallback,
+            colorProfile: currentColorProfile,
+            colorSpaceMode: currentColorSpaceMode
+        )
+    }
+
+    /// Rebuild a hardware session invalidated asynchronously in VideoToolbox.
+    /// Runs off the VT callback thread so `sessionLock` is never acquired inside
+    /// `compressionCallback`.
+    @discardableResult
+    func rebuildAfterFatalError(status: OSStatus) -> Bool {
+        sessionLock.lock()
+        let shouldRebuild = keyframeLock.withLock { needsSessionRebuild }
+        guard shouldRebuild, session != nil else {
+            sessionLock.unlock()
+            return false
+        }
+        let rebuilt = rebuildCurrentSessionLocked()
+        if !rebuilt, let broken = session {
+            VTCompressionSessionInvalidate(broken)
+            session = nil
+            hardwareAccelerated = false
+        }
+        sessionLock.unlock()
+        if rebuilt {
+            logger.info("Rebuilt hardware video encoder session after fatal VideoToolbox error (\(status))")
+        } else {
+            logger.error("Failed to rebuild hardware video encoder after fatal error (\(status)) — requesting capture recovery")
+            onFatalSessionError?(status)
+        }
+        return rebuilt
+    }
+
+    /// Handle a non-zero status delivered to `compressionCallback`. Never takes
+    /// `sessionLock` synchronously so VT callbacks cannot deadlock.
+    func handleAsyncCompressionStatus(_ status: OSStatus) {
+        discardInvalidOutput(.encodeError, status: status)
+        guard Self.isFatalSessionError(status) else { return }
+        let shouldDispatch = keyframeLock.withLock { () -> Bool in
+            needsSessionRebuild = true
+            guard !rebuildNotified else { return false }
+            rebuildNotified = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        logger.warning("Fatal async VideoToolbox callback error (\(status)) — scheduling encoder rebuild")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.rebuildAfterFatalError(status: status)
+        }
+    }
+
+    /// Attempt a non-blocking synchronous invalidation (used on pre-sleep so
+    /// `IOAllowPowerChange` is never blocked if VideoToolbox is mid-encode).
+    @discardableResult
+    func tryInvalidateNow() -> Bool {
+        guard sessionLock.try() else { return false }
+        defer { sessionLock.unlock() }
+        if let session = session {
+            VTCompressionSessionInvalidate(session)
+            self.session = nil
+        }
+        hardwareAccelerated = false
+        lastKeyframeTimestamp = .invalid
+        keyframeLock.withLock {
+            outputRecovery = VideoOutputRecovery()
+            needsSessionRebuild = false
+            rebuildNotified = false
+        }
+        return true
+    }
+
     func invalidate() {
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -671,7 +773,11 @@ class VideoEncoder {
         }
         hardwareAccelerated = false
         lastKeyframeTimestamp = .invalid
-        keyframeLock.withLock { outputRecovery = VideoOutputRecovery() }
+        keyframeLock.withLock {
+            outputRecovery = VideoOutputRecovery()
+            needsSessionRebuild = false
+            rebuildNotified = false
+        }
     }
     
     func forceKeyFrame() {
@@ -696,7 +802,7 @@ class VideoEncoder {
         guard let refcon else { return }
         let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
         guard status == noErr else {
-            encoder.discardInvalidOutput(.encodeError, status: status)
+            encoder.handleAsyncCompressionStatus(status)
             return
         }
         guard !flags.contains(.frameDropped) else {
