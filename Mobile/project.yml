@@ -1,7 +1,7 @@
 name: TidalDriftMobile
 settings:
   base:
-    CURRENT_PROJECT_VERSION: 6
+    CURRENT_PROJECT_VERSION: 7
     CODE_SIGN_ENTITLEMENTS: Sharing.entitlements
 targets:
   TidalDriftMobile:
