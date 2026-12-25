@@ -283,9 +283,12 @@ final class StreamingP2Tests: XCTestCase {
         let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: 5904)
         host.setActiveClient(endpoint: endpoint, connection: nil)
 
-        // Simulate a prior over-capacity step-down on 5K -> 4K.
-        host.capacityLock.withLock {
-            _ = host._capacityLadder.stepDown(from: 5120, at: 1.0)
+        // Serialize on adaptiveQueue so setActiveClient's queued resetAdaptiveBitrate
+        // finishes before simulating a prior over-capacity step-down on 5K -> 4K.
+        host.adaptiveQueue.sync {
+            host.capacityLock.withLock {
+                _ = host._capacityLadder.stepDown(from: 5120, at: 1.0)
+            }
         }
         XCTAssertEqual(host.effectiveMaxCaptureDimension, 3840)
 

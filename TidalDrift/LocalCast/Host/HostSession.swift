@@ -1601,6 +1601,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     }
 
     private func resetAdaptiveBitrate(graceUntil: TimeInterval = 0) {
+        capacityLock.withLock { _capacityLadder = CapacityLadderPolicy() }
         adaptiveQueue.async { [weak self] in
             guard let self else { return }
             self.bitratePolicy = StreamingBitratePolicy(graceUntil: graceUntil)
