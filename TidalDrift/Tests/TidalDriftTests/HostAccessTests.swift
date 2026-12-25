@@ -25,8 +25,8 @@ final class HostAccessTests: XCTestCase {
         XCTAssertFalse(HostAccess.viewOnly.allows(.authRequest, authenticated: false))
         XCTAssertEqual(HostAccess.pairing.capabilities(accessibility: true), 0x20)
         XCTAssertEqual(HostAccess.viewOnly.capabilities(accessibility: true), 0x10)
-        XCTAssertEqual(HostAccess.authenticated.capabilities(accessibility: true), 0x0f)
-        XCTAssertEqual(HostAccess.authenticated.capabilities(accessibility: false), 0x0e)
+        XCTAssertEqual(HostAccess.authenticated.capabilities(accessibility: true), 0x4f)
+        XCTAssertEqual(HostAccess.authenticated.capabilities(accessibility: false), 0x4e)
     }
 
     func testOnlyExplicitViewOnlyHostingCanSendClearMedia() {

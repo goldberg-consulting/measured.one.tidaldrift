@@ -38,7 +38,7 @@ enum TidalTransferService {
             // Use only the address displayed. A cached DHCP address can now belong to another Mac.
             let address = try selectedAddress(for: device)
             await progress("Connecting to \(device.displayName)…", nil)
-            let channel = TidalTransferChannel(NWConnection(host: .init(address), port: 5902, using: .tcp))
+            let channel = TidalTransferChannel(NWConnection(host: .init(address), port: 5902, using: TidalTransferChannel.tcpParameters()))
             defer { channel.cancel() }
             do {
                 try await withTaskCancellationHandler {

@@ -104,20 +104,23 @@ enum TidalTransferDisk {
 }
 
 extension TidalTransferBatch {
-    /// Read a batch into a private folder. The final callback must verify that
-    /// the sender finished successfully before the exclusive atomic rename.
+    private struct DiskWriteOutcome: Sendable {
+        let createdCount: Int
+        let error: Error?
+    }
+
+    /// Read a batch into a private folder with bounded write-behind on a
+    /// dedicated I/O queue so network decryption overlaps disk writes.
+    /// The final callback must verify that the sender finished successfully
+    /// before the exclusive atomic rename.
     static func receive(manifest: Data, into folder: URL, read: (Int) async throws -> Data,
                         progress: (Int64) -> Void = { _ in }, verifyEnd: () async throws -> Void = {}) async throws -> URL {
         let (entries, tree) = try decode(manifest)
         let destination = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard destination >= 0 else { throw TidalTransferDisk.error(folder.lastPathComponent) }
         defer { close(destination) }
-        var volume = statfs()
-        guard fstatfs(destination, &volume) == 0 else { throw TidalTransferDisk.error(folder.lastPathComponent) }
-        let space = Double(volume.f_bavail) * Double(volume.f_bsize)
-        guard space > Double(tree.total) + Double(entries.count) * Double(volume.f_bsize) else {
-            throw Failure("There is not enough free space in the receiving folder.")
-        }
+        try verifyFreeSpace(on: destination, folderName: folder.lastPathComponent, total: tree.total, entryCount: entries.count)
+
         let temporary = ".tidal-transfer-" + UUID().uuidString
         // Other users may have rename access in a shared drop folder. Pin
         // the owner-only workspace: its public name is never a publication
@@ -147,60 +150,161 @@ extension TidalTransferBatch {
         }
         let epoch = Int(Date().timeIntervalSince1970)
         let quarantine = "0081;\(String(epoch, radix: 16));TidalDrift;\(UUID().uuidString)"
-        var chunk = Data(), position = 0, received: Int64 = 0
 
-        for (index, entry) in entries.enumerated() {
-            try Task.checkCancellation()
-            let path = tree.paths[index]
-            if entry.directory {
-                // mkdirat has no no-follow option: pin the verified parent
-                // before creating its child, even if the stage is moved.
-                let parent = entry.parent == -1 ? dup(stage) :
-                    openat(stage, tree.paths[entry.parent], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-                guard parent >= 0 else { throw TidalTransferDisk.error(entry.name) }
-                defer { close(parent) }
-                guard mkdirat(parent, entry.name, 0o700) == 0 else { throw TidalTransferDisk.error(entry.name) }
-                createdCount = index + 1
-                continue
-            }
-            let fd = openat(stage, path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw TidalTransferDisk.error(entry.name) }
-            createdCount = index + 1
-            // Observe close failures from e.g. an SMB destination reporting a
-            // delayed I/O error. On any error the entire private batch is removed.
-            var needsClose = true
-            defer { if needsClose { close(fd) } }
-            var remaining = entry.bytes
-            while remaining > 0 {
-                try Task.checkCancellation()
-                if position == chunk.count {
-                    let count = min(chunkBytes, Int(tree.total - received))
-                    chunk = try await read(count)
-                    guard chunk.count == count else { throw Failure("The sender disconnected before the batch was complete.") }
-                    position = 0
-                }
-                let count = min(chunk.count - position, Int(remaining))
-                try TidalTransferDisk.write(chunk, range: position..<(position + count), to: fd, name: entry.name)
-                position += count
-                remaining -= Int64(count)
-                received += Int64(count)
-                if position == chunk.count { progress(received) }
-            }
-            try TidalTransferDisk.finish(fd, entry: entry, quarantine: quarantine)
-            needsClose = false
-            guard close(fd) == 0 else { throw TidalTransferDisk.error(entry.name) }
-        }
-        // Creating children changes directory timestamps. Restore them last.
-        for index in entries.indices.reversed() where entries[index].directory {
-            try Task.checkCancellation()
-            let fd = openat(stage, tree.paths[index], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-            guard fd >= 0 else { throw TidalTransferDisk.error(entries[index].name) }
-            defer { close(fd) }
-            try TidalTransferDisk.finish(fd, entry: entries[index], quarantine: quarantine)
-        }
+        let outcome = try await streamIntoStage(
+            entries: entries, tree: tree, stage: stage, quarantine: quarantine,
+            read: read, progress: progress
+        )
+        createdCount = outcome.createdCount
+        if let writeError = outcome.error { throw writeError }
+
         try Task.checkCancellation()
         try await verifyEnd()
         try Task.checkCancellation()
+        let result = try publishStagedBatch(
+            folder: folder, destination: destination, work: work,
+            temporary: temporary, stage: stage, payload: payload
+        )
+        published = true
+        progress(tree.total)
+        return result
+    }
+
+    private static func verifyFreeSpace(on destination: Int32, folderName: String, total: Int64, entryCount: Int) throws {
+        var volume = statfs()
+        guard fstatfs(destination, &volume) == 0 else { throw TidalTransferDisk.error(folderName) }
+        let space = Double(volume.f_bavail) * Double(volume.f_bsize)
+        guard space > Double(total) + Double(entryCount) * Double(volume.f_bsize) else {
+            throw Failure("There is not enough free space in the receiving folder.")
+        }
+    }
+
+    private static func streamIntoStage(
+        entries: [Entry],
+        tree: Tree,
+        stage: Int32,
+        quarantine: String,
+        read: (Int) async throws -> Data,
+        progress: (Int64) -> Void
+    ) async throws -> DiskWriteOutcome {
+        let channel = AsyncProducerDiskConsumer(capacity: 4)
+        let ioQueue = DispatchQueue(label: "com.tidaldrift.transfer.disk.write", qos: .userInitiated)
+        let workerTask = Task<DiskWriteOutcome, Never> {
+            await withCheckedContinuation { cont in
+                ioQueue.async {
+                    let outcome = writeReceivedTree(
+                        entries: entries, paths: tree.paths, stage: stage,
+                        quarantine: quarantine, channel: channel
+                    )
+                    cont.resume(returning: outcome)
+                }
+            }
+        }
+
+        var readError: Error?
+        var received: Int64 = 0
+        do {
+            while received < tree.total {
+                try Task.checkCancellation()
+                let count = min(chunkBytes, Int(tree.total - received))
+                let chunk = try await read(count)
+                guard chunk.count == count else {
+                    throw Failure("The sender disconnected before the batch was complete.")
+                }
+                try await channel.push(chunk)
+                received += Int64(count)
+                progress(received)
+            }
+            channel.finish()
+        } catch {
+            readError = error
+            channel.finish(error: error)
+        }
+
+        // Always await disk-worker teardown before returning so stage cleanup
+        // runs strictly after every descriptor in the worker has been closed.
+        let outcome = await workerTask.value
+        if let readError {
+            return DiskWriteOutcome(createdCount: outcome.createdCount, error: readError)
+        }
+        return outcome
+    }
+
+    private static func writeReceivedTree(
+        entries: [Entry],
+        paths: [String],
+        stage: Int32,
+        quarantine: String,
+        channel: AsyncProducerDiskConsumer
+    ) -> DiskWriteOutcome {
+        var createdCount = 0
+        var chunk = Data(), position = 0
+
+        do {
+            for (index, entry) in entries.enumerated() {
+                let path = paths[index]
+                if entry.directory {
+                    // mkdirat has no no-follow option: pin the verified parent
+                    // before creating its child, even if the stage is moved.
+                    let parent = entry.parent == -1 ? dup(stage) :
+                        openat(stage, paths[entry.parent], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                    guard parent >= 0 else { throw TidalTransferDisk.error(entry.name) }
+                    defer { close(parent) }
+                    guard mkdirat(parent, entry.name, 0o700) == 0 else { throw TidalTransferDisk.error(entry.name) }
+                    createdCount = index + 1
+                    continue
+                }
+                let fd = openat(stage, path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
+                guard fd >= 0 else { throw TidalTransferDisk.error(entry.name) }
+                createdCount = index + 1
+                // Observe close failures from e.g. an SMB destination reporting a
+                // delayed I/O error. On any error the entire private batch is removed.
+                var needsClose = true
+                defer { if needsClose { close(fd) } }
+                var remaining = entry.bytes
+                while remaining > 0 {
+                    if position == chunk.count {
+                        switch channel.pop() {
+                        case .success(let next?):
+                            chunk = next
+                            position = 0
+                        case .success(nil):
+                            throw Failure("The sender disconnected before the batch was complete.")
+                        case .failure(let error):
+                            throw error
+                        }
+                    }
+                    let count = min(chunk.count - position, Int(remaining))
+                    try TidalTransferDisk.write(chunk, range: position..<(position + count), to: fd, name: entry.name)
+                    position += count
+                    remaining -= Int64(count)
+                }
+                try TidalTransferDisk.finish(fd, entry: entry, quarantine: quarantine)
+                needsClose = false
+                guard close(fd) == 0 else { throw TidalTransferDisk.error(entry.name) }
+            }
+            // Creating children changes directory timestamps. Restore them last.
+            for index in entries.indices.reversed() where entries[index].directory {
+                let fd = openat(stage, paths[index], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard fd >= 0 else { throw TidalTransferDisk.error(entries[index].name) }
+                defer { close(fd) }
+                try TidalTransferDisk.finish(fd, entry: entries[index], quarantine: quarantine)
+            }
+            return DiskWriteOutcome(createdCount: createdCount, error: nil)
+        } catch {
+            channel.fail(error)
+            return DiskWriteOutcome(createdCount: createdCount, error: error)
+        }
+    }
+
+    private static func publishStagedBatch(
+        folder: URL,
+        destination: Int32,
+        work: Int32,
+        temporary: String,
+        stage: Int32,
+        payload: String
+    ) throws -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
@@ -213,8 +317,6 @@ extension TidalTransferBatch {
                 throw Failure("The receiving folder changed during the transfer. No batch was published.")
             }
             if renameatx_np(work, payload, destination, name, UInt32(RENAME_EXCL)) == 0 {
-                published = true
-                progress(received)
                 return folder.appendingPathComponent(name, isDirectory: true)
             }
             guard errno == EEXIST else { throw TidalTransferDisk.error(name) }

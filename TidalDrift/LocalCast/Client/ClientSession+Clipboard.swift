@@ -8,10 +8,48 @@ import Foundation
 
 extension ClientSession {
     @MainActor
+    func setDropStatus(_ message: String?, kind: ClipboardActionStatusKind = .error, progress: Double? = nil) {
+        dropStatusClearTask?.cancel()
+        dropStatusClearTask = nil
+        dropStatus = message
+        dropProgress = progress
+
+        guard let message, !message.isEmpty, kind != .inProgress else { return }
+        let delay = kind == .success ? dropStatusSuccessClearDelay : dropStatusErrorClearDelay
+        guard delay > 0 else {
+            dropStatus = nil
+            dropProgress = nil
+            return
+        }
+        let nanoseconds = UInt64(delay * 1_000_000_000)
+        dropStatusClearTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: nanoseconds)
+            } catch {
+                return
+            }
+            guard let self, self.dropStatus == message else { return }
+            self.dropStatus = nil
+            self.dropProgress = nil
+            self.dropStatusClearTask = nil
+        }
+    }
+
+    @MainActor
     func receiveDrop(from pasteboard: NSPasteboard, at point: ClipboardDropPoint? = nil) -> Bool {
-        let hasFiles = pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        let urls = pasteboard.clipboardFileURLs
+        let hasFiles = !urls.isEmpty
         if hasFiles && (!remoteSupportsTargetedDrops || point == nil) {
-            dropStatus = "Update both Macs to drop files at their remote destination."
+            setDropStatus("Update both Macs to drop files at their remote destination.", kind: .error)
+            return false
+        }
+        let hasDirectory = urls.contains { url in
+            (try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])).map {
+                $0.isDirectory == true && $0.isSymbolicLink != true
+            } == true
+        }
+        if hasDirectory && !remoteSupportsLargeBulkChunks {
+            setDropStatus("Update the host Mac to drop folders in LocalCast.", kind: .error)
             return false
         }
         guard canControl, remoteSupportsDrops,
@@ -20,12 +58,14 @@ extension ClientSession {
             alert.messageText = "LocalCast could not accept this drop"
             alert.informativeText =
                 "Both Macs need a version supporting LocalCast drops. Connect with a password and enable "
-                + "clipboard sync on both Macs. Drop regular files, text or images within the clipboard "
-                + "transfer limit; folders are not supported."
+                + "clipboard sync on both Macs. Drop regular files, folders, text, or images within the "
+                + "transfer limit (1 GiB / 512 items); symbolic links are not supported."
             alert.runModal()
             return false
         }
-        if !hasFiles { dropStatus = "Clipboard content offered — press Paste after it reaches the host." }
+        if !hasFiles {
+            setDropStatus("Clipboard content offered — press Paste after it reaches the host.", kind: .success)
+        }
         return true
     }
 
@@ -39,11 +79,11 @@ extension ClientSession {
             hasSessionKey: transport.sessionKey != nil,
             isAuthenticating: isAuthenticating, isRecovering: reauthInProgress
         ) else {
-            dropStatus = "Paste is unavailable while LocalCast reconnects."
+            setDropStatus("Paste is unavailable while LocalCast reconnects.", kind: .error)
             return
         }
         guard let board = NSPasteboard.general as NSPasteboard? else {
-            dropStatus = "The Mac clipboard is unavailable."
+            setDropStatus("The Mac clipboard is unavailable.", kind: .error)
             return
         }
         if Self.shouldPasteExistingRemoteClipboard(
@@ -51,25 +91,25 @@ extension ClientSession {
             currentChangeCount: board.changeCount,
             clipboardFromPeer: clipboardEngine?.isCurrentClipboardFromPeer == true
         ) {
-            // Cmd-C/X was forwarded to the host, but its copy may not have
-            // reached our polling clipboard channel yet. Preserve that copy.
             sendInput(.keyDown(keyCode: 9, modifiers: modifiers))
             sendInput(.keyUp(keyCode: 9, modifiers: modifiers))
             return
         }
         remoteCopyChangeCount = nil
         guard remoteSupportsPaste else {
-            dropStatus = "Update the host to support synchronized Paste in LocalCast."
+            setDropStatus("Update the host to support synchronized Paste in LocalCast.", kind: .error)
             return
         }
         guard remoteAccessibilityGranted != false else {
-            dropStatus = "Enable Accessibility for TidalDrift on the host to paste."
+            setDropStatus("Enable Accessibility for TidalDrift on the host to paste.", kind: .error)
             return
         }
         guard clipboardEngine?.sendPaste(modifiers: modifiers) == true else {
-            dropStatus =
+            setDropStatus(
                 "Paste was not sent. Enable Clipboard Sync and copy supported text, an image, or regular "
-                + "files; files and large copies require a password."
+                + "files; files and large copies require a password.",
+                kind: .error
+            )
             return
         }
     }
@@ -113,10 +153,12 @@ extension ClientSession {
 
         guard let engine = clipboardEngine ?? ClipboardSyncEngine() else { return }
         clipboardEngine = engine
-        engine.actionStatusChanged = { [weak self] message in
-            self?.dropStatus = message
+        engine.actionStatusChanged = { [weak self] message, kind in
+            self?.setDropStatus(message, kind: kind, progress: nil)
         }
-
+        engine.allowFolderDrops = { [weak self] in
+            self?.remoteSupportsLargeBulkChunks == true
+        }
         engine.sendUpdate = { [weak self] payload in
             self?.sendClipboardUpdate(payload)
         }
@@ -132,6 +174,19 @@ extension ClientSession {
             self.clipboardOutbound = nil
             self.clipboardOutboundLock.unlock()
             self.clipboardBulk.cancelActive()
+        }
+        engine.publishDropOutbound = { [weak self] outbound in
+            guard let self else { return }
+            self.clipboardOutboundLock.lock()
+            self.clipboardDropOutbound = outbound
+            self.clipboardOutboundLock.unlock()
+        }
+        engine.cancelDropOutbound = { [weak self] in
+            guard let self else { return }
+            self.clipboardOutboundLock.lock()
+            self.clipboardDropOutbound = nil
+            self.clipboardOutboundLock.unlock()
+            self.clipboardDropBulk.cancelActive()
         }
         engine.fetchEager = { [weak self] offer, kind, completion in
             guard let self, let host = self.resolvedHostAddress else {
@@ -160,7 +215,7 @@ extension ClientSession {
                 do {
                     let received = try await self.clipboardBulk.fetch(
                         offer: offer, expectedKind: .files, host: host, key: key,
-                        cacheDir: Self.clipboardCacheDirectory()
+                        cacheDir: ClipboardStagingCleanup.defaultRoot
                     )
                     guard case .files(let urls) = received else {
                         completion(.failure(ClipboardBulkError.manifestMismatch))
@@ -190,11 +245,16 @@ extension ClientSession {
 
     @MainActor
     func stopClipboardSyncOnMain() {
+        dropStatusClearTask?.cancel()
+        dropStatusClearTask = nil
+        dropProgress = nil
         clipboardEngine?.stop()
         remoteCopyChangeCount = nil
         clipboardBulk.cancelActive()
+        clipboardDropBulk.cancelActive()
         clipboardOutboundLock.lock()
         clipboardOutbound = nil
+        clipboardDropOutbound = nil
         recentFetchTokens.removeAll()
         clipboardOutboundLock.unlock()
     }
@@ -218,8 +278,8 @@ extension ClientSession {
         transport.send(packet: packet, to: endpoint)
     }
 
-    /// The host asked for our offered content (its user pasted, or it is
-    /// eagerly resolving an image/text offer). Triple-sent, so dedup by token.
+    /// The host asked for our offered content (its user pasted, dropped files,
+    /// or is eagerly resolving an image/text offer). Triple-sent, so dedup by token.
     func handleClipboardFetchRequest(token: Data) {
         guard ClipboardSyncPreferences.isEnabledSnapshot() else { return }
 
@@ -231,18 +291,45 @@ extension ClientSession {
             return
         }
         recentFetchTokens.append((token, now))
-        let outbound = clipboardOutbound
+        let dropMatch = clipboardDropOutbound.flatMap {
+            SessionCrypto.constantTimeEquals($0.token, token) ? $0 : nil
+        }
+        let clipboardMatch = clipboardOutbound.flatMap {
+            SessionCrypto.constantTimeEquals($0.token, token) ? $0 : nil
+        }
         clipboardOutboundLock.unlock()
 
-        guard let outbound, SessionCrypto.constantTimeEquals(outbound.token, token),
+        let isDrop = dropMatch != nil
+        guard let outbound = dropMatch ?? clipboardMatch,
               let host = resolvedHostAddress else { return }
         let key = transport.sessionKey.map(SessionCrypto.deriveClipboardKey)
-        Task { [weak self] in
-            guard let self else { return }
+        let maxChunk = remoteSupportsLargeBulkChunks ? ClipboardBulkFraming.chunkSize : ClipboardBulkFraming.legacyChunkSize
+        let client = isDrop ? clipboardDropBulk : clipboardBulk
+
+        let reportProgress: (@Sendable (Int64, Int64) -> Void)?
+        if isDrop {
+            let weakSession = WeakClientSessionBox(self)
+            reportProgress = { sent, total in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        weakSession.session?.reportDropProgress(sent: sent, total: total)
+                    }
+                }
+            }
+        } else {
+            reportProgress = nil
+        }
+
+        Task<Void, Never> {
             do {
-                try await self.clipboardBulk.push(
-                    content: outbound.content, manifest: outbound.manifest,
-                    token: token, host: host, key: key
+                try await client.push(
+                    content: outbound.content,
+                    manifest: outbound.manifest,
+                    token: token,
+                    host: host,
+                    key: key,
+                    maxChunkSize: maxChunk,
+                    progress: reportProgress
                 )
             } catch {
                 lcDebug("📋 ClientSession: clipboard push failed: \(error.localizedDescription)")
@@ -250,8 +337,22 @@ extension ClientSession {
         }
     }
 
-    private static func clipboardCacheDirectory() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("TidalDriftClipboard", isDirectory: true)
+    @MainActor
+    private func reportDropProgress(sent: Int64, total: Int64) {
+        guard total > 0 else { return }
+        let fraction = min(1.0, max(0.0, Double(sent) / Double(total)))
+        if sent >= total {
+            setDropStatus("Saving dropped files on host…", kind: .inProgress, progress: 1.0)
+        } else {
+            let pct = Int((fraction * 100).rounded())
+            let sentText = ByteCountFormatter.string(fromByteCount: sent, countStyle: .file)
+            let totalText = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            setDropStatus("Dropping files… \(pct)% (\(sentText) / \(totalText))", kind: .inProgress, progress: fraction)
+        }
     }
+}
+
+private final class WeakClientSessionBox: @unchecked Sendable {
+    weak var session: ClientSession?
+    init(_ session: ClientSession) { self.session = session }
 }

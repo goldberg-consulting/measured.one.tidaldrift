@@ -43,11 +43,13 @@ final class ClipboardBulkHost: @unchecked Sendable {
     private var allowedHost: String?
     private var busy = false
     private var activeConnection: NWConnection?
+    private var activeConnectionIsDrop = false
     private var listening = false
     private var rebindFailures = 0
 
     private var outbound: (token: Data, manifest: ClipboardBulkManifest, content: ClipboardBulkContent)?
     private var expectedPush: ExpectedPush?
+    private var expectedDropPush: ExpectedPush?
 
     /// Whether the listener is bound; false degrades the session to inline-only sync.
     var isListening: Bool {
@@ -85,16 +87,23 @@ final class ClipboardBulkHost: @unchecked Sendable {
         self.listener = nil
         let connection = activeConnection
         activeConnection = nil
+        activeConnectionIsDrop = false
         busy = false
         outbound = nil
         let push = expectedPush
         expectedPush = nil
+        let dropPush = expectedDropPush
+        expectedDropPush = nil
         lock.unlock()
         listener?.cancel()
         connection?.cancel()
         if let push {
             push.timeout.cancel()
             push.completion(.failure(ClipboardBulkError.cancelled))
+        }
+        if let dropPush {
+            dropPush.timeout.cancel()
+            dropPush.completion(.failure(ClipboardBulkError.cancelled))
         }
     }
 
@@ -105,10 +114,12 @@ final class ClipboardBulkHost: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Clear outbound clipboard offer and non-drop clipboard pushes without
+    /// disrupting an armed or in-flight targeted file drop.
     func clearOffer() {
         lock.lock()
         outbound = nil
-        let connection = activeConnection
+        let connection = activeConnectionIsDrop ? nil : activeConnection
         let push = expectedPush
         expectedPush = nil
         lock.unlock()
@@ -119,35 +130,46 @@ final class ClipboardBulkHost: @unchecked Sendable {
         }
     }
 
-    /// Arm the single expected-push slot. An unsolicited push (no armed slot,
-    /// or a token mismatch) is rejected, so a peer can never write content the
-    /// host did not just ask for.
+    /// Arm an expected-push slot. Targeted file drops (`isDrop: true`) live in
+    /// their own slot so normal host clipboard changes never cancel them.
     func expectPush(
         token: Data,
         kind: ClipboardContentKind,
         offer: ClipboardBulkOffer? = nil,
         cacheDir: URL?,
+        isDrop: Bool = false,
         timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout,
         completion: @escaping (Result<ClipboardBulkReceived, Error>) -> Void
     ) {
-        // The timer may fire after this slot was superseded or consumed; only
-        // expire the slot it was armed for.
         let id = UUID()
         let timeoutItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let expired = self.expectedPush?.id == id ? self.expectedPush : nil
-            if expired != nil { self.expectedPush = nil }
+            let expired: ExpectedPush?
+            if isDrop {
+                expired = self.expectedDropPush?.id == id ? self.expectedDropPush : nil
+                if expired != nil { self.expectedDropPush = nil }
+            } else {
+                expired = self.expectedPush?.id == id ? self.expectedPush : nil
+                if expired != nil { self.expectedPush = nil }
+            }
             self.lock.unlock()
             expired?.completion(.failure(ClipboardBulkError.timedOut))
         }
 
-        lock.lock()
-        let superseded = expectedPush
-        expectedPush = ExpectedPush(
+        let newPush = ExpectedPush(
             id: id, token: token, kind: kind, offer: offer, cacheDir: cacheDir,
             timeout: timeoutItem, completion: completion
         )
+        lock.lock()
+        let superseded: ExpectedPush?
+        if isDrop {
+            superseded = expectedDropPush
+            expectedDropPush = newPush
+        } else {
+            superseded = expectedPush
+            expectedPush = newPush
+        }
         lock.unlock()
 
         if let superseded {
@@ -163,7 +185,7 @@ final class ClipboardBulkHost: @unchecked Sendable {
         lock.unlock()
 
         do {
-            let params = NWParameters.tcp
+            let params = TransferTCPParameters.make()
             guard let route = MetalTrust.shared.current else { throw ClipboardBulkError.connectionFailed }
             guard let port = NWEndpoint.Port(rawValue: LocalCastConfiguration.clipboardPort) else {
                 throw ClipboardBulkError.connectionFailed
@@ -289,9 +311,9 @@ final class ClipboardBulkHost: @unchecked Sendable {
                 }
                 switch hello.op {
                 case .fetch:
-                    try await self.serveFetch(token: hello.token, over: stream)
+                    try await self.serveFetch(token: hello.token, maxChunkSize: hello.maxChunkSize, over: stream)
                 case .push:
-                    try await self.acceptPush(hello: hello, over: stream)
+                    try await self.acceptPush(hello: hello, connection: connection, over: stream)
                 }
             } catch {
                 self.logger.warning("📋 Clipboard bulk connection ended: \(error.localizedDescription)")
@@ -305,6 +327,7 @@ final class ClipboardBulkHost: @unchecked Sendable {
         lock.lock()
         if activeConnection === connection {
             activeConnection = nil
+            activeConnectionIsDrop = false
             busy = false
         }
         lock.unlock()
@@ -322,9 +345,20 @@ final class ClipboardBulkHost: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func takeExpectedPush(matching token: Data, kind: ClipboardContentKind?) -> ExpectedPush? {
+    private func takeExpectedPush(
+        matching token: Data,
+        kind: ClipboardContentKind?,
+        connection: NWConnection
+    ) -> ExpectedPush? {
         lock.lock()
         defer { lock.unlock() }
+        if let expected = expectedDropPush,
+           SessionCrypto.constantTimeEquals(expected.token, token),
+           kind == nil || expected.kind == kind {
+            expectedDropPush = nil
+            if activeConnection === connection { activeConnectionIsDrop = true }
+            return expected
+        }
         guard let expected = expectedPush,
               SessionCrypto.constantTimeEquals(expected.token, token),
               kind == nil || expected.kind == kind else { return nil }
@@ -332,13 +366,15 @@ final class ClipboardBulkHost: @unchecked Sendable {
         return expected
     }
 
-    private func serveFetch(token: Data, over stream: ClipboardBulkStream) async throws {
+    private func serveFetch(token: Data, maxChunkSize: Int?, over stream: ClipboardBulkStream) async throws {
         guard let offer = currentOffer(), SessionCrypto.constantTimeEquals(offer.token, token) else {
             throw ClipboardBulkError.tokenRejected
         }
 
+        let chunkSize = maxChunkSize.map { min(ClipboardBulkFraming.chunkSize, max(1, $0)) }
+            ?? ClipboardBulkFraming.legacyChunkSize
         try await stream.writeFrame(type: .helloAck, body: try JSONEncoder().encode(offer.manifest))
-        try await ClipboardBulkTransfer.send(offer.content, over: stream)
+        try await ClipboardBulkTransfer.send(offer.content, over: stream, chunkSize: chunkSize)
 
         // Image and text offers are one-shot; file offers stay valid so a
         // promise can be pasted more than once.
@@ -348,9 +384,9 @@ final class ClipboardBulkHost: @unchecked Sendable {
         logger.info("📋 Served clipboard fetch (\(offer.manifest.totalBytes) bytes, kind \(offer.manifest.kind.rawValue))")
     }
 
-    private func acceptPush(hello: ClipboardBulkHello, over stream: ClipboardBulkStream) async throws {
+    private func acceptPush(hello: ClipboardBulkHello, connection: NWConnection, over stream: ClipboardBulkStream) async throws {
         guard let manifest = hello.manifest,
-              let expected = takeExpectedPush(matching: hello.token, kind: manifest.kind) else {
+              let expected = takeExpectedPush(matching: hello.token, kind: manifest.kind, connection: connection) else {
             throw ClipboardBulkError.tokenRejected
         }
         expected.timeout.cancel()
@@ -400,7 +436,12 @@ final class ClipboardBulkClient: @unchecked Sendable {
         let stream = try await open(host: host, key: key)
         defer { finish(stream) }
 
-        let hello = ClipboardBulkHello(op: .fetch, token: offer.token, manifest: nil)
+        let hello = ClipboardBulkHello(
+            op: .fetch,
+            token: offer.token,
+            manifest: nil,
+            maxChunkSize: ClipboardBulkFraming.chunkSize
+        )
         try await stream.writeFrame(type: .hello, body: try JSONEncoder().encode(hello))
 
         guard let frame = try await stream.readFrame(), frame.type == .helloAck,
@@ -419,14 +460,21 @@ final class ClipboardBulkClient: @unchecked Sendable {
         manifest: ClipboardBulkManifest,
         token: Data,
         host: String,
-        key: SymmetricKey?
+        key: SymmetricKey?,
+        maxChunkSize: Int = ClipboardBulkFraming.chunkSize,
+        progress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws {
         let stream = try await open(host: host, key: key)
         defer { finish(stream) }
 
-        let hello = ClipboardBulkHello(op: .push, token: token, manifest: manifest)
+        let hello = ClipboardBulkHello(
+            op: .push,
+            token: token,
+            manifest: manifest,
+            maxChunkSize: ClipboardBulkFraming.chunkSize
+        )
         try await stream.writeFrame(type: .hello, body: try JSONEncoder().encode(hello))
-        try await ClipboardBulkTransfer.send(content, over: stream)
+        try await ClipboardBulkTransfer.send(content, over: stream, chunkSize: maxChunkSize, progress: progress)
 
         guard let frame = try await stream.readFrame(), frame.type == .done else {
             throw ClipboardBulkError.badFrame
@@ -441,7 +489,7 @@ final class ClipboardBulkClient: @unchecked Sendable {
         }
         try Task.checkCancellation()
         guard let route = MetalTrust.shared.current, route.allows(host) else { throw ClipboardBulkError.connectionFailed }
-        let params = NWParameters.tcp
+        let params = TransferTCPParameters.make()
         route.bind(params, listener: false)
         let connection = NWConnection(
             host: NWEndpoint.Host(host),

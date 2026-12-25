@@ -23,12 +23,13 @@ enum HostAccess {
 
     static let viewOnlyFlag: UInt8 = 0x10
     static let requiresPasswordFlag: UInt8 = 0x20
+    static let largeBulkChunksFlag: UInt8 = 0x40
 
     func capabilities(accessibility: Bool) -> UInt8 {
         switch self {
         case .pairing: return Self.requiresPasswordFlag
         case .viewOnly: return Self.viewOnlyFlag
-        case .authenticated: return (accessibility ? 0x01 : 0) | 0x02 | 0x04 | 0x08
+        case .authenticated: return (accessibility ? 0x01 : 0) | 0x02 | 0x04 | 0x08 | Self.largeBulkChunksFlag
         }
     }
 

@@ -29,6 +29,8 @@ struct ClipboardBulkHello: Codable {
     let op: Operation
     let token: Data
     let manifest: ClipboardBulkManifest?
+    /// Optional receiver chunk-size capability (bytes) advertised on fetch.
+    var maxChunkSize: Int?
 }
 
 struct ClipboardBulkManifest: Codable {
@@ -37,9 +39,31 @@ struct ClipboardBulkManifest: Codable {
     let totalBytes: Int64
     let files: [ClipboardFileStub]?
 
+    /// Canonical SHA-256 binding file/folder names, relative paths, directory
+    /// flags, sizes, and ordering for manifests delivered over TCP.
+    static func filesDigest(_ stubs: [ClipboardFileStub]) -> Data {
+        var hasher = SHA256()
+        hasher.update(data: Data("manifest-v2".utf8))
+        for stub in stubs {
+            let entry = "\(stub.relativePath ?? stub.name)\u{0}\(stub.isDirectory == true ? "D" : "F")\u{0}\(stub.size)\n"
+            hasher.update(data: Data(entry.utf8))
+        }
+        return Data(hasher.finalize())
+    }
+
     /// Ensure received bytes are attributed to exactly the offered files.
     func matches(_ offer: ClipboardBulkOffer, kind expectedKind: ClipboardContentKind) -> Bool {
-        kind == expectedKind && totalBytes == offer.totalBytes && files == offer.files
+        guard kind == expectedKind, totalBytes == offer.totalBytes else { return false }
+        if offer.files != nil {
+            return files == offer.files
+        }
+        if let expectedDigest = offer.manifestDigest, let expectedCount = offer.entryCount, let files {
+            return files.count == expectedCount
+                && expectedCount > 0
+                && expectedCount <= LocalCastConfiguration.clipboardMaxFiles
+                && SessionCrypto.constantTimeEquals(Self.filesDigest(files), expectedDigest)
+        }
+        return files == nil
     }
 }
 
@@ -111,15 +135,16 @@ enum ClipboardBulkError: Error, LocalizedError {
 }
 
 enum ClipboardBulkFraming {
-    /// Plaintext bytes per chunk frame (before the sequence prefix).
-    static let chunkSize = 256 * 1024
+    /// Legacy chunk size used when talking to older peers that cap frames at 320 KiB.
+    static let legacyChunkSize = 256 * 1024
 
-    /// Hard cap on an incoming frame length: chunk + sequence prefix + type
-    /// tag + seal overhead (flag, 12-byte nonce, 16-byte tag), with margin for
-    /// JSON frames carrying a 64-file manifest. Anything larger aborts the
-    /// connection before allocation, so a hostile length field cannot balloon
-    /// memory.
-    static let maxFrameLength = chunkSize + 64 * 1024
+    /// Plaintext bytes per chunk frame (before the sequence prefix): 1 MiB for 10 GbE.
+    static let chunkSize = 1024 * 1024
+
+    /// Hard cap on an incoming frame length: 1 MiB chunk + sequence prefix + type
+    /// tag + seal overhead (flag, 12-byte nonce, 16-byte tag), with 256 KiB margin
+    /// for JSON frames carrying up to a 512-entry file/folder manifest.
+    static let maxFrameLength = chunkSize + 256 * 1024
 
     /// Seal a frame body. Keyed sessions must encrypt; keyless sessions wrap
     /// plaintext.
@@ -142,17 +167,50 @@ enum ClipboardBulkFraming {
         return SessionCrypto.unwrapPlaintext(sealed)
     }
 
+    /// Seal an already-assembled `[type][body]` plaintext buffer directly into
+    /// a length-prefixed wire frame with a single output allocation.
+    static func sealPrefixedFrame(_ plaintext: Data, key: SymmetricKey?) -> Data? {
+        guard plaintext.count <= maxFrameLength - 29 else { return nil }
+        if let key {
+            guard let box = try? AES.GCM.seal(plaintext, using: key) else { return nil }
+            let sealedCount = 1 + 12 + box.ciphertext.count + box.tag.count
+            var frame = Data(capacity: 4 + sealedCount)
+            var length = UInt32(sealedCount).bigEndian
+            withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
+            frame.append(SessionCrypto.encryptedFlag)
+            box.nonce.withUnsafeBytes { frame.append(contentsOf: $0) }
+            frame.append(box.ciphertext)
+            frame.append(box.tag)
+            return frame
+        }
+        let sealedCount = 1 + plaintext.count
+        var frame = Data(capacity: 4 + sealedCount)
+        var length = UInt32(sealedCount).bigEndian
+        withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
+        frame.append(SessionCrypto.plaintextFlag)
+        frame.append(plaintext)
+        return frame
+    }
+
     /// Build one length-prefixed wire frame: type tag + body, sealed.
     static func encodeFrame(type: ClipboardBulkFrameType, body: Data, key: SymmetricKey?) -> Data? {
         guard body.count <= maxFrameLength - 30 else { return nil }
-        var plaintext = Data([type.rawValue])
+        var plaintext = Data(capacity: 1 + body.count)
+        plaintext.append(type.rawValue)
         plaintext.append(body)
-        guard let sealed = seal(plaintext, key: key) else { return nil }
-        var frame = Data(capacity: 4 + sealed.count)
-        var length = UInt32(sealed.count).bigEndian
-        withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
-        frame.append(sealed)
-        return frame
+        return sealPrefixedFrame(plaintext, key: key)
+    }
+
+    /// Build one length-prefixed chunk frame directly from a content slice,
+    /// avoiding intermediate chunk-body and sealed-buffer copies.
+    static func encodeChunkFrame(sequence: UInt32, content: Data, key: SymmetricKey?) -> Data? {
+        guard content.count <= chunkSize else { return nil }
+        var plaintext = Data(capacity: 5 + content.count)
+        plaintext.append(ClipboardBulkFrameType.chunk.rawValue)
+        var seq = sequence.bigEndian
+        withUnsafeBytes(of: &seq) { plaintext.append(contentsOf: $0) }
+        plaintext.append(content)
+        return sealPrefixedFrame(plaintext, key: key)
     }
 
     /// Parse an unsealed frame into its type tag and body.

@@ -26,7 +26,12 @@ class ClientSession: ObservableObject {
     @Published var remoteSupportsDrops = false
     @Published var remoteSupportsPaste = false
     @Published var remoteSupportsTargetedDrops = false
+    @Published var remoteSupportsLargeBulkChunks = false
     @Published var dropStatus: String?
+    @Published var dropProgress: Double?
+    var dropStatusSuccessClearDelay: TimeInterval = 4.0
+    var dropStatusErrorClearDelay: TimeInterval = 6.0
+    var dropStatusClearTask: Task<Void, Never>?
     private let logger = Logger(subsystem: "com.tidaldrift", category: "ClientSession")
 
     let transport: UDPTransport
@@ -233,6 +238,7 @@ class ClientSession: ObservableObject {
     var clipboardEngine: ClipboardSyncEngine?
     var remoteCopyChangeCount: Int?
     let clipboardBulk = ClipboardBulkClient()
+    let clipboardDropBulk = ClipboardBulkClient()
     /// The host resolves this address for the UDP session; the bulk channel
     /// connects to the same address on the clipboard port.
     var resolvedHostAddress: String?
@@ -240,6 +246,7 @@ class ClientSession: ObservableObject {
     /// Written on the main actor, read on the transport queue.
     let clipboardOutboundLock = NSLock()
     var clipboardOutbound: ClipboardSyncEngine.OutboundBulk?
+    var clipboardDropOutbound: ClipboardSyncEngine.OutboundBulk?
     /// Dedup for the triple-sent fetch request. Time-windowed, not a permanent
     /// set: file tokens are multi-use (a promise can be pasted again after a
     /// failed or repeated paste), so only copies arriving close together may
@@ -1695,6 +1702,7 @@ extension ClientSession: UDPTransportDelegate {
         remoteSupportsDrops = authenticated && (capabilities ?? 0) & 0x02 != 0
         remoteSupportsPaste = authenticated && (capabilities ?? 0) & 0x04 != 0
         remoteSupportsTargetedDrops = authenticated && (capabilities ?? 0) & 0x08 != 0
+        remoteSupportsLargeBulkChunks = authenticated && (capabilities ?? 0) & HostAccess.largeBulkChunksFlag != 0
         if paused, capturePauseMessage == nil {
             pauseForHostCapture()
             return

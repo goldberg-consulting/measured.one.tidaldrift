@@ -32,6 +32,12 @@ final class ClipboardFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegat
         super.init()
     }
 
+    deinit {
+        if let urls = staged {
+            ClipboardStagingCleanup.removeStagingDirectory(for: urls)
+        }
+    }
+
     /// One provider per offered file; the provider's userInfo carries its
     /// index into the offer.
     func makeProviders() -> [NSFilePromiseProvider] {
@@ -56,8 +62,8 @@ final class ClipboardFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegat
         lock.unlock()
 
         for waiter in pending { waiter(.failure(ClipboardBulkError.cancelled)) }
-        if let first = stagedURLs?.first {
-            try? FileManager.default.removeItem(at: first.deletingLastPathComponent())
+        if let stagedURLs {
+            ClipboardStagingCleanup.removeStagingDirectory(for: stagedURLs)
         }
     }
 
@@ -106,8 +112,8 @@ final class ClipboardFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegat
     /// A transfer can finish after its promise was invalidated or released.
     /// Dispose of those late results just as we dispose of cached results.
     private static func removeStaging(from result: Result<[URL], Error>) {
-        if case .success(let urls) = result, let first = urls.first {
-            try? FileManager.default.removeItem(at: first.deletingLastPathComponent())
+        if case .success(let urls) = result {
+            ClipboardStagingCleanup.removeStagingDirectory(for: urls)
         }
     }
 

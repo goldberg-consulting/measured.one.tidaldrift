@@ -83,7 +83,7 @@ class TidalDropService: ObservableObject {
     
     func startListening() {
         do {
-            let params = NWParameters.tcp
+            let params = TidalTransferChannel.tcpParameters()
             listener = try NWListener(using: params, on: 5902)
             
             // Advertise the service via Bonjour so other TidalDrift instances can find it

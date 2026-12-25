@@ -744,9 +744,20 @@ struct LocalCastContentView: View {
                         .foregroundStyle(.yellow).allowsHitTesting(false)
                 }
                 if let status = session.dropStatus {
-                    Text(status).font(.caption).padding(6)
-                        .background(.black.opacity(0.8)).foregroundStyle(.white)
-                        .allowsHitTesting(false)
+                    VStack(spacing: 4) {
+                        Text(status)
+                            .font(.caption)
+                        if let progress = session.dropProgress {
+                            ProgressView(value: min(max(progress, 0), 1))
+                                .progressViewStyle(.linear)
+                                .frame(width: 220)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white)
+                    .allowsHitTesting(false)
                 }
                 bottomStatusBar
             }

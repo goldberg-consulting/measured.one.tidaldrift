@@ -180,49 +180,73 @@ enum TidalTransferBatch {
         return Tree(paths: paths, total: total)
     }
 
-    /// Pack across file boundaries. A directory of small files therefore needs
-    /// one write per MiB, not one networking operation per file.
+    /// Pack across file boundaries on a dedicated I/O queue with bounded
+    /// read-ahead so blocking POSIX reads never stall Swift's cooperative pool
+    /// and overlap with encryption and TCP transmission.
     static func send(_ plan: Plan, write: (Data) async throws -> Void, progress: (Int64) -> Void = { _ in }) async throws {
-        var buffer = Data(), sent: Int64 = 0
-        buffer.reserveCapacity(chunkBytes)
-        for (index, entry) in plan.entries.enumerated() where !entry.directory {
+        try Task.checkCancellation()
+        let channel = DiskProducerAsyncConsumer(capacity: 4)
+        let ioQueue = DispatchQueue(label: "com.tidaldrift.transfer.disk.read", qos: .userInitiated)
+        ioQueue.async {
+            produceChunks(for: plan, into: channel)
+        }
+        defer { channel.cancel() }
+
+        var sent: Int64 = 0
+        while let chunk = try await channel.next() {
             try Task.checkCancellation()
-            let source = plan.sources[index]
-            let fd = open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
-            guard fd >= 0 else { throw TidalTransferDisk.error(entry.name) }
-            defer { close(fd) }
-            var info = stat()
-            let changed = Failure("“\(entry.name)” changed during the transfer. Try again when it has finished saving.")
-            guard fstat(fd, &info) == 0, source.matches(info, entry: entry) else { throw changed }
-            var remaining = entry.bytes
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let count = min(chunkBytes - buffer.count, Int(remaining))
-                let start = buffer.count
-                buffer.count += count
-                let copied = buffer.withUnsafeMutableBytes { bytes -> Int in
-                    guard let base = bytes.baseAddress else { return 0 }
-                    return Darwin.read(fd, base.advanced(by: start), count)
-                }
-                if copied < 0 {
-                    buffer.count = start
-                    if errno == EINTR { continue }
-                    throw TidalTransferDisk.error(entry.name)
-                }
-                guard copied > 0 else { throw changed }
-                buffer.count = start + copied
-                remaining -= Int64(copied)
-                if buffer.count == chunkBytes {
-                    try await write(buffer)
-                    sent += Int64(buffer.count)
-                    progress(sent)
-                    buffer.removeAll(keepingCapacity: true)
-                }
-            }
-            guard fstat(fd, &info) == 0, source.matches(info, entry: entry) else { throw changed }
+            try await write(chunk)
+            sent += Int64(chunk.count)
+            progress(sent)
         }
         try Task.checkCancellation()
-        if !buffer.isEmpty { try await write(buffer); sent += Int64(buffer.count) }
-        progress(sent)
+        if sent == 0 { progress(0) }
+    }
+
+    private static func produceChunks(for plan: Plan, into channel: DiskProducerAsyncConsumer) {
+        var buffer = Data()
+        buffer.reserveCapacity(chunkBytes)
+        do {
+            for (index, entry) in plan.entries.enumerated() where !entry.directory {
+                let source = plan.sources[index]
+                let fd = open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+                guard fd >= 0 else { throw TidalTransferDisk.error(entry.name) }
+                defer { close(fd) }
+                _ = fcntl(fd, F_RDAHEAD, 1)
+                var info = stat()
+                let changed = Failure("“\(entry.name)” changed during the transfer. Try again when it has finished saving.")
+                guard fstat(fd, &info) == 0, source.matches(info, entry: entry) else { throw changed }
+                var remaining = entry.bytes
+                while remaining > 0 {
+                    let count = min(chunkBytes - buffer.count, Int(remaining))
+                    let start = buffer.count
+                    buffer.count += count
+                    let copied = buffer.withUnsafeMutableBytes { bytes -> Int in
+                        guard let base = bytes.baseAddress else { return 0 }
+                        return Darwin.read(fd, base.advanced(by: start), count)
+                    }
+                    if copied < 0 {
+                        buffer.count = start
+                        if errno == EINTR { continue }
+                        throw TidalTransferDisk.error(entry.name)
+                    }
+                    guard copied > 0 else { throw changed }
+                    buffer.count = start + copied
+                    remaining -= Int64(copied)
+                    if buffer.count == chunkBytes {
+                        guard channel.push(buffer) else { return }
+                        buffer = Data()
+                        buffer.reserveCapacity(chunkBytes)
+                    }
+                }
+                guard fstat(fd, &info) == 0, source.matches(info, entry: entry) else { throw changed }
+            }
+            if !buffer.isEmpty {
+                _ = channel.push(buffer)
+            }
+            channel.finish()
+        } catch {
+            channel.finish(error: error)
+        }
     }
 }
