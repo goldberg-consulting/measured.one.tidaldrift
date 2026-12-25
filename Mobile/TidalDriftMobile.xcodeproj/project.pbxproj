@@ -15,6 +15,7 @@
 		2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */; };
 		215E1577E4C290AD8955EFB5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2941121A2C72A9C42CF5F490 /* Assets.xcassets */; };
 		42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */; };
+		4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */; };
 		5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87953152BBA0784829294A08 /* LocalCastAccess.swift */; };
 		5CD36745749451EA456667A3 /* NetworkTuning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B503301C210A2D643E4809C /* NetworkTuning.swift */; };
 		5D6B74B6B216D182B1CBFBA1 /* BroadcastTicket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B625521525B811D6A80ADB75 /* BroadcastTicket.swift */; };
@@ -73,6 +74,7 @@
 		4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareScreen.swift; sourceTree = "<group>"; };
 		4F6347CF2352DD7C6366F125 /* Screen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screen.swift; sourceTree = "<group>"; };
 		52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
+		56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoColorProfile.swift; sourceTree = "<group>"; };
 		695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaReorderBuffer.swift; sourceTree = "<group>"; };
 		6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSendScheduler.swift; sourceTree = "<group>"; };
 		7B10316907417672EF6C39C1 /* TidalDrift.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TidalDrift.swift; sourceTree = "<group>"; };
@@ -170,6 +172,7 @@
 			isa = PBXGroup;
 			children = (
 				7B503301C210A2D643E4809C /* NetworkTuning.swift */,
+				56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */,
 			);
 			name = Core;
 			path = ../TidalDrift/LocalCast/Core;
@@ -306,6 +309,7 @@
 				1E4762477C7F56FBD60B54C4 /* TidalDrift.swift in Sources */,
 				610D15BBFA51C23FA8CE0F56 /* UDPTransport.swift in Sources */,
 				89CB99AAF814DDE982877C7B /* VideoAccessUnit.swift in Sources */,
+				4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */,
 				037547F6422A9294ED93719C /* VideoDecoder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

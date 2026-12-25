@@ -28,6 +28,7 @@ targets:
       - path: Sources
       - path: Assets.xcassets
       - path: ../TidalDrift/LocalCast/Core/NetworkTuning.swift
+      - path: ../TidalDrift/LocalCast/Core/VideoColorProfile.swift
       - path: ../TidalDrift/LocalCast/Security/LocalCastAccess.swift
       - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
       - path: ../TidalDrift/LocalCast/Transport/PacketProtocol.swift
