@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="TidalDrift/PressKit/Screenshots/TidalDrift-Icon-256.png" alt="TidalDrift logo" width="128">
+<img src="TidalDrift/PressKit/Screenshots/TidalDrift-Icon-256.png" alt="TidalDrift logo" width="128" height="128">
 
 # TidalDrift
 
@@ -18,11 +18,11 @@
 
 ---
 
-TidalDrift brings every computer on your local network into a single macOS menu bar popover. Stream a Mac desktop or single app window over native Metal, mirror an iPhone or iPad screen to your Mac, open VNC, SMB, or SSH sessions in one click, or send encrypted file batches across your LAN—built in Swift and SwiftUI on Apple frameworks with zero third-party Swift package dependencies.
+TidalDrift brings every computer on your local network into a single macOS menu bar popover. Stream a Mac desktop or single app window at up to 120 Hz over native Metal, mirror an iPhone or iPad screen to your Mac, open VNC, SMB, or SSH sessions in one click, or send encrypted file batches across your LAN—built in Swift and SwiftUI on Apple frameworks with zero third-party Swift package dependencies.
 
 ## Install
 
-Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
+Current release: **[v1.12.2](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.12.2)** · Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 
 ### Homebrew (recommended)
 
@@ -30,7 +30,7 @@ Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 brew install --cask goldberg-consulting/tap/tidaldrift
 ```
 
-Upgrade to the latest release:
+Upgrade to the latest release (`v1.12.2`):
 
 ```bash
 brew update && brew upgrade --cask tidaldrift
@@ -40,7 +40,7 @@ If Homebrew prompts for tap trust, run `brew trust --cask goldberg-consulting/ta
 
 ### Direct Download
 
-Download the latest signed DMG (and optional Linux `.deb` companion) from [GitHub Releases](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest), drag **TidalDrift** to **Applications**, and click the wave icon in your menu bar.
+Download the latest signed DMG (and optional `tidaldrift-pi` Linux `.deb` companion) from [GitHub Releases](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest), drag **TidalDrift** to **Applications**, and click the wave icon in your menu bar.
 
 ---
 
@@ -50,17 +50,19 @@ Download the latest signed DMG (and optional Linux `.deb` companion) from [GitHu
 
 TidalDrift's native streaming engine—labeled **Metal Streaming** in the app—delivers ultra-low-latency Mac-to-Mac and Mac-to-iOS streaming over a direct Apple pipeline: `ScreenCaptureKit` → hardware `VideoToolbox` → UDP → `VideoToolbox` → `Metal`.
 
-- **Hardware Codecs & Color Pipeline:** H.264 and HEVC (8-bit, negotiated 10-bit `Main10`, and 10-bit 4:2:2 `Main42210`), Display P3 wide color, and opt-in macOS 15 HDR10/EDR capture and presentation.
-- **Sharpness & HiDPI Scaling:** Ratio-aware Metal resampling (1:1 native, Lanczos, and Catmull-Rom with Contrast-Adaptive Sharpening), viewer-matched HiDPI `CGVirtualDisplay` up to 120 Hz, and progressive multi-wave lossless text refinement after motion.
-- **Adaptive, High-Throughput Transport:** Path-MTU jumbo frame probing (up to 8900 B payloads on 2.5GbE/10GbE LANs), 4-block interleaved burst-resilient FEC, and a recoverable adaptive bitrate capacity ladder.
-- **Encrypted & Network-Aware:** Password-authenticated AES-256-GCM encryption for media, input, and clipboard, gated by **Trusted Networks** with gateway fingerprinting and UniFi/WiFiman VPN subnet support.
-- **Full Desktop or Per-App Streaming:** Share an entire display, a single app, or an individual window with remote keyboard and mouse control, bidirectional **Clipboard Sync**, and direct drag-and-drop file delivery into open remote Finder folders.
+- **120 Hz Metal Display-Link Renderer & Pipelined Decode:** Dedicated render thread driven by `CAMetalDisplayLink` on macOS 14+ (`CVDisplayLink` fallback on macOS 13) with a double-buffered swapchain, display-harmonic capture rates (30 / 60 / 120 Hz), bounded asynchronous pipelined `VideoToolbox` decoding, and zero-copy flat fragment reassembly.
+- **Zero-Copy 10-bit HEVC Low Latency & Color:** Auto-negotiated zero-copy 10-bit HEVC (`Main10`) with hardware low-latency rate control and speed-prioritized encoding, optional 10-bit 4:2:2 (`Main42210`) and H.264, Display P3 wide color, and opt-in macOS 15 HDR10/EDR capture and presentation.
+- **Sharpness & HiDPI Scaling:** Ratio-aware Metal resampling (1:1 native, precomputed Lanczos-2, and fast 5-tap bilinear Catmull-Rom with Contrast-Adaptive Sharpening), viewer-matched HiDPI `CGVirtualDisplay` up to 120 Hz (with 60 Hz fallback), and progressive multi-wave lossless text refinement after motion.
+- **10 GbE Transport & Adaptive FEC Bypass:** Path-MTU jumbo frame probing (up to 8900 B payloads on 2.5 GbE/10 GbE LANs), automatic GF(256) FEC bypass on clean Fast LAN links with loss-triggered re-arm (plus 4-block interleaved burst-resilient FEC on Wi-Fi), RTT-adaptive reorder timeouts (down to 4 ms on 10 GbE), and a recoverable adaptive bitrate capacity ladder.
+- **500 Hz Input, Native Scroll Physics & Remote Cursors:** 500 Hz (`2 ms`) client-side input coalescing with smooth token-bucket pacing and unstarved discrete clicks/keys, native macOS trackpad scroll `phase` and `momentumPhase` forwarding, and host-to-client `NSCursor` shape sync (32-entry LRU cache, 5-byte cache hits) while keeping local pointer movement at 0 ms latency.
+- **Encrypted, Resilient & Flexible Sharing:** Password-authenticated AES-256-GCM encryption for media, input, and clipboard gated by **Trusted Networks** (gateway fingerprinting and UniFi/WiFiman VPN subnet support), bounded mid-stream settings updates and clean host reconnects, full-desktop or per-app/per-window streaming, bidirectional **Clipboard Sync**, and direct drag-and-drop file delivery into open remote Finder folders.
 
 ### Instant Menu Bar Discovery & Sharing
 
-- **Nearby Devices Above the Fold:** Discover Macs, Linux hosts, and NAS shares immediately from the menu bar with one-click connect, device pinning, search by name/IP/service, and Add by IP.
-- **Multi-Homed Discovery:** Combines Bonjour browsing across active interfaces with active IPv4 subnet and ARP table scanning.
-- **Native macOS Connections:** Launch macOS Screen Sharing (VNC), Finder file sharing (SMB), and Terminal (SSH) with remembered per-device usernames stored in Keychain.
+- **Expandable Nearby Devices List:** Discover Macs, Linux hosts, and NAS shares immediately from the menu bar with a compact preview that expands into a scrollable full list (`Expand` / `Show all`), live count badge, one-click connect, device pinning, search by name/IP/service, and Add by IP.
+- **Built-In Keep Mac Awake:** Toggle **Keep Mac Awake** directly from the menu bar or **Settings → General** to hold macOS IOKit power assertions that prevent idle system sleep (with an optional toggle to also prevent display sleep) so Macs stay reachable for remote connections.
+- **Guided Setup Wizard & Permissions:** First-launch setup wizard and **Settings → Permissions** diagnostics stay at normal window level so macOS **Grant** prompts and System Settings open cleanly in front, automatically refreshing permission status when returning to TidalDrift.
+- **Multi-Homed Discovery & Native Connections:** Combines Bonjour browsing across active interfaces with active IPv4 subnet and ARP table scanning, launching macOS Screen Sharing (VNC), Finder file sharing (SMB), and Terminal (SSH) with remembered per-device usernames stored in Keychain.
 - **Wake-on-LAN & LAN Speed Test:** Wake sleeping hosts via magic packets or Bonjour sleep-proxy wake, and measure TCP throughput plus paced UDP loss and jitter using the built-in peer-restricted `iperf3` speed test.
 
 ### Tidal Transfer
