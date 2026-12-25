@@ -1,6 +1,7 @@
 import SwiftUI
 import MetalKit
 import Combine
+import VideoToolbox
 
 private final class LocalCastDropView<Content: View>: NSHostingView<Content> {
     var acceptsDrop: ((NSDraggingInfo) -> Bool)?
@@ -81,7 +82,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         // Set up Metal view
         let mtkView = MTKView()
         mtkView.device = MTLCreateSystemDefaultDevice()
-        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.colorPixelFormat = .bgr10a2Unorm
         mtkView.framebufferOnly = true
         
         var openPanel: (() -> Void)?
@@ -127,6 +128,9 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         }
         session.renderer = renderer
         session.delegate = self
+        session.displayProfileProvider = { [weak self] in
+            self?.currentDisplayProfile()
+        }
         
         lcDebug("🎮 LocalCastViewerWindowController: Calling setupInputCapture()...")
         
@@ -146,6 +150,22 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         // Handle disconnect if needed
     }
     
+    /// Size a new viewer window in logical points so incoming physical pixels
+    /// open at 1:1 on Retina displays whenever they fit inside the screen.
+    static func initialWindowSize(remotePixels: CGSize, backingScaleFactor: CGFloat, visibleFrame: CGRect) -> CGSize {
+        guard remotePixels.width > 0, remotePixels.height > 0 else { return CGSize(width: 1280, height: 720) }
+        let density = max(1, backingScaleFactor)
+        let logicalWidth = remotePixels.width / density
+        let logicalHeight = remotePixels.height / density
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else {
+            return CGSize(width: logicalWidth, height: logicalHeight)
+        }
+        let maxWidth = visibleFrame.width * 0.85
+        let maxHeight = visibleFrame.height * 0.85
+        let scale = min(maxWidth / logicalWidth, maxHeight / logicalHeight, 1.0)
+        return CGSize(width: (logicalWidth * scale).rounded(), height: (logicalHeight * scale).rounded())
+    }
+
     func clientSession(_ session: ClientSession, didUpdateResolution size: CGSize) {
         DispatchQueue.main.async {
             guard let window = self.window else { return }
@@ -160,20 +180,13 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
             // host, and get resized again by the resulting resolution change.
             if !self.hasSizedToRemote {
                 self.hasSizedToRemote = true
-                let screenFrame = NSScreen.main?.visibleFrame ?? .zero
-                let maxWidth = screenFrame.width * 0.8
-                let maxHeight = screenFrame.height * 0.8
-                
-                let scale = min(maxWidth / size.width, maxHeight / size.height, 1.0)
-                let newWidth = size.width * scale
-                let newHeight = size.height * scale
-                
-                let newFrame = NSRect(
-                    x: window.frame.origin.x,
-                    y: window.frame.origin.y,
-                    width: newWidth,
-                    height: newHeight
+                let screen = window.screen ?? NSScreen.main
+                let targetSize = Self.initialWindowSize(
+                    remotePixels: size,
+                    backingScaleFactor: screen?.backingScaleFactor ?? 1.0,
+                    visibleFrame: screen?.visibleFrame ?? .zero
                 )
+                let newFrame = NSRect(origin: window.frame.origin, size: targetSize)
                 window.setFrame(newFrame, display: true, animate: true)
             }
         }
@@ -509,10 +522,30 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
         clientSession.requestKeyFrame()
     }
 
+    /// Snapshot the screen backing pixels, density, refresh rate, and hardware
+    /// decode capabilities for the display currently hosting the viewer window.
+    private func currentDisplayProfile() -> ViewerDisplayProfile? {
+        guard let screen = window?.screen ?? NSScreen.main else { return nil }
+        let scale = max(1.0, screen.backingScaleFactor)
+        let pixelWidth = Int((screen.frame.width * scale).rounded()) & ~1
+        let pixelHeight = Int((screen.frame.height * scale).rounded()) & ~1
+        let hz = max(30, min(120, screen.maximumFramesPerSecond))
+        let caps = VideoColorCapabilities.current
+        return ViewerDisplayProfile(
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            scaleFactor: Double(scale),
+            maxRefreshRate: hz,
+            supportsHEVCMain10: caps.decodeMain10,
+            supportsHEVCMain42210: caps.decodeMain42210
+        ).sanitized
+    }
+
     /// Moving between displays changes the refresh rate the jitter buffer paces
-    /// against.
+    /// against and may change the backing pixel geometry for virtual-display matching.
     func windowDidChangeScreen(_ notification: Notification) {
         clientSession.renderer?.refreshDisplayLink()
+        clientSession.sendCurrentDisplayProfile()
         syncRenderPause()
     }
 }

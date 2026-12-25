@@ -79,6 +79,9 @@ class ClientSession: ObservableObject {
     var canControl: Bool { authenticated && isConnected && remoteAccessibilityGranted != false }
     var onAuthenticationFailed: (() -> Void)?
     var onAuthenticated: (() -> Void)?
+    /// Supplies the viewer's current backing-pixel screen geometry and decode
+    /// capabilities to send after authentication and on display moves.
+    var displayProfileProvider: (() -> ViewerDisplayProfile?)?
     private var rejectedHostNonces: [Data] = []
     private let pairingQueue = DispatchQueue(label: "com.tidaldrift.localcast.pairing", qos: .userInitiated)
 
@@ -715,6 +718,7 @@ class ClientSession: ObservableObject {
         connectionPhase = .waitingForVideo
         connectionStatus = connectionPhase.rawValue
         sendMediaFeedback()
+        sendCurrentDisplayProfile()
         onAuthenticated?()
 
         // Start the normal post-auth flow
@@ -773,6 +777,7 @@ class ClientSession: ObservableObject {
         password = nil
         onAuthenticated = nil
         onAuthenticationFailed = nil
+        displayProfileProvider = nil
         resetMediaPipeline(access: .stopped)
         // Stop the display link; without this the viewer kept a 60-120 Hz draw
         // loop alive presenting the frozen last frame after disconnect.
@@ -1506,6 +1511,19 @@ class ClientSession: ObservableObject {
                                      timestamp: Date().timeIntervalSince1970, payload: feedback.payload), to: endpoint)
     }
 
+    func sendCurrentDisplayProfile() {
+        guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint,
+              let profile = displayProfileProvider?()?.sanitized,
+              let payload = try? JSONEncoder().encode(profile) else { return }
+        let packet = LocalCastPacket(
+            type: .displayProfile,
+            sequenceNumber: 0,
+            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
+            payload: payload
+        )
+        transport.send(packet: packet, to: endpoint)
+    }
+
     private func sendTelemetry(_ stats: LocalCastStats) {
         guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint,
               let payload = try? JSONEncoder().encode(LocalCastClientTelemetry(
@@ -1612,15 +1630,18 @@ class ClientSession: ObservableObject {
     /// No reorder entry or keyframe request for a lost, late or corrupt
     /// enhancement. The underlying video picture is independently usable.
     private func refinePicture(_ packet: LocalCastPacket) {
-        guard !decoder.waitingForKeyframe, canvas.acceptRefinement(for: packet.sequenceNumber),
-              let size = remoteResolution, let tiles = PictureRefinement.decode(packet.payload,
-                    canvas: (Int(size.width), Int(size.height))) else { return }
+        guard !decoder.waitingForKeyframe,
+              canvas.canAcceptRefinement(for: packet.sequenceNumber),
+              let size = remoteResolution,
+              let decoded = PictureRefinement.decodeWave(packet.payload,
+                    canvas: (Int(size.width), Int(size.height))),
+              canvas.acceptRefinement(for: packet.sequenceNumber, wave: decoded.wave) else { return }
         deliveryLock.lock()
         defer { deliveryLock.unlock() }
-        guard mediaInput.isCurrent(decodingEpoch), renderer?.applyRefinement(tiles) == true else { return }
+        guard mediaInput.isCurrent(decodingEpoch), renderer?.applyRefinement(decoded.tiles) == true else { return }
         mediaClockLock.withLock {
             receivedMediaBytes += packet.payload.count
-            refinementCount += tiles.count
+            refinementCount += decoded.tiles.count
         }
     }
 

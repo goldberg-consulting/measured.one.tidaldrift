@@ -84,10 +84,25 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     private var _sequenceNumber: UInt32 = 0
     private var startup = VideoStartup()
     private var viewerFeedback: ViewerMediaFeedback?
+    private var _viewerDisplayProfile: ViewerDisplayProfile?
+    var viewerDisplayProfile: ViewerDisplayProfile? {
+        get { sessionStateLock.withLock { _viewerDisplayProfile } }
+        set { sessionStateLock.withLock { _viewerDisplayProfile = newValue } }
+    }
+    var lastVirtualDisplayAttachUptime: TimeInterval = -.infinity
     private var videoFpsLimit = Int.max
     private var videoSize: (width: Int, height: Int)?
     private var codecFpsCap: Int { sessionStateLock.withLock { videoFpsLimit } }
     private let refiner = SettledPictureRefiner()
+
+    func storeViewerDisplayProfileIfAuthenticated(_ profile: ViewerDisplayProfile) -> Bool {
+        sessionStateLock.withLock {
+            guard _clientEndpoint != nil, _authState == .authenticated else { return false }
+            guard _viewerDisplayProfile != profile else { return false }
+            _viewerDisplayProfile = profile
+            return true
+        }
+    }
 
     private func receiveMediaFeedback(_ feedback: ViewerMediaFeedback) {
         sessionStateLock.withLock {
@@ -393,6 +408,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isRunning else { return }
                 guard self.hasActiveClient else { return }
+                // Attaching our own viewer-matched virtual display fires
+                // didChangeScreenParametersNotification; skip the redundant rebuild.
+                if ProcessInfo.processInfo.systemUptime - self.lastVirtualDisplayAttachUptime < 2.5 {
+                    return
+                }
                 if self.withCaptureState({ self.captureActive }) {
                     self.logger.info("🖥️ Display parameters changed — rebuilding capture at the new mode")
                     Task { [weak self] in
@@ -498,9 +518,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     func updateRuntimeConfiguration(_ newConfig: LocalCastConfiguration) async {
         let previous = configuration
         let rebuild = previous.codec != newConfig.codec
+            || previous.colorMode != newConfig.colorMode
             || previous.maxDimensionOverride != newConfig.maxDimensionOverride
             || previous.qualityPreset != newConfig.qualityPreset
             || previous.regionAware != newConfig.regionAware
+            || previous.matchViewerDisplay != newConfig.matchViewerDisplay
         if rebuild, isCaptureActive {
             settingsRecovery.remember(configuration: previous, parameters: streamingParameters)
         }
@@ -513,9 +535,13 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             sessionStateLock.withLock { fallbackActive = false; fallbackRequested = false }
         }
         configuration = updated
-        transport.fecEnabled = newConfig.forwardErrorCorrection
         if previous.transportProfile != newConfig.transportProfile {
             applyConfiguredTransportProfile()
+        } else {
+            profileLock.lock()
+            let autoFastLAN = _fastLANActive && updated.transportProfile == .auto
+            profileLock.unlock()
+            transport.fecEnabled = updated.forwardErrorCorrection && !autoFastLAN
         }
         if previous.thermalThrottle != newConfig.thermalThrottle {
             refreshThermalPolicy()
@@ -567,6 +593,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         let active = _fastLANActive
         let jumbo = active && configuration.transportProfile == .fastLAN
         transport.setFastLAN(active, jumbo: jumbo)
+        // Auto-selected Fast LAN has proven a clean, sub-1.5ms wired link, so
+        // bypass FEC overhead there while keeping it active on Wi-Fi/Resilient.
+        let autoFastLAN = active && configuration.transportProfile == .auto
+        transport.fecEnabled = configuration.forwardErrorCorrection && !autoFastLAN
         let ceiling = active ? transport.keyframeByteCeiling() : nil
         encoder.setFastLAN(keyframeCeilingBytes: ceiling)
         if withCaptureState({ captureActive }) {
@@ -1042,6 +1072,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         guard let previous = settingsRecovery.takeFallback() else { return false }
         var restored = configuration
         restored.codec = previous.configuration.codec
+        restored.colorMode = previous.configuration.colorMode
         restored.maxDimensionOverride = previous.configuration.maxDimensionOverride
         restored.qualityPreset = previous.configuration.qualityPreset
         restored.regionAware = previous.configuration.regionAware
@@ -1123,33 +1154,12 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     // MARK: - ScreenCaptureManagerDelegate
 
-    func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
-        // A previous stream may have finished a callback while it was
-        // being detached. Only this new encoder can satisfy startup.
-        pictureHealth.reset()
-        let preferred = effectiveCodec
-        let tuning = streamingParameters
-        let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
-                                             enabled: configuration.thermalThrottle)
-        let requested = min(tuning?.fps ?? frameRate, thermal.frameRateCap)
-        let bitrate = max(5, Int(Double(effectiveBitrateMbps) * thermal.bitrateScale))
-        let quality = tuning?.quality ?? configuration.encoderQuality
-        for codec in preferred == .hevc ? [preferred, .h264] : [preferred] {
-            let (w, h) = VideoStreamPolicy.fit(width: width, height: height,
-                limit: effectiveMaxCaptureDimension, codec: codec)
-            let fpsLimit = VideoStreamPolicy.fps(120, codec: codec, width: w, height: h)
-            let fps = min(requested, fpsLimit)
-            guard encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
-                                fps: fps, quality: quality, allowDimensionFallback: false) else { continue }
-            sessionStateLock.withLock {
-                videoSize = (w, h)
-                videoFpsLimit = fpsLimit
-                if codec != preferred { fallbackActive = true }
-            }
-            forceInitialKeyframes()
-            return (w, h, fps)
+    func recordPreparedVideo(width: Int, height: Int, fpsLimit: Int, fellBackToH264: Bool) {
+        sessionStateLock.withLock {
+            videoSize = (width, height)
+            videoFpsLimit = fpsLimit
+            if fellBackToH264 { fallbackActive = true }
         }
-        throw LocalCastError.encoderInitializationFailed
     }
 
     func screenCaptureManager(_ manager: ScreenCaptureManager, stream: SCStream, didOutput sampleBuffer: CMSampleBuffer) {
@@ -1527,6 +1537,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         fallbackActive = false
         fallbackRequested = false
         viewerFeedback = nil
+        _viewerDisplayProfile = nil
         encoder.useLengthPrefixedVideo = false
         startup.reset()
         videoSize = nil
@@ -1901,6 +1912,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
         case .mediaFeedback:
             if let feedback = ViewerMediaFeedback(payload: packet.payload) { receiveMediaFeedback(feedback) }
+
+        case .displayProfile:
+            guard packet.payload.count <= 1024,
+                  let profile = try? JSONDecoder().decode(ViewerDisplayProfile.self, from: packet.payload) else { return }
+            receiveDisplayProfile(profile)
 
         case .stats:
             if let telemetry = try? JSONDecoder().decode(LocalCastClientTelemetry.self, from: packet.payload) {

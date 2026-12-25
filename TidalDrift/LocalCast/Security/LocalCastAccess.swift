@@ -43,7 +43,8 @@ enum HostAccess {
             switch type {
             case .inputEvent, .heartbeat, .keyframeRequest, .appListRequest, .streamAppRequest,
                  .windowResize, .focusAppRequest, .isolateAppRequest, .restoreAppsRequest,
-                 .qualityUpdate, .clipboardUpdate, .stats, .disconnect, .requestH264, .mediaFeedback:
+                 .qualityUpdate, .clipboardUpdate, .stats, .disconnect, .requestH264, .mediaFeedback,
+                 .displayProfile:
                 return true
             default:
                 return false

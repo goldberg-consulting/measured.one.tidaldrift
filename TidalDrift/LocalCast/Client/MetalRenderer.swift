@@ -3,6 +3,46 @@ import AppKit
 import MetalKit
 import OSLog
 import CoreVideo
+import simd
+
+/// Selects the Metal resampling kernel based on the ratio between source video
+/// pixels and the aspect-fitted destination drawable pixels.
+enum MetalScalingMode: UInt32, Equatable {
+    case exact1to1 = 0
+    case lanczosDownscale = 1
+    case bicubicUpscale = 2
+
+    static func choose(source: CGSize, fittedDest: CGSize) -> MetalScalingMode {
+        guard source.width > 0, source.height > 0,
+              fittedDest.width > 0, fittedDest.height > 0 else { return .exact1to1 }
+        if abs(fittedDest.width - source.width) <= 0.5
+            && abs(fittedDest.height - source.height) <= 0.5 {
+            return .exact1to1
+        }
+        let scale = min(fittedDest.width / source.width, fittedDest.height / source.height)
+        return scale < 0.85 ? .lanczosDownscale : .bicubicUpscale
+    }
+}
+
+/// Shared layout with `struct ScalingParams` in the inline Metal shaders.
+struct MetalScalingUniforms {
+    var sourceSize: SIMD2<Float>
+    var destSize: SIMD2<Float>
+    var mode: UInt32
+    var sharpenStrength: Float
+
+    init(source: CGSize, fittedDest: CGSize, sharpen: Bool = true) {
+        let resolved = MetalScalingMode.choose(source: source, fittedDest: fittedDest)
+        self.sourceSize = SIMD2(Float(max(1, source.width)), Float(max(1, source.height)))
+        self.destSize = SIMD2(Float(max(1, fittedDest.width)), Float(max(1, fittedDest.height)))
+        self.mode = resolved.rawValue
+        if !sharpen || resolved == .exact1to1 {
+            self.sharpenStrength = 0
+        } else {
+            self.sharpenStrength = resolved == .bicubicUpscale ? 0.35 : 0.15
+        }
+    }
+}
 
 class MetalRenderer: NSObject, MTKViewDelegate {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "MetalRenderer")
@@ -11,6 +51,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue
     private var pipelineState: MTLRenderPipelineState?
     private var nv12PipelineState: MTLRenderPipelineState?
+    private var canvasBGRAPipelineState: MTLRenderPipelineState?
+    private var canvasNV12PipelineState: MTLRenderPipelineState?
     
     private var textureCache: CVMetalTextureCache?
 
@@ -301,6 +343,190 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
     }
     
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        
+        struct VertexOut {
+            float4 position [[position]];
+            float2 texCoord;
+        };
+
+        struct ScalingParams {
+            float2 sourceSize;
+            float2 destSize;
+            uint mode; // 0 = exact 1:1, 1 = Lanczos-2 downscale, 2 = Catmull-Rom bicubic
+            float sharpenStrength;
+        };
+        
+        vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
+                                       constant float2 *vertices [[buffer(0)]],
+                                       constant float2 *texCoords [[buffer(1)]]) {
+            VertexOut out;
+            out.position = float4(vertices[vertexID], 0.0, 1.0);
+            out.texCoord = texCoords[vertexID];
+            return out;
+        }
+
+        inline float lanczos2(float x) {
+            float ax = abs(x);
+            if (ax < 1e-5f) return 1.0f;
+            if (ax >= 2.0f) return 0.0f;
+            float px = M_PI_F * ax;
+            return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
+        }
+
+        inline float catmullRom(float x) {
+            float ax = abs(x);
+            if (ax < 1.0f) return (1.5f * ax - 2.5f) * ax * ax + 1.0f;
+            if (ax < 2.0f) return ((-0.5f * ax + 2.5f) * ax - 4.0f) * ax + 2.0f;
+            return 0.0f;
+        }
+
+        inline float casSharpenScalar(float c, float n, float s, float e, float w, float strength) {
+            if (strength <= 0.0f) return c;
+            float mn = min(c, min(min(n, s), min(e, w)));
+            float mx = max(c, max(max(n, s), max(e, w)));
+            float amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, 1e-4f), 0.0f, 1.0f));
+            float weight = -amp * (0.125f * clamp(strength, 0.0f, 1.0f));
+            return clamp((c + weight * (n + s + e + w)) / (1.0f + 4.0f * weight), 0.0f, 1.0f);
+        }
+
+        inline float3 casSharpenRGB(float3 c, float3 n, float3 s, float3 e, float3 w, float strength) {
+            if (strength <= 0.0f) return c;
+            float3 mn = min(c, min(min(n, s), min(e, w)));
+            float3 mx = max(c, max(max(n, s), max(e, w)));
+            float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));
+            float3 weight = -amp * (0.125f * clamp(strength, 0.0f, 1.0f));
+            return clamp((c + weight * (n + s + e + w)) / (1.0f + 4.0f * weight), 0.0f, 1.0f);
+        }
+
+        inline float sampleLumaFiltered(texture2d<float> tex, float2 uv, constant ScalingParams &p) {
+            constexpr sampler nearestS(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+            constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            if (p.mode == 0u) {
+                return tex.sample(nearestS, uv).r;
+            }
+            float2 srcSize = max(p.sourceSize, float2(1.0f));
+            float2 invSrc = 1.0f / srcSize;
+            float value = 0.0f;
+            float weightSum = 0.0f;
+            if (p.mode == 1u) {
+                float2 support = max(float2(1.0f), (srcSize / max(p.destSize, float2(1.0f))) * 0.5f);
+                for (int j = -1; j <= 2; ++j) {
+                    float dy = float(j) - 0.5f;
+                    float wy = lanczos2(dy);
+                    for (int i = -1; i <= 2; ++i) {
+                        float dx = float(i) - 0.5f;
+                        float w = lanczos2(dx) * wy;
+                        float2 sampleUV = uv + (float2(dx, dy) * support) * invSrc;
+                        value += tex.sample(linearS, sampleUV).r * w;
+                        weightSum += w;
+                    }
+                }
+            } else {
+                float2 pixelPos = uv * srcSize - 0.5f;
+                float2 base = floor(pixelPos);
+                float2 fracPos = pixelPos - base;
+                for (int j = -1; j <= 2; ++j) {
+                    float wy = catmullRom(float(j) - fracPos.y);
+                    for (int i = -1; i <= 2; ++i) {
+                        float w = catmullRom(float(i) - fracPos.x) * wy;
+                        float2 sampleUV = (base + float2(float(i), float(j)) + 0.5f) * invSrc;
+                        value += tex.sample(nearestS, sampleUV).r * w;
+                        weightSum += w;
+                    }
+                }
+            }
+            float filtered = clamp(value / max(weightSum, 1e-5f), 0.0f, 1.0f);
+            if (p.sharpenStrength > 0.0f) {
+                float2 stepUV = 1.0f / max(p.destSize, float2(1.0f));
+                float n = tex.sample(linearS, uv + float2(0.0f, -stepUV.y)).r;
+                float s = tex.sample(linearS, uv + float2(0.0f,  stepUV.y)).r;
+                float e = tex.sample(linearS, uv + float2( stepUV.x, 0.0f)).r;
+                float w = tex.sample(linearS, uv + float2(-stepUV.x, 0.0f)).r;
+                filtered = casSharpenScalar(filtered, n, s, e, w, p.sharpenStrength);
+            }
+            return filtered;
+        }
+        
+        fragment float4 fragmentShader(VertexOut in [[stage_in]],
+                                        texture2d<float> texture [[texture(0)]],
+                                        constant ScalingParams &scaling [[buffer(0)]]) {
+            constexpr sampler nearestS(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+            constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            if (scaling.mode == 0u) {
+                return texture.sample(nearestS, in.texCoord);
+            }
+            float2 srcSize = max(scaling.sourceSize, float2(1.0f));
+            float2 invSrc = 1.0f / srcSize;
+            float3 rgb = float3(0.0f);
+            float weightSum = 0.0f;
+            if (scaling.mode == 1u) {
+                float2 support = max(float2(1.0f), (srcSize / max(scaling.destSize, float2(1.0f))) * 0.5f);
+                for (int j = -1; j <= 2; ++j) {
+                    float dy = float(j) - 0.5f;
+                    float wy = lanczos2(dy);
+                    for (int i = -1; i <= 2; ++i) {
+                        float dx = float(i) - 0.5f;
+                        float w = lanczos2(dx) * wy;
+                        float2 sampleUV = in.texCoord + (float2(dx, dy) * support) * invSrc;
+                        rgb += texture.sample(linearS, sampleUV).rgb * w;
+                        weightSum += w;
+                    }
+                }
+            } else {
+                float2 pixelPos = in.texCoord * srcSize - 0.5f;
+                float2 base = floor(pixelPos);
+                float2 fracPos = pixelPos - base;
+                for (int j = -1; j <= 2; ++j) {
+                    float wy = catmullRom(float(j) - fracPos.y);
+                    for (int i = -1; i <= 2; ++i) {
+                        float w = catmullRom(float(i) - fracPos.x) * wy;
+                        float2 sampleUV = (base + float2(float(i), float(j)) + 0.5f) * invSrc;
+                        rgb += texture.sample(nearestS, sampleUV).rgb * w;
+                        weightSum += w;
+                    }
+                }
+            }
+            float3 filtered = clamp(rgb / max(weightSum, 1e-5f), 0.0f, 1.0f);
+            if (scaling.sharpenStrength > 0.0f) {
+                float2 stepUV = 1.0f / max(scaling.destSize, float2(1.0f));
+                float3 n = texture.sample(linearS, in.texCoord + float2(0.0f, -stepUV.y)).rgb;
+                float3 s = texture.sample(linearS, in.texCoord + float2(0.0f,  stepUV.y)).rgb;
+                float3 e = texture.sample(linearS, in.texCoord + float2( stepUV.x, 0.0f)).rgb;
+                float3 w = texture.sample(linearS, in.texCoord + float2(-stepUV.x, 0.0f)).rgb;
+                filtered = casSharpenRGB(filtered, n, s, e, w, scaling.sharpenStrength);
+            }
+            return float4(filtered, 1.0f);
+        }
+        
+        struct ColorConversion {
+            float4 red;
+            float4 green;
+            float4 blue;
+        };
+        fragment float4 fragmentShaderNV12(VertexOut in [[stage_in]],
+                                           texture2d<float> lumaTexture [[texture(0)]],
+                                           texture2d<float> chromaTexture [[texture(1)]],
+                                           constant ColorConversion &conversion [[buffer(0)]],
+                                           constant ScalingParams &scaling [[buffer(1)]]) {
+            constexpr sampler chromaS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            float y = sampleLumaFiltered(lumaTexture, in.texCoord, scaling);
+            // Both 4:2:0 and 4:2:2 subsampling halve chroma horizontally (left-cosited);
+            // 4:2:2 preserves full vertical chroma resolution (chroma height == luma height).
+            float chromaXOffset = lumaTexture.get_width() > chromaTexture.get_width()
+                ? (0.25f / max(float(chromaTexture.get_width()), 1.0f))
+                : 0.0f;
+            float2 chromaUV = in.texCoord + float2(chromaXOffset, 0.0f);
+            float2 cbcr = chromaTexture.sample(chromaS, chromaUV).rg;
+            float4 sample = float4(y, cbcr, 1.0f);
+            return float4(clamp(dot(conversion.red, sample), 0.0f, 1.0f),
+                          clamp(dot(conversion.green, sample), 0.0f, 1.0f),
+                          clamp(dot(conversion.blue, sample), 0.0f, 1.0f), 1.0f);
+        }
+        """
+
     init?(mtkView: MTKView) {
         guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { return nil }
@@ -314,92 +540,36 @@ class MetalRenderer: NSObject, MTKViewDelegate {
               let cache else { return nil }
         self.textureCache = cache
         
-        // Create a simple render pipeline for displaying textures
-        // MUST compile shaders from source since we don't have a .metallib in bundle
-        let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
-        
-        struct VertexOut {
-            float4 position [[position]];
-            float2 texCoord;
-        };
-        
-        vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
-                                       constant float2 *vertices [[buffer(0)]],
-                                       constant float2 *texCoords [[buffer(1)]]) {
-            VertexOut out;
-            out.position = float4(vertices[vertexID], 0.0, 1.0);
-            out.texCoord = texCoords[vertexID];
-            return out;
-        }
-        
-        fragment float4 fragmentShader(VertexOut in [[stage_in]],
-                                        texture2d<float> texture [[texture(0)]]) {
-            constexpr sampler textureSampler(mag_filter::linear, min_filter::linear);
-            return texture.sample(textureSampler, in.texCoord);
-        }
-        
-        struct ColorConversion {
-            float4 red;
-            float4 green;
-            float4 blue;
-        };
-        fragment float4 fragmentShaderNV12(VertexOut in [[stage_in]],
-                                           texture2d<float> lumaTexture [[texture(0)]],
-                                           texture2d<float> chromaTexture [[texture(1)]],
-                                           constant ColorConversion &conversion [[buffer(0)]]) {
-            constexpr sampler s(mag_filter::linear, min_filter::linear);
-            float y = lumaTexture.sample(s, in.texCoord).r;
-            float2 cbcr = chromaTexture.sample(s, in.texCoord).rg;
-            float4 sample = float4(y, cbcr, 1.0);
-            return float4(dot(conversion.red, sample), dot(conversion.green, sample),
-                          dot(conversion.blue, sample), 1.0);
-        }
-        """
-        
-        // Compile shaders
+        // Compile inline shaders (no .metallib in SwiftPM bundle)
         var library: MTLLibrary?
         do {
-            library = try device.makeLibrary(source: shaderSource, options: nil)
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
             logger.info("🖥️ MetalRenderer: Compiled inline shaders successfully")
         } catch {
             logger.error("🖥️ MetalRenderer: Failed to compile shaders: \(error.localizedDescription)")
         }
         
-        // Create pipeline state
+        // Create pipeline states for both the view's pixel format (e.g. bgr10a2Unorm
+        // or bgra8Unorm) and the bgra8Unorm tile/refinement canvas render target.
         if let library = library,
            let vertexFunc = library.makeFunction(name: "vertexShader"),
-           let fragmentFunc = library.makeFunction(name: "fragmentShader") {
-            
-            let pipelineDescriptor = MTLRenderPipelineDescriptor()
-            pipelineDescriptor.vertexFunction = vertexFunc
-            pipelineDescriptor.fragmentFunction = fragmentFunc
-            pipelineDescriptor.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
-            
-            do {
-                self.pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
-                logger.info("🖥️ MetalRenderer: Created render pipeline state")
-            } catch {
-                logger.error("🖥️ MetalRenderer: Failed to create pipeline state: \(error.localizedDescription)")
-                self.pipelineState = nil
-            }
-
-            // Separate pipeline for NV12 video frames: same vertex stage, YUV->RGB
-            // fragment stage sampling the two planes. The view's color format is
-            // bgra8Unorm, which also matches the canvas heal render target.
-            if let nv12Func = library.makeFunction(name: "fragmentShaderNV12") {
-                let nv12Descriptor = MTLRenderPipelineDescriptor()
-                nv12Descriptor.vertexFunction = vertexFunc
-                nv12Descriptor.fragmentFunction = nv12Func
-                nv12Descriptor.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
-                do {
-                    self.nv12PipelineState = try device.makeRenderPipelineState(descriptor: nv12Descriptor)
-                    logger.info("🖥️ MetalRenderer: Created NV12 render pipeline state")
-                } catch {
-                    logger.error("🖥️ MetalRenderer: Failed to create NV12 pipeline state: \(error.localizedDescription)")
-                    self.nv12PipelineState = nil
-                }
+           let fragmentFunc = library.makeFunction(name: "fragmentShader"),
+           let nv12Func = library.makeFunction(name: "fragmentShaderNV12") {
+            let viewFormat = mtkView.colorPixelFormat
+            self.pipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: fragmentFunc, pixelFormat: viewFormat, logger: logger)
+            self.nv12PipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: nv12Func, pixelFormat: viewFormat, logger: logger)
+            if viewFormat == .bgra8Unorm {
+                self.canvasBGRAPipelineState = self.pipelineState
+                self.canvasNV12PipelineState = self.nv12PipelineState
+            } else {
+                self.canvasBGRAPipelineState = Self.makePipeline(
+                    device: device, vertex: vertexFunc, fragment: fragmentFunc,
+                    pixelFormat: .bgra8Unorm, logger: logger
+                )
+                self.canvasNV12PipelineState = Self.makePipeline(
+                    device: device, vertex: vertexFunc, fragment: nv12Func,
+                    pixelFormat: .bgra8Unorm, logger: logger
+                )
             }
         } else {
             logger.error("🖥️ MetalRenderer: Could not create shader functions")
@@ -432,6 +602,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         self.identityVertices = device.makeBuffer(bytes: identityData, length: identityData.count * MemoryLayout<Float>.stride, options: [])
         
         guard pipelineState != nil, nv12PipelineState != nil,
+              canvasBGRAPipelineState != nil, canvasNV12PipelineState != nil,
               vertices != nil, texCoords != nil, identityVertices != nil else { return nil }
         super.init()
         
@@ -452,6 +623,22 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             logger.info("MetalRenderer initialized successfully")
         } else {
             logger.error("MetalRenderer initialized but pipeline state is INVALID - video will NOT render!")
+        }
+    }
+
+    private static func makePipeline(
+        device: MTLDevice, vertex: MTLFunction, fragment: MTLFunction,
+        pixelFormat: MTLPixelFormat, logger: Logger
+    ) -> MTLRenderPipelineState? {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertex
+        descriptor.fragmentFunction = fragment
+        descriptor.colorAttachments[0].pixelFormat = pixelFormat
+        do {
+            return try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            logger.error("🖥️ MetalRenderer: Failed to create pipeline state: \(error.localizedDescription)")
+            return nil
         }
     }
     
@@ -496,20 +683,19 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         let height = CVPixelBufferGetHeight(imageBuffer)
 
         // Pick the pipeline per frame off the incoming pixel format so a mixed
-        // session renders both: decoded video arrives as NV12 (two planes), the
-        // region-aware heal path also arrives as NV12, and any BGRA buffer falls
-        // back to the single-texture pipeline.
+        // session renders both: decoded video arrives as 8-bit or 10-bit
+        // biplanar YCbCr (4:2:0 or 4:2:2), and any BGRA buffer uses the single-
+        // texture pipeline.
         let pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
-        let isNV12 = pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        guard isNV12 || pixelFormat == kCVPixelFormatType_32BGRA
+        let isBiPlanarYCbCr = VideoColorConversion.isBiPlanarYCbCr(pixelFormat)
+        guard isBiPlanarYCbCr || pixelFormat == kCVPixelFormatType_32BGRA
                 || pixelFormat == kCVPixelFormatType_32RGBA else {
             reportDecodeFailure("Unsupported decoded pixel format: \(pixelFormat)", generation: generation)
             return
         }
 
-        guard var frame = isNV12
-            ? makeNV12Frame(imageBuffer, width: width, height: height, cache: cache)
+        guard var frame = isBiPlanarYCbCr
+            ? makeNV12Frame(imageBuffer, width: width, height: height, cache: cache, pixelFormat: pixelFormat)
             : makeBGRAFrame(imageBuffer, width: width, height: height, cache: cache, pixelFormat: pixelFormat) else {
             reportDecodeFailure("Could not create a Metal texture for the decoded frame.", generation: generation)
             return
@@ -657,9 +843,15 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         renderEncoder.setVertexBuffer(vertices, offset: 0, index: 0)
         renderEncoder.setVertexBuffer(texCoords, offset: 0, index: 1)
         renderEncoder.setFragmentTexture(texture, index: 0)
+        let sourceSize = CGSize(width: srcWidth, height: srcHeight)
+        let fittedDest = Self.aspectFitRect(source: sourceSize, in: currentSize).size
+        var scaling = MetalScalingUniforms(source: sourceSize, fittedDest: fittedDest)
         if let chroma, var conversion = colorConversion {
             renderEncoder.setFragmentTexture(chroma, index: 1)
             renderEncoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
+            renderEncoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 1)
+        } else {
+            renderEncoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 0)
         }
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         renderEncoder.endEncoding()
@@ -707,27 +899,34 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// Wrap an NV12 image buffer as two Metal textures: plane 0 luma as `.r8Unorm`
-    /// (full res) and plane 1 chroma as `.rg8Unorm` (half res). Both texture-cache
-    /// wrappers are retained so the source IOSurface stays alive while in use.
-    private func makeNV12Frame(_ imageBuffer: CVImageBuffer, width: Int, height: Int, cache: CVMetalTextureCache) -> DecodedFrame? {
+    /// Wrap an 8-bit NV12 or 10-bit P010/P210 biplanar YCbCr buffer as two Metal
+    /// textures: plane 0 luma (`.r8Unorm` or `.r16Unorm`) and plane 1 chroma
+    /// (`.rg8Unorm` or `.rg16Unorm`). P010/P210 stores 10-bit samples in the high
+    /// bits of 16-bit unsigned integers, mapping directly to [0, 1] in Metal.
+    private func makeNV12Frame(
+        _ imageBuffer: CVImageBuffer, width: Int, height: Int,
+        cache: CVMetalTextureCache, pixelFormat: OSType
+    ) -> DecodedFrame? {
         let lumaWidth = CVPixelBufferGetWidthOfPlane(imageBuffer, 0)
         let lumaHeight = CVPixelBufferGetHeightOfPlane(imageBuffer, 0)
         let chromaWidth = CVPixelBufferGetWidthOfPlane(imageBuffer, 1)
         let chromaHeight = CVPixelBufferGetHeightOfPlane(imageBuffer, 1)
+        let is10Bit = VideoColorConversion.is10BitBiPlanar(pixelFormat)
+        let lumaFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
+        let chromaFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
 
         var lumaCV: CVMetalTexture?
         var chromaCV: CVMetalTexture?
         let lumaStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, imageBuffer, nil, .r8Unorm, lumaWidth, lumaHeight, 0, &lumaCV)
+            kCFAllocatorDefault, cache, imageBuffer, nil, lumaFormat, lumaWidth, lumaHeight, 0, &lumaCV)
         let chromaStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, imageBuffer, nil, .rg8Unorm, chromaWidth, chromaHeight, 1, &chromaCV)
+            kCFAllocatorDefault, cache, imageBuffer, nil, chromaFormat, chromaWidth, chromaHeight, 1, &chromaCV)
 
         guard lumaStatus == kCVReturnSuccess, chromaStatus == kCVReturnSuccess,
               let lumaCV, let chromaCV,
               let luma = CVMetalTextureGetTexture(lumaCV),
               let chroma = CVMetalTextureGetTexture(chromaCV) else {
-            logger.error("🖥️ MetalRenderer: Failed to create NV12 plane textures: \(lumaStatus)/\(chromaStatus)")
+            logger.error("🖥️ MetalRenderer: Failed to create YCbCr plane textures: \(lumaStatus)/\(chromaStatus)")
             return nil
         }
 
@@ -787,7 +986,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     func applyRefinement(_ tiles: [TileCodec.Tile]) -> Bool {
         frameQueueLock.lock()
         defer { frameQueueLock.unlock() }
-        guard pauseReasons.isEmpty, pendingTiles.tiles.isEmpty, !pendingTiles.needsFullPicture,
+        guard pauseReasons.isEmpty, pendingTiles.sequence == nil, !pendingTiles.needsFullPicture,
+              pendingTiles.tiles.count + tiles.count <= 64,
               let seed = frameQueue.last ?? lastPresentedFrame,
               tiles.allSatisfy({ $0.x + $0.width <= seed.width && $0.y + $0.height <= seed.height })
         else { return false }
@@ -849,7 +1049,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     }
 
     private func makeCanvas(seed: DecodedFrame, on commandBuffer: MTLCommandBuffer) -> MTLTexture? {
-        guard let pipeline = seed.isNV12 ? nv12PipelineState : pipelineState,
+        guard let pipeline = seed.isNV12 ? canvasNV12PipelineState : canvasBGRAPipelineState,
               let identityVertices, let texCoords else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: seed.width, height: seed.height, mipmapped: false)
@@ -866,10 +1066,15 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         encoder.setVertexBuffer(identityVertices, offset: 0, index: 0)
         encoder.setVertexBuffer(texCoords, offset: 0, index: 1)
         encoder.setFragmentTexture(seed.texture, index: 0)
+        let canvasSize = CGSize(width: seed.width, height: seed.height)
+        var scaling = MetalScalingUniforms(source: canvasSize, fittedDest: canvasSize, sharpen: false)
         if let chroma = seed.chromaTexture {
             encoder.setFragmentTexture(chroma, index: 1)
             var conversion = seed.colorConversion
             encoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
+            encoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 1)
+        } else {
+            encoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 0)
         }
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()

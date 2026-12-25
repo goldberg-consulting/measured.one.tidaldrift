@@ -30,6 +30,7 @@ struct LocalCastPacket {
         case clipboardActionResult = 24 // Completion/failure of an explicit paste or targeted file drop
         case mediaFeedback = 26      // Authenticated viewer capabilities and last decoded video sequence
         case refinement = 27         // Optional BGRA patch. Sequence references its full video picture.
+        case displayProfile = 28     // Authenticated viewer backing pixels, scale factor, refresh rate, and codec caps
     }
     
     static let headerSize = 13 // 1 (type) + 4 (seq) + 8 (timestamp)
@@ -109,5 +110,36 @@ struct ViewerMediaFeedback: Equatable {
         acceptsTiles = payload[payload.startIndex + 1] == 1
         decodedSequence = payload.count == 6
             ? payload.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } : nil
+    }
+}
+
+/// Viewer display geometry and hardware decode capabilities sent after
+/// authentication so a host can match virtual-display pixels, HiDPI density,
+/// and refresh rate 1:1 with the client screen.
+struct ViewerDisplayProfile: Codable, Equatable, Sendable {
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let scaleFactor: Double
+    let maxRefreshRate: Int
+    let supportsHEVCMain10: Bool
+    let supportsHEVCMain42210: Bool
+
+    /// Clamp untrusted wire values into bounds safe for CGVirtualDisplay and
+    /// VideoToolbox, rejecting degenerate or non-finite inputs.
+    var sanitized: ViewerDisplayProfile? {
+        guard pixelWidth >= 640, pixelHeight >= 480,
+              scaleFactor.isFinite, scaleFactor >= 1.0, scaleFactor <= 4.0,
+              maxRefreshRate >= 24, maxRefreshRate <= 240 else { return nil }
+        let width = min(pixelWidth, 6144) & ~1
+        let height = min(pixelHeight, 3456) & ~1
+        let hz = min(max(maxRefreshRate, 30), 120)
+        return ViewerDisplayProfile(
+            pixelWidth: width,
+            pixelHeight: height,
+            scaleFactor: scaleFactor,
+            maxRefreshRate: hz,
+            supportsHEVCMain10: supportsHEVCMain10,
+            supportsHEVCMain42210: supportsHEVCMain42210
+        )
     }
 }

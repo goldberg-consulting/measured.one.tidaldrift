@@ -392,14 +392,21 @@ class LocalCastService: ObservableObject {
            let codec = LocalCastConfiguration.Codec(rawValue: codecRaw) {
             configuration.codec = codec
         }
+        if let colorRaw = defaults.string(forKey: "localCastColorMode"),
+           let colorMode = LocalCastConfiguration.ColorMode(rawValue: colorRaw) {
+            configuration.colorMode = colorMode
+        } else {
+            configuration.colorMode = .auto
+        }
 
         configuration.requireAuthentication = true
         configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 120
         configuration.adaptiveQuality = defaults.object(forKey: "localCastAdaptive") as? Bool ?? true
         configuration.maxDimensionOverride = defaults.object(forKey: "localCastMaxDimension") as? Int ?? 0
+        configuration.matchViewerDisplay = defaults.bool(forKey: "localCastMatchViewerDisplay")
         configuration.regionAware = defaults.object(forKey: "localCastRegionAware") as? Bool ?? false
         configuration.refineEdges = defaults.object(forKey: "localCastRefineEdges") as? Bool ?? true
-        configuration.forwardErrorCorrection = defaults.object(forKey: "localCastFEC") as? Bool ?? false
+        configuration.forwardErrorCorrection = defaults.object(forKey: "localCastFEC") as? Bool ?? true
         configuration.captureCursor = defaults.object(forKey: "localCastCaptureCursor") as? Bool ?? false
         configuration.networkTuning = NetworkTuning.load(from: defaults)
         configuration.thermalThrottle = defaults.object(forKey: "localCastThermalThrottle") as? Bool ?? true
