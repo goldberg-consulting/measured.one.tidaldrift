@@ -297,15 +297,16 @@ class PermissionDiagnosticService: ObservableObject {
     }
     
     /// Open Sharing settings to edit hostname
+    @MainActor
     func openHostnameSettings() {
         if #available(macOS 13.0, *) {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
-                NSWorkspace.shared.open(url)
-            }
+            AppWindowPresentation.openSystemSettings(
+                urlString: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+            )
         } else {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.sharing") {
-                NSWorkspace.shared.open(url)
-            }
+            AppWindowPresentation.openSystemSettings(
+                urlString: "x-apple.systempreferences:com.apple.preference.sharing"
+            )
         }
     }
     
@@ -329,17 +330,19 @@ class PermissionDiagnosticService: ObservableObject {
     }
     
     /// Open Screen Recording settings directly
+    @MainActor
     func openScreenRecordingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        AppWindowPresentation.openSystemSettings(
+            urlString: AppWindowPresentation.screenRecordingSettingsURL
+        )
     }
     
     /// Open Screen Sharing settings directly
+    @MainActor
     func openScreenSharingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preferences.sharing?Services_ScreenSharing") {
-            NSWorkspace.shared.open(url)
-        }
+        AppWindowPresentation.openSystemSettings(
+            urlString: "x-apple.systempreferences:com.apple.preferences.sharing?Services_ScreenSharing"
+        )
     }
     
     /// Request screen recording permission by triggering the prompt

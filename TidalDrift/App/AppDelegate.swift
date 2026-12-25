@@ -122,7 +122,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Show onboarding on first launch
         if !AppState.shared.hasCompletedOnboarding {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                self.showOnboarding()
+                Task { @MainActor in
+                    self.showOnboarding()
+                }
             }
         }
 
@@ -167,18 +169,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     // MARK: - Onboarding
 
+    @MainActor
     @objc private func handleShowOnboarding() {
         showOnboarding()
     }
 
+    @MainActor
     func showOnboarding() {
-        NSApp.activate(ignoringOtherApps: true)
         if let existing = onboardingWindow {
-            existing.level = .floating
-            existing.collectionBehavior.insert(.moveToActiveSpace)
-            existing.orderFrontRegardless()
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.presentStandardWindow(existing)
             return
         }
 
@@ -198,13 +197,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         window.minSize = NSSize(width: 700, height: 620)
         window.center()
         window.isReleasedWhenClosed = false
-        window.level = .floating
-        window.collectionBehavior.insert(.moveToActiveSpace)
         window.delegate = self
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
-
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.presentStandardWindow(window)
 
         onboardingWindow = window
     }
@@ -229,25 +223,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// `showSettingsWindow:` and open a phantom Settings scene on macOS
     /// Sonoma+ — that phantom window becomes key and silently blocks all
     /// subsequent menu-bar clicks, making the app appear frozen.
+    @MainActor
     @objc func showSettingsWindow(_ sender: Any?) {
         showSettings()
     }
 
     /// Legacy alias kept for older macOS selector dispatch (Cmd+, on macOS
     /// versions that still look up `showPreferencesWindow:` first).
+    @MainActor
     @objc func showPreferencesWindow(_ sender: Any?) {
         showSettings()
     }
 
+    @MainActor
     private func showSettings() {
-        NSApp.activate(ignoringOtherApps: true)
         if let existing = settingsWindow {
-            if existing.isMiniaturized {
-                existing.deminiaturize(nil)
-            }
-            existing.level = .floating
-            existing.orderFrontRegardless()
-            existing.makeKeyAndOrderFront(nil)
+            AppWindowPresentation.presentStandardWindow(existing)
             return
         }
 
@@ -267,13 +258,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         window.contentMinSize = NSSize(width: 720, height: 480)
         window.center()
         window.isReleasedWhenClosed = false
-        window.level = .floating
-        window.collectionBehavior.insert(.moveToActiveSpace)
         window.delegate = self
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
+        AppWindowPresentation.presentStandardWindow(window)
 
-        NSApp.activate(ignoringOtherApps: true)
         settingsWindow = window
     }
 
@@ -465,12 +452,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
+    @MainActor
     @objc func showAddDeviceWindow(_ sender: Any?) {
         hideMenuPanel()
-        NSApp.activate(ignoringOtherApps: true)
         if let existing = addDeviceWindow {
-            existing.orderFrontRegardless()
-            existing.makeKeyAndOrderFront(nil)
+            AppWindowPresentation.presentStandardWindow(existing)
             return
         }
 
@@ -487,11 +473,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         window.contentView = NSHostingView(rootView: sheet)
         window.center()
         window.isReleasedWhenClosed = false
-        window.level = .floating
-        window.collectionBehavior.insert(.moveToActiveSpace)
         window.delegate = self
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
+        AppWindowPresentation.presentStandardWindow(window)
         addDeviceWindow = window
     }
 
@@ -660,13 +643,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
             switch response {
             case .alertFirstButtonReturn:
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(url)
-                }
+                AppWindowPresentation.openSystemSettings(
+                    urlString: AppWindowPresentation.screenRecordingSettingsURL
+                )
             case .alertSecondButtonReturn:
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                    NSWorkspace.shared.open(url)
-                }
+                AppWindowPresentation.openSystemSettings(
+                    urlString: AppWindowPresentation.accessibilitySettingsURL
+                )
             default:
                 break
             }
@@ -846,14 +829,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// Public entry point for the Troubleshooting view's "Repair Permissions"
     /// button. Shows the same window the previous build opened on launch, but
     /// only on explicit user request.
+    @MainActor
     @objc func showPermissionRepairFromMenu(_ sender: Any?) {
         showPermissionRepairWindow(message: nil)
     }
 
+    @MainActor
     func showPermissionRepairWindow(message: String? = nil) {
         if let existing = permissionRepairWindow {
-            existing.orderFrontRegardless()
-            existing.makeKeyAndOrderFront(nil)
+            AppWindowPresentation.presentStandardWindow(existing)
             return
         }
 
@@ -885,11 +869,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         window.contentView = NSHostingView(rootView: view)
         window.center()
         window.isReleasedWhenClosed = false
-        window.level = .floating
         window.delegate = self
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.presentStandardWindow(window)
         permissionRepairWindow = window
     }
 

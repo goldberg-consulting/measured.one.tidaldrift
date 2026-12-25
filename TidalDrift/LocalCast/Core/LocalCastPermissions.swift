@@ -36,7 +36,7 @@ class LocalCastPermissions: ObservableObject {
             return true
         }
 
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.prepareForExternalPrompt(windows: NSApp?.windows ?? [])
 
         let granted = await Task.detached(priority: .userInitiated) {
             CGRequestScreenCaptureAccess()
@@ -66,18 +66,19 @@ class LocalCastPermissions: ObservableObject {
     }
 
     func openScreenCapturePreferences() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        AppWindowPresentation.openSystemSettings(
+            urlString: AppWindowPresentation.screenRecordingSettingsURL
+        )
     }
     
     func openAccessibilityPreferences() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+        AppWindowPresentation.openSystemSettings(
+            urlString: AppWindowPresentation.accessibilitySettingsURL
+        )
     }
 
     func requestAccessibilityPermission() {
+        AppWindowPresentation.prepareForExternalPrompt(windows: NSApp?.windows ?? [])
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         AXIsProcessTrustedWithOptions(options)
     }

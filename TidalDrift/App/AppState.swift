@@ -144,6 +144,7 @@ class AppState: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "connectionHistory")
     }
 
+    @MainActor
     func resetAllSettingsAndShowOnboarding() {
         settings = .default
         trustedDevices.removeAll()

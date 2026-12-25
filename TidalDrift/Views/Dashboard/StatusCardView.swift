@@ -30,9 +30,9 @@ struct StatusCardView: View {
         )
         .alert("Permission Required", isPresented: $showPermissionAlert) {
             Button("Open Screen Recording Settings") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(url)
-                }
+                AppWindowPresentation.openSystemSettings(
+                    urlString: AppWindowPresentation.screenRecordingSettingsURL
+                )
             }
             Button("Cancel", role: .cancel) { }
         } message: {
@@ -192,9 +192,9 @@ struct StatusCardView: View {
     private func toggleAccessibility() {
         if appState.accessibilityGranted {
             // Already granted — open System Settings so user can manually remove it
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                NSWorkspace.shared.open(url)
-            }
+            AppWindowPresentation.openSystemSettings(
+                urlString: AppWindowPresentation.accessibilitySettingsURL
+            )
         } else {
             // Not granted or stale from a previous build.
             // Reset the TCC entry to clear sticky permissions from old binaries,
@@ -210,6 +210,7 @@ struct StatusCardView: View {
                 
                 // Now prompt — this opens the System Settings dialog
                 await MainActor.run {
+                    AppWindowPresentation.prepareForExternalPrompt(windows: NSApp?.windows ?? [])
                     let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                     AXIsProcessTrustedWithOptions(options)
                 }

@@ -26,6 +26,9 @@ struct PermissionDiagnosticView: View {
         }
         .frame(minWidth: 500, minHeight: 420)
         .onAppear { refreshPermissionStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissionStatus()
+        }
         .alert("Reset All TidalDrift Permissions?", isPresented: $showConfirmation) {
             Button("Reset Now", role: .destructive) {
                 Task {
@@ -86,9 +89,8 @@ struct PermissionDiagnosticView: View {
                     state: accessibilityGranted ? .granted : .missing,
                     actionTitle: "Grant"
                 ) {
-                    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                    AXIsProcessTrustedWithOptions(options)
-                    openSystemPreferences("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    AppWindowPresentation.requestAccessibilityAndOpenSettings()
+                    refreshPermissionStatus()
                 }
 
                 Divider().padding(.leading, 40)
@@ -204,9 +206,7 @@ struct PermissionDiagnosticView: View {
     }
 
     private func openSystemPreferences(_ url: String) {
-        if let url = URL(string: url) {
-            NSWorkspace.shared.open(url)
-        }
+        AppWindowPresentation.openSystemSettings(urlString: url)
     }
 }
 

@@ -689,9 +689,9 @@ struct AppStreamingView: View {
     }
     
     private func openScreenRecordingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        AppWindowPresentation.openSystemSettings(
+            urlString: AppWindowPresentation.screenRecordingSettingsURL
+        )
     }
     
     private func resetScreenRecordingPermission() {
