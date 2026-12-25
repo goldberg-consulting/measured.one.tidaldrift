@@ -89,15 +89,22 @@ final class PictureRefinementTests: XCTestCase {
         // Horizontal byte-delta (PNG Sub) turns smooth horizontal gradients into constant
         // deltas, compressing dramatically smaller than plain LZFSE.
         var pixels = Data(count: width * height * 4)
-        pixels.withUnsafeMutableBytes { raw in
+        pixels.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Void in
             let p = raw.bindMemory(to: UInt8.self)
             for y in 0..<height {
+                let glyphRow: Bool = (y % 16) >= 3 && (y % 16) <= 11
+                let yRed: Int = (y * 30) / height
+                let yGreen: Int = (y * 20) / height
                 for x in 0..<width {
-                    let offset = (y * width + x) * 4
-                    let isGlyph = (y % 16 >= 3 && y % 16 <= 11) && (x % 9 == 2 || x % 9 == 5)
-                    let baseR = UInt8((24 + (x * 180) / width + (y * 30) / height) & 0xFF)
-                    let baseG = UInt8((28 + (x * 160) / width + (y * 20) / height) & 0xFF)
-                    let baseB = UInt8((36 + (x * 140) / width) & 0xFF)
+                    let offset: Int = (y * width + x) * 4
+                    let glyphCol: Bool = (x % 9) == 2 || (x % 9) == 5
+                    let isGlyph: Bool = glyphRow && glyphCol
+                    let rValue: Int = 24 + (x * 180) / width + yRed
+                    let gValue: Int = 28 + (x * 160) / width + yGreen
+                    let bValue: Int = 36 + (x * 140) / width
+                    let baseR = UInt8(truncatingIfNeeded: rValue)
+                    let baseG = UInt8(truncatingIfNeeded: gValue)
+                    let baseB = UInt8(truncatingIfNeeded: bValue)
                     p[offset] = isGlyph ? 245 : baseB
                     p[offset + 1] = isGlyph ? 245 : baseG
                     p[offset + 2] = isGlyph ? 250 : baseR
