@@ -23,6 +23,7 @@ final class TidalTransferInbox: ObservableObject {
     }
     @Published private(set) var offer: Offer?
     @Published private(set) var status: String?
+    @Published private(set) var lastSavedURL: URL?
     private var job: Task<Void, Never>?
     private var activeID: UUID?
     private var decision: CheckedContinuation<Bool, Never>?
@@ -41,6 +42,7 @@ final class TidalTransferInbox: ObservableObject {
         }
         let id = UUID()
         activeID = id
+        lastSavedURL = nil
         status = "Checking an incoming batch…"
         job = Task {
             defer {
@@ -63,6 +65,7 @@ final class TidalTransferInbox: ObservableObject {
                         }
                     })
                 } onCancel: { channel.cancel() }
+                lastSavedURL = url
                 status = "Saved to \(url.path)"
             } catch {
                 status = Task.isCancelled ? "Receiving stopped." : error.localizedDescription

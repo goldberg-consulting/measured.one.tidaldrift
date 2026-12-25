@@ -14,7 +14,19 @@ if [ -z "$USER_NAME" ] || ! id "$USER_NAME" >/dev/null 2>&1; then
     exit 1
 fi
 
+if command -v ss >/dev/null 2>&1; then
+    EXISTING_5900="$(ss -ltnp 'sport = :5900' 2>/dev/null | tail -n +2 || true)"
+    if [ -n "$EXISTING_5900" ]; then
+        echo "Warning: TCP port 5900 is already in use:" >&2
+        echo "$EXISTING_5900" >&2
+        echo "Stop the competing VNC service first (for example: sudo systemctl disable --now wayvnc.service)," >&2
+        echo "otherwise tidaldrift-vnc@${USER_NAME}.service will fail to bind port 5900." >&2
+        echo "" >&2
+    fi
+fi
+
 echo "Setting the VNC password for $USER_NAME (used by macOS Screen Sharing)."
+echo "Note: Classic VNC authentication uses at most 8 characters."
 # Prefer the tigervnc-prefixed binary: on systems where RealVNC is also
 # installed, plain vncpasswd resolves to RealVNC's incompatible tool.
 if command -v tigervncpasswd >/dev/null 2>&1; then

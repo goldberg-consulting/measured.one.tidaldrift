@@ -18,10 +18,12 @@ struct DeviceDetailSheet: View {
     @State private var speedTestError: String?
     @State private var speedTestProgress = ""
     @State private var speedTestTask: Task<Void, Never>?
+    @State private var showSpeedTestDetails = false
     @State private var optimizedApplied = false
     @State private var isOpeningAppControl = false
     @State private var forgotMetalPassword = false
     @State private var confirmForgetLogin = false
+    @State private var showAddressesPopover = false
 
     enum WakeResult {
         case success
@@ -109,13 +111,47 @@ struct DeviceDetailSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(device.name)
+                Text(device.displayName)
                     .font(.title2)
                     .fontWeight(.semibold)
 
-                Text(device.ipAddress)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    Text(device.ipAddress)
+                        .font(.subheadline.monospaced())
+                        .foregroundColor(.secondary)
+
+                    if device.connectionAddresses.count > 1 {
+                        Button {
+                            showAddressesPopover.toggle()
+                        } label: {
+                            Label("\(device.connectionAddresses.count) addresses", systemImage: "network")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .popover(isPresented: $showAddressesPopover) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("\(device.displayName) Addresses").font(.headline)
+                                Text("TidalDrift automatically picks a reachable route.")
+                                    .font(.caption).foregroundColor(.secondary)
+                                ForEach(device.connectionAddresses, id: \.self) { address in
+                                    let kind = device.networkAddresses?.first { $0.address == address }?.kind ?? .other
+                                    HStack {
+                                        Image(systemName: kind == .wifi ? "wifi" : "network")
+                                        Text(kind.label)
+                                        Spacer()
+                                        Text(address).monospaced()
+                                        if device.lastConnectedAddress == address {
+                                            Image(systemName: "checkmark").help("Last used route")
+                                        }
+                                    }
+                                    .font(.caption)
+                                }
+                            }
+                            .padding(14)
+                            .frame(minWidth: 280)
+                        }
+                    }
+                }
 
                 HStack(spacing: 6) {
                     StatusIndicator(isOnline: device.isOnline, size: 8)
@@ -141,20 +177,29 @@ struct DeviceDetailSheet: View {
 
 
     private var connectionSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Quick Connect")
                 .font(.headline)
 
-            HStack(spacing: 12) {
+            LazyVGrid(columns: columns, spacing: 10) {
+                if device.services.contains(.localCast) {
+                    ConnectButton(
+                        title: "LocalCast",
+                        icon: "bolt.fill",
+                        isLoading: viewModel.isConnecting
+                    ) {
+                        Task { await viewModel.connect(to: .localCast) }
+                    }
+                }
+
                 if device.services.contains(.screenSharing) {
                     ConnectButton(
-                        title: "Screen Share",
+                        title: "Screen Share (VNC)",
                         icon: "rectangle.on.rectangle",
                         isLoading: viewModel.isConnecting
                     ) {
-                        Task {
-                            await viewModel.connect(to: .screenSharing)
-                        }
+                        Task { await viewModel.connect(to: .screenSharing) }
                     }
                 }
 
@@ -164,20 +209,35 @@ struct DeviceDetailSheet: View {
                         icon: "folder",
                         isLoading: viewModel.isConnecting
                     ) {
-                        Task {
-                            await viewModel.connect(to: .fileSharing)
-                        }
+                        Task { await viewModel.connect(to: .fileSharing) }
+                    }
+                }
+
+                if device.services.contains(.ssh) || device.isTidalDriftPeer {
+                    ConnectButton(
+                        title: "SSH",
+                        icon: "terminal",
+                        isLoading: viewModel.isConnecting
+                    ) {
+                        Task { await viewModel.connect(to: .ssh) }
+                    }
+                }
+
+                if device.services.contains(.tidalDrop) {
+                    ConnectButton(
+                        title: "Send Files",
+                        icon: "shippingbox",
+                        isLoading: false
+                    ) {
+                        TidalTransferWindow.shared.show()
                     }
                 }
             }
 
             HStack {
-                Toggle("Trust this device", isOn: Binding(
-                    get: { viewModel.isTrusted },
-                    set: { _ in viewModel.toggleTrust() }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                Text("Check reachability before connecting")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 Spacer()
 
@@ -391,21 +451,32 @@ struct DeviceDetailSheet: View {
             .help("Choose a higher rate to check delivery closer to your streaming settings. The test stays below half the measured TCP speed.")
 
             if let r = speedTestResult {
-                VStack(alignment: .leading, spacing: 6) {
-                    speedRow("Latency", String(format: "%.1f ms (±%.1f jitter)", r.rttMs, r.jitterMs))
-                    speedRow("TCP down", String(format: "%.1f Mbps", r.downloadMbps))
-                    speedRow("TCP up", String(format: "%.1f Mbps", r.uploadMbps))
-                    speedRow("UDP down", deliverySummary(r.downloadUDP))
-                    speedRow("UDP up", deliverySummary(r.uploadUDP))
-                    Text(String(format: "UDP targets: ↓ %.1f Mbps · ↑ %.1f Mbps", r.downloadUDP.targetMbps, r.uploadUDP.targetMbps))
-                        .font(.caption)
-                    Text(String(format: "UDP jitter: ↓ %.2f ms · ↑ %.2f ms", r.downloadUDP.jitterMs, r.uploadUDP.jitterMs))
-                        .font(.caption)
-                    Text(r.route).font(.caption2).textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        speedMetricCard(title: "Latency", value: String(format: "%.1f ms", r.rttMs))
+                        speedMetricCard(title: "Download", value: String(format: "%.0f Mbps", r.downloadMbps))
+                        speedMetricCard(title: "Upload", value: String(format: "%.0f Mbps", r.uploadMbps))
+                    }
+
                     Text(r.deliveryVerdict)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    DisclosureGroup("Technical Details (iperf3)", isExpanded: $showSpeedTestDetails) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            speedRow("RTT jitter", String(format: "±%.1f ms", r.jitterMs))
+                            speedRow("UDP down", deliverySummary(r.downloadUDP))
+                            speedRow("UDP up", deliverySummary(r.uploadUDP))
+                            Text(String(format: "UDP targets: ↓ %.1f Mbps · ↑ %.1f Mbps", r.downloadUDP.targetMbps, r.uploadUDP.targetMbps))
+                                .font(.caption)
+                            Text(String(format: "UDP jitter: ↓ %.2f ms · ↑ %.2f ms", r.downloadUDP.jitterMs, r.uploadUDP.jitterMs))
+                                .font(.caption)
+                            Text(r.route).font(.caption2).textSelection(.enabled)
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption)
                 }
 
                 if r.downloadMbps > 0 {
@@ -416,7 +487,7 @@ struct DeviceDetailSheet: View {
             } else if let speedTestError {
                 Text(speedTestError).font(.caption).foregroundColor(.orange)
             } else {
-                Text("Tests TCP speed and paced UDP delivery with iperf3 in about 30 seconds. Both Macs need the current app. Choose the delivery test rate above; slower connections are tested at a lower rate.")
+                Text("Measures LAN latency, throughput, and UDP packet delivery (~30s). Requires TidalDrift on both Macs.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -460,7 +531,7 @@ struct DeviceDetailSheet: View {
                 .disabled(optimizedApplied)
 
                 if optimizedApplied {
-                    Text("Applies on the next session")
+                    Text("Applied to LocalCast settings")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -477,7 +548,26 @@ struct DeviceDetailSheet: View {
         defaults.set(rec.dropToNewest, forKey: "localCastDropToNewest")
         defaults.set(rec.lossRecovery, forKey: "localCastLossRecovery")
         defaults.set(rec.codec, forKey: "localCastCodec")
+        LocalCastService.shared.streamingTuning.maxDimensionOverride = nil
+        LocalCastService.shared.applyLiveResilienceSettingsFromDefaults()
+        LocalCastService.shared.scheduleStreamingSettingsApply()
         optimizedApplied = true
+    }
+
+    private func speedMetricCard(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
     }
 
     private func speedRow(_ label: String, _ value: String) -> some View {
@@ -545,36 +635,48 @@ struct DeviceDetailSheet: View {
                 }
             }
 
-            Divider()
+            if device.supportsLocalCastHost {
+                Divider()
 
-            Button {
-                isOpeningAppControl = true
-                Task { @MainActor in
-                    defer { isOpeningAppControl = false }
-                    do { try await LocalCastService.shared.openAppControl(for: device) }
-                    catch is CancellationError { return }
-                    catch { viewModel.connectionError = error.localizedDescription }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isOpeningAppControl {
-                        ProgressView().scaleEffect(0.6)
-                    } else {
-                        Image(systemName: "macwindow.on.rectangle")
+                Button {
+                    isOpeningAppControl = true
+                    Task { @MainActor in
+                        defer { isOpeningAppControl = false }
+                        do {
+                            try await LocalCastService.shared.openAppControl(for: device)
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            viewModel.connectionError = error.localizedDescription
+                        }
                     }
-                    Text("LocalCast + App Control")
+                } label: {
+                    HStack(spacing: 6) {
+                        if isOpeningAppControl {
+                            ProgressView().scaleEffect(0.6)
+                        } else {
+                            Image(systemName: "macwindow.on.rectangle")
+                        }
+                        Text("LocalCast + App Control")
+                    }
                 }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(isOpeningAppControl || device.localCastAuthRequired == false)
-            .help("Show the LocalCast viewer with a panel to focus or isolate a remote app.")
+                .buttonStyle(.borderedProminent)
+                .disabled(isOpeningAppControl || device.localCastAuthRequired == false)
+                .help("Open the LocalCast viewer with a panel to focus or isolate a remote app.")
 
-            Text(device.localCastAuthRequired == false
-                 ? "This Mac is sharing a view-only stream. Enable authentication on the host to control its apps."
-                 : "Start Metal Streaming on the remote Mac. The viewer and app controls share one connection. Isolate hides the other apps on the host.")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(device.localCastAuthRequired == false
+                     ? "This Mac is sharing a view-only stream. Set a LocalCast password on the host to control its apps."
+                     : "Requires LocalCast Host enabled on the remote Mac. Isolate hides other apps on the host.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Divider()
+                Text("Linux and Raspberry Pi hosts support Screen Share (VNC) and SSH. LocalCast requires a Mac host.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(16)
         .background(
@@ -616,8 +718,12 @@ struct DeviceDetailSheet: View {
                         PeerInfoRow(label: "Memory", value: "\(memory) GB RAM", icon: "memorychip")
                     }
 
-                    if let macOS = device.peerMacOSVersion, !macOS.isEmpty {
-                        PeerInfoRow(label: "macOS", value: macOS, icon: "applelogo")
+                    if let osVersion = device.peerMacOSVersion, !osVersion.isEmpty {
+                        PeerInfoRow(
+                            label: device.isLinuxPeer ? "OS" : "macOS",
+                            value: osVersion,
+                            icon: device.isLinuxPeer ? "terminal" : "applelogo"
+                        )
                     }
 
                     if let user = device.peerUserName, !user.isEmpty {
@@ -663,7 +769,7 @@ struct DeviceDetailSheet: View {
                             Task { await viewModel.updateLogin(.forget) }
                         }
                     } message: {
-                        Text("Remove the saved username and any password stored by older versions of TidalDrift. Your Metal Streaming password stays saved.")
+                        Text("Remove the saved username and any password stored by older versions of TidalDrift. Your LocalCast password stays saved.")
                     }
                 }
             }
@@ -685,30 +791,32 @@ struct DeviceDetailSheet: View {
                     .font(.caption)
                     .foregroundColor(.orange)
             } else {
-                Text("Save a username in Keychain for connections from Details. Screen Sharing, Finder and Terminal handle passwords.")
+                Text("Used automatically for Screen Share, File Share, and SSH connections from the menu bar and Details. macOS handles passwords.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            Divider()
-            Text("Metal Streaming uses a separate password. Start a cast to enter it.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-            Button(forgotMetalPassword ? "Metal Streaming Password Forgotten" : "Forget Metal Streaming Password") {
-                let account = LocalCastViewerLogin(device: device).account
-                Task { @MainActor in
-                    do {
-                        try await Task.detached {
-                            try KeychainService.shared.deleteCredential(for: account)
-                        }.value
-                        forgotMetalPassword = true
-                    } catch {
-                        viewModel.credentialError = error.localizedDescription
+            if device.supportsLocalCastHost {
+                Divider()
+                Text("LocalCast uses a separate host password. Start a LocalCast session to enter it.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Button(forgotMetalPassword ? "LocalCast Password Forgotten" : "Forget LocalCast Password") {
+                    let account = LocalCastViewerLogin(device: device).account
+                    Task { @MainActor in
+                        do {
+                            try await Task.detached {
+                                try KeychainService.shared.deleteCredential(for: account)
+                            }.value
+                            forgotMetalPassword = true
+                        } catch {
+                            viewModel.credentialError = error.localizedDescription
+                        }
                     }
                 }
+                .disabled(forgotMetalPassword)
+                .controlSize(.small)
             }
-            .disabled(forgotMetalPassword)
-            .controlSize(.small)
 
             if let credentialError = viewModel.credentialError {
                 Text(credentialError)

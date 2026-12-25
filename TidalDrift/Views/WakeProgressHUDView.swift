@@ -53,7 +53,7 @@ struct WakeProgressHUDView: View {
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
                 Spacer()
-                Button("Dismiss") {
+                Button("Cancel") {
                     tracker.cancelCurrent()
                 }
                 .controlSize(.small)
@@ -78,12 +78,12 @@ struct WakeProgressHUDView: View {
 
     private func serviceLabel(_ service: DiscoveredDevice.ServiceType) -> String {
         switch service {
-        case .screenSharing, .tidalDrift: return "Screen Share"
+        case .screenSharing, .tidalDrift: return "Screen Share (VNC)"
         case .fileSharing: return "File Share"
         case .afp: return "AFP"
         case .ssh: return "SSH"
-        case .localCast: return "Metal Stream"
-        case .tidalDrop: return "TidalDrop"
+        case .localCast: return "LocalCast"
+        case .tidalDrop: return "Tidal Transfer"
         }
     }
 }

@@ -12,7 +12,7 @@ struct TidalDriftAppIcon: View {
 
 enum TidalDriftMenuBarIcon {
     // One continuous crest with a cutout broad enough for a non-Retina menu bar.
-    static func image() -> NSImage {
+    static func image(active: Bool = false) -> NSImage {
         let icon = NSImage(size: NSSize(width: 20, height: 18), flipped: true) { _ in
             let wave = NSBezierPath()
             wave.move(to: NSPoint(x: 19.5, y: 12))
@@ -23,6 +23,13 @@ enum TidalDriftMenuBarIcon {
             wave.close()
             NSColor.black.setFill()
             wave.fill()
+
+            if active {
+                // Subtle corner activity dot (rendered as template monochrome)
+                // when actively hosting LocalCast or accepting Tidal Transfer.
+                let dot = NSBezierPath(ovalIn: NSRect(x: 15.0, y: 1.0, width: 4.5, height: 4.5))
+                dot.fill()
+            }
             return true
         }
         icon.isTemplate = true

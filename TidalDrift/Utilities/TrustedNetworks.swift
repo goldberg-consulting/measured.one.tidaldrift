@@ -287,7 +287,7 @@ final class TrustedNetworks: ObservableObject {
     func requireTrust() async throws {
         await refresh()
         guard active != nil else {
-            throw LocalCastError.connectionFailed("Metal is blocked on this network. Review Trusted Networks in Settings → Security.")
+            throw LocalCastError.connectionFailed("LocalCast is blocked on this network. Trust this network in the menu bar or Settings → Security.")
         }
         if polling == nil {
             polling = Task {

@@ -57,4 +57,16 @@ struct DeviceUsernameStore {
     func forget() throws {
         for account in accounts { try keychain.deleteCredential(for: account) }
     }
+
+    /// Passive Keychain lookup (never triggers a biometric prompt) for quick
+    /// connections initiated from the menu bar.
+    static func rememberedUsername(
+        for device: DiscoveredDevice,
+        keychain: DeviceUsernameKeychain = KeychainService.shared
+    ) -> String? {
+        guard case .remembered(let value) = try? DeviceUsernameStore(device: device, keychain: keychain).load(unlock: false) else {
+            return nil
+        }
+        return Self.hint(value)
+    }
 }

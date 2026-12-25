@@ -7,6 +7,10 @@ struct CleanupDuplicatesView: View {
     @State private var showDeleteConfirmation = false
     @State private var deleteResult: String?
     
+    private var duplicateInstallations: [InstallationInfo] {
+        installations.filter { $0.url.path != Bundle.main.bundlePath }
+    }
+
     var body: some View {
         VStack(spacing: 16) {
             headerSection
@@ -14,7 +18,7 @@ struct CleanupDuplicatesView: View {
             if isScanning {
                 ProgressView("Scanning for TidalDrift installations...")
                     .padding()
-            } else if installations.isEmpty {
+            } else if duplicateInstallations.isEmpty {
                 emptyState
             } else {
                 installationsList
@@ -86,7 +90,7 @@ struct CleanupDuplicatesView: View {
                 
                 Spacer()
                 
-                Text("\(installations.count) found")
+                Text("\(duplicateInstallations.count) duplicate\(duplicateInstallations.count == 1 ? "" : "s")")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -137,14 +141,9 @@ struct CleanupDuplicatesView: View {
             
             Spacer()
             
-            if !installations.isEmpty {
+            if !duplicateInstallations.isEmpty {
                 Button {
-                    // Select all except current
-                    selectedInstallations = Set(
-                        installations
-                            .filter { $0.url.path != Bundle.main.bundlePath }
-                            .map { $0.url }
-                    )
+                    selectedInstallations = Set(duplicateInstallations.map(\.url))
                 } label: {
                     Text("Select All Duplicates")
                 }

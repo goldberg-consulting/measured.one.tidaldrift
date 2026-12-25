@@ -113,6 +113,9 @@ class ClientSession: ObservableObject {
     /// title surface if per-app streaming returns.
     @Published var streamingTargetName: String = "Full Display"
 
+    /// Currently isolated remote app PID (nil when all host apps are visible).
+    @Published var isolatedAppPID: Int32?
+
     let device: DiscoveredDevice
     private var hostEndpoint: NWEndpoint?
     // Retain only for the user's explicit close. No automatic sends use it.
@@ -748,6 +751,7 @@ class ClientSession: ObservableObject {
         clearRecoveryState()
 
         stopClipboardSync()
+        isolatedAppPID = nil
 
         // Tell the host we are leaving so it can re-arm auth immediately
         // instead of waiting out the idle timeout. Encrypted under the
@@ -988,7 +992,7 @@ class ClientSession: ObservableObject {
         }
     }
 
-    /// Ask the host to hide all apps except one. Dormant.
+    /// Ask the host to hide all apps except one.
     func requestIsolateApp(processID: pid_t, appName: String) {
         guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         struct IsolateRequest: Encodable {
@@ -1004,13 +1008,15 @@ class ClientSession: ObservableObject {
                 payload: payload
             )
             transport.send(packet: packet, to: endpoint)
+            isolatedAppPID = processID
         } catch {
             lcDebug("❌ ClientSession: Failed to encode isolate request: \(error)")
         }
     }
 
-    /// Ask the host to unhide apps hidden by a previous isolate request. Dormant.
+    /// Ask the host to unhide apps hidden by a previous isolate request.
     func requestRestoreApps() {
+        isolatedAppPID = nil
         guard authenticated, transport.sessionKey != nil, let endpoint = hostEndpoint else { return }
         let packet = LocalCastPacket(
             type: .restoreAppsRequest,

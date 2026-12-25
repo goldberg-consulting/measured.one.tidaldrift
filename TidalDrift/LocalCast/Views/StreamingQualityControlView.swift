@@ -63,14 +63,23 @@ struct StreamingQualityControlView: View {
     
     private var masterSlider: some View {
         VStack(spacing: 6) {
-            // Preset labels above the slider
+            // Clickable preset snap buttons above the slider
             HStack {
                 ForEach(Array(StreamingTuning.presetValues.enumerated()), id: \.offset) { _, preset in
-                    Text(preset.name)
-                        .font(.system(.caption2, design: .rounded))
-                        .fontWeight(isNearPreset(preset.quality) ? .bold : .regular)
-                        .foregroundStyle(isNearPreset(preset.quality) ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            tuning.quality = preset.quality
+                        }
+                    } label: {
+                        Text(preset.name)
+                            .font(.system(.caption2, design: .rounded))
+                            .fontWeight(isNearPreset(preset.quality) ? .bold : .regular)
+                            .foregroundStyle(isNearPreset(preset.quality) ? .primary : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Snap quality slider to \(preset.name)")
                 }
             }
             

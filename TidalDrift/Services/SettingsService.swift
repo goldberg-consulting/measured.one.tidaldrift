@@ -29,7 +29,6 @@ class SettingsService {
         _ = setLaunchAtLogin(settings.launchAtLogin)
         applyTheme(settings.theme)
         Task { @MainActor in
-            (NSApp.delegate as? AppDelegate)?.setMenuBarIconVisible(settings.showMenuBarIcon)
             NetworkDiscoveryService.shared.applySettings(settings)
         }
     }

@@ -169,7 +169,7 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
             case .afp: return "AFP"
             case .ssh: return "SSH"
             case .tidalDrift: return "TidalDrift"
-            case .tidalDrop: return "TidalDrop"
+            case .tidalDrop: return "Tidal Transfer"
             case .localCast: return "LocalCast"
             }
         }
@@ -241,7 +241,42 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
         }
     }
     
+    var isRaspberryPiPeer: Bool {
+        let candidates = [peerModelName, peerMacOSVersion, name, hostname]
+            .compactMap { $0?.lowercased() }
+        return candidates.contains { $0.contains("raspberry") || $0.contains("raspbian") }
+    }
+
+    var isLinuxPeer: Bool {
+        if isRaspberryPiPeer { return true }
+        let candidates = [peerMacOSVersion, peerModelName]
+            .compactMap { $0?.lowercased() }
+        let markers = ["linux", "debian", "ubuntu", "fedora", "arch", "alpine", "centos", "rhel", "suse"]
+        return candidates.contains { value in markers.contains { value.contains($0) } }
+    }
+
+    var peerBadgeLabel: String? {
+        if isRaspberryPiPeer { return "Pi" }
+        if isLinuxPeer { return "Linux" }
+        return isTidalDriftPeer ? "TD" : nil
+    }
+
+    /// LocalCast hosting requires a Mac (ScreenCaptureKit + VideoToolbox).
+    var supportsLocalCastHost: Bool {
+        !isLinuxPeer
+    }
+
+    var supportsFileShare: Bool {
+        services.contains(.fileSharing) || services.contains(.afp) || (isTidalDriftPeer && !isLinuxPeer)
+    }
+
     var deviceIcon: String {
+        if isRaspberryPiPeer {
+            return "cpu"
+        }
+        if isLinuxPeer {
+            return "server.rack"
+        }
         let lowercaseName = name.lowercased()
         if lowercaseName.contains("imac") {
             return "desktopcomputer"
