@@ -8,7 +8,7 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
     @AppStorage("localCastMatchViewerDisplay") var matchViewerDisplay = false
-    @AppStorage("localCastInputRateLimit") var inputRateLimit = 120
+    @AppStorage("localCastInputRateLimit") var inputRateLimit = 0
     @AppStorage("localCastMaxDimension") var maxDimension = 0
     @AppStorage("localCastDropToNewest") var dropToNewest = true
     @AppStorage("localCastLossRecovery") var lossRecovery = true
@@ -174,8 +174,8 @@ struct LocalCastSettingsView: View {
                     }
                     .disabled(codec != .hevc)
                     .help(
-                        "HEVC color profile. Auto negotiates 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) "
-                        + "when both Macs support it in hardware; falls back to 8-bit 4:2:0 for H.264 or older hardware."
+                        "HEVC color profile. Auto selects 10-bit 4:2:0 (Main10) for zero-copy capture and "
+                        + "VideoToolbox low-latency rate control; 10-bit 4:2:2 (Main42210) trades extra latency for sharpest chroma."
                     )
 
                     Picker("Color Space", selection: $colorSpaceMode) {
@@ -271,11 +271,11 @@ struct LocalCastSettingsView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             Picker("Input rate limit", selection: $inputRateLimit) {
-                                Text("60 / sec").tag(60)
-                                Text("120 / sec (default)").tag(120)
+                                Text("120 / sec").tag(120)
                                 Text("240 / sec").tag(240)
                                 Text("500 / sec").tag(500)
-                                Text("Unlimited").tag(0)
+                                Text("1000 / sec").tag(1000)
+                                Text("Unlimited (default)").tag(0)
                             }
                         }
                     }

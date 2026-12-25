@@ -571,6 +571,7 @@ final class StreamingP2Tests: XCTestCase {
         XCTAssertTrue(encoder.flushPendingFrames())
         let packet = try XCTUnwrap(collector.packets.first)
         decoder.decode(packet)
+        decoder.waitForAsynchronousFrames()
         let decoded = try XCTUnwrap(collector.decodedBuffers.first)
         return (decoded, encoder.activeColorProfile, encoder.activeColorSpaceMode)
     }

@@ -45,7 +45,18 @@ extension HostSession {
         let tuning = streamingParameters
         let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
                                              enabled: configuration.thermalThrottle)
-        let requested = min(tuning?.fps ?? frameRate, thermal.frameRateCap)
+        let viewerHz = viewerDisplayProfile?.maxRefreshRate ?? 120
+        let fastLAN = profileLock.withLock { _fastLANActive }
+        let baseRequested: Int
+        if let tuning {
+            baseRequested = tuning.fps
+        } else if fastLAN && viewerHz >= 120 {
+            baseRequested = 120
+        } else {
+            baseRequested = frameRate
+        }
+        let harmonicTarget = StreamingTuning.harmonicFps(requested: baseRequested, displayRefreshRate: viewerHz)
+        let requested = min(harmonicTarget, thermal.frameRateCap)
         let bitrate = max(5, Int(Double(effectiveBitrateMbps) * thermal.bitrateScale))
         let quality = tuning?.quality ?? configuration.encoderQuality
         for codec in preferred == .hevc ? [preferred, .h264] : [preferred] {

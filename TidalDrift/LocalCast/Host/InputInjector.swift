@@ -41,8 +41,63 @@ enum ModifierKey {
 class InputInjector {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "InputInjector")
     private var inputCount = 0
-    private var lastPermissionCheck: Date?
     private var hasLoggedPermissionWarning = false
+
+    // Cached HID event source, main display bounds, and Accessibility trust
+    // status to avoid per-event CoreGraphics/tccd IPC on the UDP receive queue.
+    private let eventSource = CGEventSource(stateID: .hidSystemState)
+    private let cacheLock = NSLock()
+    private var cachedDisplayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
+    private var cachedAccessibilityTrusted: Bool?
+    private var cachedAccessibilityUpdatedAt: TimeInterval = -.infinity
+    private static let accessibilityCacheTTL: TimeInterval = 5.0
+    private var displayChangeObserver: NSObjectProtocol?
+
+    init() {
+        displayChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.refreshMainDisplayBounds()
+        }
+    }
+
+    deinit {
+        if let observer = displayChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func refreshMainDisplayBounds() {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        cacheLock.lock()
+        cachedDisplayBounds = bounds
+        cacheLock.unlock()
+    }
+
+    private var mainDisplayBounds: CGRect {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedDisplayBounds
+    }
+
+    private func cachedHasAccessibilityPermission() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        cacheLock.lock()
+        if let cached = cachedAccessibilityTrusted,
+           now - cachedAccessibilityUpdatedAt < Self.accessibilityCacheTTL {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        let trusted = AXIsProcessTrusted()
+        cacheLock.lock()
+        cachedAccessibilityTrusted = trusted
+        cachedAccessibilityUpdatedAt = now
+        cacheLock.unlock()
+        return trusted
+    }
 
     /// Modifier keys the client pressed but has not released. Injected modifier
     /// key-downs latch at the HID level, so a release that never arrives leaves
@@ -86,7 +141,15 @@ class InputInjector {
         /// scroll wheel (deltas are lines). The host must inject with the
         /// matching CGScrollEventUnit or wheel scrolling is ~20x too slow.
         /// Position is normalized within the video; nil supports older viewers.
-        case scroll(deltaX: Double, deltaY: Double, precise: Bool, position: CGPoint? = nil)
+        /// `phase` and `momentumPhase` carry `RemoteScrollPhase` wire codes.
+        case scroll(
+            deltaX: Double,
+            deltaY: Double,
+            precise: Bool,
+            position: CGPoint? = nil,
+            phase: UInt8 = 0,
+            momentumPhase: UInt8 = 0
+        )
     }
     
     /// Check if we have Accessibility permission (required for input injection)
@@ -298,9 +361,8 @@ class InputInjector {
         } else {
             // Full display mode — normalized coords map to the full display
             // in Quartz space (y=0 is top, y=1 is bottom).
-            // Use CGDisplayBounds which is documented to return the display rect
-            // in the global display coordinate space (points, not pixels).
-            let displayBounds = CGDisplayBounds(CGMainDisplayID())
+            // Use cached CGDisplayBounds refreshed on screen parameter changes.
+            let displayBounds = mainDisplayBounds
             return CGPoint(
                 x: displayBounds.origin.x + x * displayBounds.width,
                 y: displayBounds.origin.y + y * displayBounds.height
@@ -311,9 +373,9 @@ class InputInjector {
     func inject(_ input: RemoteInput) {
         inputCount += 1
         
-        // Check and log permission status periodically
+        // Check and log permission status periodically using the 5s cache.
         if inputCount == 1 || inputCount % 100 == 0 {
-            let hasPermission = hasAccessibilityPermission
+            let hasPermission = cachedHasAccessibilityPermission()
             if !hasPermission && !hasLoggedPermissionWarning {
                 lcDebug("🚨 InputInjector: Accessibility permission DENIED - input will not work!")
                 lcDebug("🚨 InputInjector: Go to System Settings > Privacy & Security > Accessibility and enable TidalDrift")
@@ -330,7 +392,7 @@ class InputInjector {
             if let bounds = captureBounds {
                 lcDebug("🎮 InputInjector: captureBounds: origin=(\(Int(bounds.origin.x)),\(Int(bounds.origin.y))) size=(\(Int(bounds.width))x\(Int(bounds.height)))")
             } else {
-                let db = CGDisplayBounds(CGMainDisplayID())
+                let db = mainDisplayBounds
                 lcDebug("🎮 InputInjector: Full display mode, displayBounds=(\(Int(db.origin.x)),\(Int(db.origin.y)),\(Int(db.width))x\(Int(db.height)))")
             }
         }
@@ -355,7 +417,7 @@ class InputInjector {
                 moveType = .mouseMoved
                 moveButton = .left
             }
-            guard let event = CGEvent(mouseEventSource: nil, mouseType: moveType, mouseCursorPosition: point, mouseButton: moveButton) else {
+            guard let event = CGEvent(mouseEventSource: eventSource, mouseType: moveType, mouseCursorPosition: point, mouseButton: moveButton) else {
                 if inputCount <= 5 { logger.error("❌ Failed to create mouseMove event") }
                 return
             }
@@ -373,7 +435,7 @@ class InputInjector {
             }
             let type: CGEventType = button == 0 ? .leftMouseDown : (button == 1 ? .rightMouseDown : .otherMouseDown)
             guard let mouseButton = CGMouseButton(rawValue: UInt32(button)),
-                  let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton) else {
+                  let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton) else {
                 lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseDown CGEvent at norm(\(x), \(y))")
                 return
             }
@@ -387,7 +449,7 @@ class InputInjector {
             let point = normalizedToScreenCoordinates(x: x, y: y)
             let type: CGEventType = button == 0 ? .leftMouseUp : (button == 1 ? .rightMouseUp : .otherMouseUp)
             guard let mouseButton = CGMouseButton(rawValue: UInt32(button)),
-                  let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton) else {
+                  let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton) else {
                 lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseUp CGEvent at norm(\(x), \(y))")
                 return
             }
@@ -401,7 +463,7 @@ class InputInjector {
             guard let flags = Self.keystrokeFlags(keyCode: keyCode, modifiers: modifiers, scoped: captureBounds != nil) else {
                 return
             }
-            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) else {
+            guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) else {
                 return
             }
             event.flags = flags
@@ -416,7 +478,7 @@ class InputInjector {
             guard let flags = Self.keystrokeFlags(keyCode: keyCode, modifiers: modifiers, scoped: captureBounds != nil) else {
                 return
             }
-            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+            guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
                 return
             }
             event.flags = flags
@@ -425,11 +487,13 @@ class InputInjector {
             heldStateLock.unlock()
             event.post(tap: .cghidEventTap)
             
-        case .scroll(let deltaX, let deltaY, let precise, let position):
+        case .scroll(let deltaX, let deltaY, let precise, let position, let phase, let momentumPhase):
             let location = position.map { normalizedToScreenCoordinates(x: $0.x, y: $0.y) }
             heldStateLock.lock()
             let event = scrollEventBuilder.makeEvent(
-                deltaX: deltaX, deltaY: deltaY, precise: precise, location: location)
+                deltaX: deltaX, deltaY: deltaY, precise: precise, location: location,
+                phase: phase, momentumPhase: momentumPhase, source: eventSource
+            )
             heldStateLock.unlock()
             guard let event else { return }
             event.post(tap: .cghidEventTap)
@@ -507,7 +571,7 @@ extension InputInjector.RemoteInput {
             var m = modifiers.bigEndian
             withUnsafeBytes(of: &k) { data.append(contentsOf: $0) }
             withUnsafeBytes(of: &m) { data.append(contentsOf: $0) }
-        case .scroll(let deltaX, let deltaY, let precise, let position):
+        case .scroll(let deltaX, let deltaY, let precise, let position, let phase, let momentumPhase):
             data.append(6)
             var dx = deltaX.bitPattern.bigEndian
             var dy = deltaY.bitPattern.bigEndian
@@ -520,6 +584,10 @@ extension InputInjector.RemoteInput {
                 var y = Double(position.y).bitPattern.bigEndian
                 withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
                 withUnsafeBytes(of: &y) { data.append(contentsOf: $0) }
+                if phase != 0 || momentumPhase != 0 {
+                    data.append(phase)
+                    data.append(momentumPhase)
+                }
             }
         }
         return data
@@ -566,14 +634,24 @@ extension InputInjector.RemoteInput {
             let precise = data.count >= 18 ? data[17] == 1 : true
             guard dx.isFinite, dy.isFinite else { return nil }
             var position: CGPoint?
+            var phase: UInt8 = 0
+            var momentumPhase: UInt8 = 0
             if data.count > 18 {
                 guard data.count >= 34 else { return nil }
                 let x = Double(bitPattern: u64(18..<26))
                 let y = Double(bitPattern: u64(26..<34))
                 guard x.isFinite, y.isFinite else { return nil }
                 position = CGPoint(x: x, y: y)
+                if data.count > 34 {
+                    guard data.count >= 36 else { return nil }
+                    phase = data[34]
+                    momentumPhase = data[35]
+                }
             }
-            return .scroll(deltaX: dx, deltaY: dy, precise: precise, position: position)
+            return .scroll(
+                deltaX: dx, deltaY: dy, precise: precise,
+                position: position, phase: phase, momentumPhase: momentumPhase
+            )
         default:
             return nil
         }

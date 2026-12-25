@@ -268,9 +268,7 @@ class UDPTransport {
     private func resetReassemblyStateLocked() {
         reassemblyEpoch &+= 1
         completedVideoIDs = Array(repeating: nil, count: completedVideoIDs.count)
-        fragmentBuffers.removeAll()
-        fragmentCounts.removeAll()
-        frameDroppable.removeAll()
+        reassemblySlabs.removeAll()
         parityBuffers.removeAll()
         qParityBuffers.removeAll()
         bufferedFragmentBytes = 0
@@ -280,14 +278,12 @@ class UDPTransport {
 
     /// Forget every buffer for one frame. Must be called with `fragmentLock` held.
     private func dropFrameLocked(_ frameId: UInt32) {
-        let dataBytes = fragmentBuffers[frameId]?.values.reduce(0) { $0 + $1.count } ?? 0
+        let dataBytes = reassemblySlabs[frameId]?.storedBytes ?? 0
         let parityBytes = parityBuffers[frameId]?.values.reduce(0) { $0 + $1.count } ?? 0
         let qParityBytes = qParityBuffers[frameId]?.values.reduce(0) { $0 + $1.count } ?? 0
         let freed = dataBytes + parityBytes + qParityBytes
         bufferedFragmentBytes = max(0, bufferedFragmentBytes - freed)
-        fragmentBuffers.removeValue(forKey: frameId)
-        fragmentCounts.removeValue(forKey: frameId)
-        frameDroppable.removeValue(forKey: frameId)
+        reassemblySlabs.removeValue(forKey: frameId)
         parityBuffers.removeValue(forKey: frameId)
         qParityBuffers.removeValue(forKey: frameId)
     }
@@ -318,10 +314,8 @@ class UDPTransport {
     }
     private var frameCounter: UInt32 = 0 // Protected by fragmentLock
     
-    // Fragment reassembly
-    private var fragmentBuffers: [UInt32: [UInt16: Data]] = [:] // frameId -> [fragmentIndex -> data]
-    private var fragmentCounts: [UInt32: UInt16] = [:] // frameId -> totalFragments
-    private var frameDroppable: [UInt32: Bool] = [:]   // frameId -> droppable (video) vs reliable (tile)
+    // Fragment reassembly (flat single-allocation slab per in-flight frame)
+    private var reassemblySlabs: [UInt32: FragmentReassemblySlab] = [:]
     private let fragmentLock = NSLock()
     // Final FEC parity normally arrives *after* the last data fragment. Remember
     // delivered video within a bounded window so parity and duplicates cannot
@@ -337,7 +331,7 @@ class UDPTransport {
     var dropToNewestEnabled = UserDefaults.standard.object(forKey: "localCastDropToNewest") as? Bool ?? true
     private var highestFrameId: UInt32 = 0
     static let defaultInFlightFrameWindow: UInt32 = 4
-    static let fastLANInFlightFrameWindow: UInt32 = 16
+    static let fastLANInFlightFrameWindow: UInt32 = 4
     /// Reassembly slack before drop-to-newest prunes a frame. Widened in Fast
     /// LAN so a brief receiver stall during a burst does not manufacture a loss.
     /// Read only on the transport queue under fragmentLock.
@@ -960,7 +954,15 @@ class UDPTransport {
             let noFragmentData = FragmentHeader.unfragmented(data)
             
             if let media, let scheduler = scheduler() {
-                scheduler.enqueue([noFragmentData], on: connection, kind: media)
+                if scheduler.canBypassIfIdle(for: connection, kind: media, pacing: .immediate) {
+                    sendBurst([noFragmentData][...], on: connection)
+                } else {
+                    scheduler.enqueue([noFragmentData], on: connection, kind: media)
+                }
+                return
+            }
+            if packet.type == .inputEvent {
+                connection.send(content: noFragmentData, completion: .idempotent)
                 return
             }
             let packetType = packet.type // Capture for closure
@@ -968,8 +970,6 @@ class UDPTransport {
                 if let error = error {
                     self?.logger.error("UDP send error: \(error.localizedDescription)")
                     lcDebug("❌ UDPTransport: Send error for \(packetType): \(error.localizedDescription)")
-                } else if packetType == .inputEvent {
-                    lcDebug("✅ UDPTransport: Input packet sent successfully")
                 }
             })
         }
@@ -989,7 +989,11 @@ class UDPTransport {
     private func sendFragmented(data: Data, on connection: NWConnection, droppable: Bool, media: MediaSendScheduler.FrameKind?) {
         guard let packet = fragment(data, droppable: droppable) else { return }
         if let media, let scheduler = scheduler() {
-            scheduler.enqueue(packet.datagrams, on: connection, kind: media, pacing: packet.pacing)
+            if scheduler.canBypassIfIdle(for: connection, kind: media, pacing: packet.pacing) {
+                sendBurst(packet.datagrams[...], on: connection)
+            } else {
+                scheduler.enqueue(packet.datagrams, on: connection, kind: media, pacing: packet.pacing)
+            }
         } else if packet.pacing == .immediate {
             sendBurst(packet.datagrams[...], on: connection)
         } else {
@@ -1474,17 +1478,19 @@ class UDPTransport {
 
         // header.totalFragments is the data fragment count, carried on both
         // data and parity fragments.
-        if fragmentBuffers[realFrameId] == nil {
-            fragmentBuffers[realFrameId] = [:]
-            fragmentCounts[realFrameId] = header.totalFragments
-            frameDroppable[realFrameId] = droppable
-        } else if fragmentCounts[realFrameId] != header.totalFragments || frameDroppable[realFrameId] != droppable {
+        if reassemblySlabs[realFrameId] == nil {
+            reassemblySlabs[realFrameId] = FragmentReassemblySlab(
+                totalFragments: header.totalFragments,
+                droppable: droppable
+            )
+        } else if let existing = reassemblySlabs[realFrameId],
+                  existing.totalFragments != header.totalFragments || existing.droppable != droppable {
             return false
         }
 
         // A parity fragment goes into a separate buffer so it never counts
-        // toward frame completion; a data fragment is stored normally. Either
-        // way, FEC recovery on the affected block can fill in missing data.
+        // toward frame completion; a data fragment writes directly into the
+        // frame's flat reassembly slab.
         if isParity {
             let isQParity = (header.fragmentIndex & Self.fecQParityFlag) != 0
             if isQParity {
@@ -1500,9 +1506,11 @@ class UDPTransport {
             }
             recoverBlock(realFrameId, blockIndex: blockIndex, totalFragments: Int(header.totalFragments))
         } else {
-            if let existing = fragmentBuffers[realFrameId]?[header.fragmentIndex] { return existing == payload }
-            bufferedFragmentBytes += payload.count
-            fragmentBuffers[realFrameId]?[header.fragmentIndex] = Data(payload)
+            guard var slab = reassemblySlabs[realFrameId] else { return false }
+            let result = slab.insertData(index: header.fragmentIndex, payload: payload)
+            guard result.accepted else { return false }
+            reassemblySlabs[realFrameId] = slab
+            bufferedFragmentBytes += result.byteDelta
             recoverBlock(realFrameId, blockIndex: header.fragmentIndex / UInt16(Self.fecBlockSize), totalFragments: Int(header.totalFragments))
         }
         return true
@@ -1534,7 +1542,7 @@ class UDPTransport {
         // Single fragment (no reassembly needed)
         if header.totalFragments == 1 {
             guard header.fragmentIndex == 0 else { return }
-            deliverUnfragmented(Data(payload), count: count, from: endpoint)
+            deliverUnfragmented(payload, count: count, from: endpoint)
             return
         }
         
@@ -1600,46 +1608,35 @@ class UDPTransport {
         var lostIncomplete = false
         if dropToNewestEnabled, highestFrameId > inFlightFrameWindow {
             let cutoff = highestFrameId - inFlightFrameWindow
-            for (fid, frags) in fragmentBuffers where fid < cutoff && (frameDroppable[fid] ?? true) {
-                if frags.count < Int(fragmentCounts[fid] ?? 0) { lostIncomplete = true }
-                dropFrameLocked(fid)
+            let staleIDs = reassemblySlabs.compactMap { fid, slab -> UInt32? in
+                guard fid < cutoff && slab.droppable else { return nil }
+                if !slab.isComplete { lostIncomplete = true }
+                return fid
             }
+            for fid in staleIDs { dropFrameLocked(fid) }
         }
 
         // Memory backstop (covers never-completing tiles and the drop-to-newest
         // off case): evict the oldest buffered frame while over either cap.
         // Never evict the frame we are about to test for completion.
-        while fragmentBuffers.count > maxBufferedFrames || bufferedFragmentBytes > maxBufferedBytes,
-              let oldest = fragmentBuffers.keys.filter({ $0 != realFrameId }).min() {
+        while reassemblySlabs.count > maxBufferedFrames || bufferedFragmentBytes > maxBufferedBytes,
+              let oldest = reassemblySlabs.keys.filter({ $0 != realFrameId }).min() {
             dropFrameLocked(oldest)
         }
         
         // Check if we have all fragments
-        let received = fragmentBuffers[realFrameId]?.count ?? 0
-        let total = Int(fragmentCounts[realFrameId] ?? 0)
-        
-        if total > 0, received == total {
-            // Take the fragments out under the lock, but do the multi-megabyte
-            // concatenation after releasing it. Growing an unreserved Data by
-            // repeated append while holding fragmentLock stalled every other
-            // incoming fragment for the duration of a keyframe reassembly.
-            let fragments = fragmentBuffers[realFrameId] ?? [:]
+        if var completedSlab = reassemblySlabs[realFrameId], completedSlab.isComplete {
+            let total = Int(completedSlab.totalFragments)
             let epoch = reassemblyEpoch
+            let fullData = completedSlab.takeCompletedData()
             dropFrameLocked(realFrameId)
             fragmentLock.unlock()
-
-            var fullData = Data(capacity: fragments.values.reduce(0) { $0 + $1.count })
-            for i in 0..<UInt16(total) {
-                if let fragmentData = fragments[i] {
-                    fullData.append(fragmentData)
-                }
-            }
             
-            // Parse and deliver (decrypt if needed)
+            // Parse and deliver (decrypt if needed) — zero final concatenation copy.
             if let (packet, wasAuthenticated) = decryptAndParse(fullData) {
                 if droppable, packet.type == .videoFrame {
                     // Only record a validated packet. A reset can occur during
-                    // concatenation or decryption outside the reassembly lock.
+                    // decryption outside the reassembly lock.
                     fragmentLock.lock()
                     guard epoch == reassemblyEpoch else { fragmentLock.unlock(); return }
                     completedVideoIDs[slot] = realFrameId
@@ -1662,7 +1659,7 @@ class UDPTransport {
     /// fragment is recoverable whenever the final block's Q parity carries its
     /// 2-byte trailing length.
     private func recoverBlock(_ frameId: UInt32, blockIndex: UInt16, totalFragments: Int) {
-        guard totalFragments > 0, var frags = fragmentBuffers[frameId] else { return }
+        guard totalFragments > 0, var slab = reassemblySlabs[frameId] else { return }
         let pParity = parityBuffers[frameId]?[blockIndex]
         let qParity = qParityBuffers[frameId]?[blockIndex]
         guard pParity != nil || qParity != nil else { return }
@@ -1673,15 +1670,14 @@ class UDPTransport {
         let lastFrameIndex = totalFragments - 1
 
         // Derive the sender's payload size from P parity (always padded to
-        // payloadSize), or from Q parity / an earlier full data fragment when
-        // P itself was lost in a burst.
+        // payloadSize), or from Q parity / the slab's stride when P was lost.
         guard let payloadSize = inferPayloadSize(
-            pParity: pParity, qParity: qParity, frags: frags,
+            pParity: pParity, qParity: qParity, slab: slab,
             blockEnd: blockEnd, totalFragments: totalFragments
         ) else { return }
 
         var missing: [Int] = []
-        for i in blockStart..<blockEnd where frags[UInt16(i)] == nil {
+        for i in blockStart..<blockEnd where !slab.hasFragment(UInt16(i)) {
             missing.append(i)
         }
         guard !missing.isEmpty, missing.count <= 2 else { return }
@@ -1697,11 +1693,11 @@ class UDPTransport {
         }()
         if missing.contains(lastFrameIndex), lastFragmentLength == nil { return }
 
-        func trim(_ bytes: [UInt8], for index: Int) -> Data {
+        func lengthFor(_ index: Int) -> Int {
             if index == lastFrameIndex, let length = lastFragmentLength {
-                return Data(bytes.prefix(length))
+                return length
             }
-            return Data(bytes)
+            return payloadSize
         }
 
         if missing.count == 1 {
@@ -1709,23 +1705,24 @@ class UDPTransport {
             let recovered: [UInt8]
             if let pParity {
                 guard let bytes = recoverSingleFromP(
-                    pParity: pParity, frags: frags, blockRange: blockStart..<blockEnd,
+                    pParity: pParity, slab: slab, blockRange: blockStart..<blockEnd,
                     missingIndex: missingIndex, payloadSize: payloadSize
                 ) else { return }
                 recovered = bytes
             } else if let qParity {
                 guard let bytes = recoverSingleFromQ(
-                    qParity: qParity, frags: frags, blockRange: blockStart..<blockEnd,
+                    qParity: qParity, slab: slab, blockRange: blockStart..<blockEnd,
                     missingIndex: missingIndex, payloadSize: payloadSize
                 ) else { return }
                 recovered = bytes
             } else {
                 return
             }
-            let data = trim(recovered, for: missingIndex)
-            frags[UInt16(missingIndex)] = data
-            fragmentBuffers[frameId] = frags
-            bufferedFragmentBytes += data.count
+            bufferedFragmentBytes += slab.ensureStride(payloadSize)
+            bufferedFragmentBytes += slab.insertRecovered(
+                index: UInt16(missingIndex), bytes: recovered, length: lengthFor(missingIndex)
+            )
+            reassemblySlabs[frameId] = slab
             _fecRecovered += 1
             return
         }
@@ -1748,16 +1745,17 @@ class UDPTransport {
             for k in 0..<min(b.count, payloadSize) { qSyndrome[k] ^= b[k] }
         }
         for i in blockStart..<blockEnd where i != missingA && i != missingB {
-            guard let frag = frags[UInt16(i)] else { return }
             let products = Self.fecProducts[i - blockStart]
-            frag.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-                let n = min(b.count, payloadSize)
+            let found = slab.withFragmentBytes(UInt16(i)) { buf -> Bool in
+                let n = min(buf.count, payloadSize)
                 for k in 0..<n {
-                    let byte = b[k]
+                    let byte = buf[k]
                     pSyndrome[k] ^= byte
                     qSyndrome[k] ^= products[Int(byte)]
                 }
+                return true
             }
+            guard found == true else { return }
         }
 
         var recoveredA = [UInt8](repeating: 0, count: payloadSize)
@@ -1769,32 +1767,33 @@ class UDPTransport {
             recoveredB[k] = pSyndrome[k] ^ a
         }
 
-        let dataA = trim(recoveredA, for: missingA)
-        let dataB = trim(recoveredB, for: missingB)
-        frags[UInt16(missingA)] = dataA
-        frags[UInt16(missingB)] = dataB
-        fragmentBuffers[frameId] = frags
-        bufferedFragmentBytes += dataA.count + dataB.count
+        bufferedFragmentBytes += slab.ensureStride(payloadSize)
+        bufferedFragmentBytes += slab.insertRecovered(
+            index: UInt16(missingA), bytes: recoveredA, length: lengthFor(missingA)
+        )
+        bufferedFragmentBytes += slab.insertRecovered(
+            index: UInt16(missingB), bytes: recoveredB, length: lengthFor(missingB)
+        )
+        reassemblySlabs[frameId] = slab
         _fecRecovered += 2
     }
 
     private func inferPayloadSize(
-        pParity: Data?, qParity: Data?, frags: [UInt16: Data],
+        pParity: Data?, qParity: Data?, slab: FragmentReassemblySlab,
         blockEnd: Int, totalFragments: Int
     ) -> Int? {
         if let pParity { return pParity.count }
         guard let qParity else { return nil }
         if blockEnd < totalFragments { return qParity.count }
-        let lastFrameIndex = UInt16(totalFragments - 1)
-        if let nonLast = frags.first(where: { $0.key < lastFrameIndex })?.value.count,
-           qParity.count == nonLast || qParity.count == nonLast + 2 {
-            return nonLast
+        if let stride = slab.knownStride,
+           qParity.count == stride || qParity.count == stride + 2 {
+            return stride
         }
         return nil
     }
 
     private func recoverSingleFromP(
-        pParity: Data, frags: [UInt16: Data], blockRange: Range<Int>,
+        pParity: Data, slab: FragmentReassemblySlab, blockRange: Range<Int>,
         missingIndex: Int, payloadSize: Int
     ) -> [UInt8]? {
         var recovered = [UInt8](repeating: 0, count: payloadSize)
@@ -1802,14 +1801,18 @@ class UDPTransport {
             for k in 0..<min(b.count, payloadSize) { recovered[k] ^= b[k] }
         }
         for i in blockRange where i != missingIndex {
-            guard let frag = frags[UInt16(i)] else { return nil }
-            xorInto(&recovered, fragment: frag, payloadSize: payloadSize)
+            let found = slab.withFragmentBytes(UInt16(i)) { buf -> Bool in
+                let n = min(buf.count, payloadSize)
+                for k in 0..<n { recovered[k] ^= buf[k] }
+                return true
+            }
+            guard found == true else { return nil }
         }
         return recovered
     }
 
     private func recoverSingleFromQ(
-        qParity: Data, frags: [UInt16: Data], blockRange: Range<Int>,
+        qParity: Data, slab: FragmentReassemblySlab, blockRange: Range<Int>,
         missingIndex: Int, payloadSize: Int
     ) -> [UInt8]? {
         let blockStart = blockRange.lowerBound
@@ -1820,24 +1823,19 @@ class UDPTransport {
             for k in 0..<min(b.count, payloadSize) { qSyndrome[k] ^= b[k] }
         }
         for i in blockRange where i != missingIndex {
-            guard let frag = frags[UInt16(i)] else { return nil }
             let products = Self.fecProducts[i - blockStart]
-            frag.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-                let n = min(b.count, payloadSize)
-                for k in 0..<n { qSyndrome[k] ^= products[Int(b[k])] }
+            let found = slab.withFragmentBytes(UInt16(i)) { buf -> Bool in
+                let n = min(buf.count, payloadSize)
+                for k in 0..<n { qSyndrome[k] ^= products[Int(buf[k])] }
+                return true
             }
+            guard found == true else { return nil }
         }
         var recovered = [UInt8](repeating: 0, count: payloadSize)
         for k in 0..<payloadSize {
             recovered[k] = Self.gfMul(qSyndrome[k], invCoeff)
         }
         return recovered
-    }
-
-    private func xorInto(_ target: inout [UInt8], fragment: Data, payloadSize: Int) {
-        fragment.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-            for k in 0..<min(b.count, payloadSize) { target[k] ^= b[k] }
-        }
     }
 
     /// GF(256) multiply with primitive polynomial 0x11d (represented as 0x1d
@@ -1884,7 +1882,7 @@ class UDPTransport {
         guard !data.isEmpty else { return nil }
         let key = sessionKey
         
-        if data[0] == SessionCrypto.encryptedFlag {
+        if data[data.startIndex] == SessionCrypto.encryptedFlag {
             // Encrypted payload — need session key
             guard let key = key else {
                 logger.warning("Received encrypted packet but no session key set")
@@ -1902,7 +1900,7 @@ class UDPTransport {
             logger.warning("Rejected non-encrypted packet after session key establishment")
             return nil
         }
-        guard data[0] == SessionCrypto.plaintextFlag,
+        guard data[data.startIndex] == SessionCrypto.plaintextFlag,
               let unwrapped = SessionCrypto.unwrapPlaintext(data),
               let packet = LocalCastPacket.deserialize(unwrapped) else { return nil }
         return (packet, false)

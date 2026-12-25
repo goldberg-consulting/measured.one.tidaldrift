@@ -77,9 +77,11 @@ enum VideoColorProfile: String, Codable, Equatable, CaseIterable, Sendable {
         switch mode {
         case .standard8Bit:
             return .sdr8Bit420
-        case .highColor10Bit:
+        case .auto, .highColor10Bit:
+            // Auto prefers Main10 (10-bit 4:2:0) so capture stays zero-copy YCbCr
+            // and VideoToolbox retains EnableLowLatencyRateControl = true.
             return canMain10 ? .hevc10Bit420 : .sdr8Bit420
-        case .chroma42210Bit, .auto:
+        case .chroma42210Bit:
             if canMain42210 { return .hevc10Bit422 }
             if canMain10 { return .hevc10Bit420 }
             return .sdr8Bit420

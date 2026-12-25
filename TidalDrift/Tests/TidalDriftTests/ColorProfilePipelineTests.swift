@@ -52,9 +52,15 @@ final class ColorProfilePipelineTests: XCTestCase {
             viewerProfile: fullViewer, viewerAuthenticated: true
         ), .sdr8Bit420)
 
-        // Auto & 4:2:2 pick 10-bit 4:2:2 when both ends support it, stepping down cleanly.
+        // Auto prefers low-latency zero-copy Main10 (10-bit 4:2:0) to preserve
+        // EnableLowLatencyRateControl; explicit chroma42210Bit selects 10-bit 4:2:2
+        // when both ends support it and steps down cleanly.
         XCTAssertEqual(VideoColorProfile.negotiate(
             codec: .hevc, mode: .auto, hostCapabilities: fullHost,
+            viewerProfile: fullViewer, viewerAuthenticated: true
+        ), .hevc10Bit420)
+        XCTAssertEqual(VideoColorProfile.negotiate(
+            codec: .hevc, mode: .chroma42210Bit, hostCapabilities: fullHost,
             viewerProfile: fullViewer, viewerAuthenticated: true
         ), .hevc10Bit422)
         XCTAssertEqual(VideoColorProfile.negotiate(
@@ -259,6 +265,7 @@ final class ColorProfilePipelineTests: XCTestCase {
             XCTAssertTrue(encoder.flushPendingFrames())
             let packet = try XCTUnwrap(collector.packets.first)
             decoder.decode(packet)
+            decoder.waitForAsynchronousFrames()
 
             let decoded = try XCTUnwrap(collector.decodedBuffers.first, "Missing decoded frame for \(testCase.profile.rawValue)")
             XCTAssertTrue(decoder.isHardwareAccelerated)

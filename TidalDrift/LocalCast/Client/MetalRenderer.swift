@@ -46,14 +46,19 @@ struct MetalScalingUniforms {
 
 class MetalRenderer: NSObject, MTKViewDelegate {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "MetalRenderer")
-    private let mtkView: MTKView
+    private let hostView: NSView
+    private let mtkView: MTKView?
+    private let metalView: LocalCastMetalView?
+    private let metalLayer: CAMetalLayer?
+    private var displayDriver: MetalDisplayDriver?
+
     private let device: MTLDevice
     private var commandQueue: MTLCommandQueue
     private var pipelineState: MTLRenderPipelineState?
     private var nv12PipelineState: MTLRenderPipelineState?
     private var canvasBGRAPipelineState: MTLRenderPipelineState?
     private var canvasNV12PipelineState: MTLRenderPipelineState?
-    
+
     private var textureCache: CVMetalTextureCache?
 
     /// A decoded frame plus the references that keep its IOSurface alive. The
@@ -77,14 +82,6 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     }
 
     // MARK: - Adaptive jitter buffer
-    //
-    // Frames arrive in clumps (the link's ±30-40 ms jitter), so presenting each
-    // one the instant it decodes makes motion play back unevenly even when no
-    // frame is lost. We queue decoded frames and release them on a steady,
-    // time-based cadence (the measured source interval), decoupled from both
-    // bursty arrival and the display refresh rate. The buffer depth adapts to
-    // measured jitter: deeper when the link is jittery, ~1 frame when it's
-    // clean, so we add only as much latency as smoothness requires.
     private let frameQueueLock = NSLock()
     private var frameQueue: [DecodedFrame] = []
     private let collectNetworkDetails = UserDefaults.standard.bool(forKey: "localCastNetworkDiagnostics")
@@ -96,6 +93,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         presentationSkips = 0
         return count
     }
+
     private var lastPresentedFrame: DecodedFrame?
     // The decode worker and display link share this clock under frameQueueLock.
     private var playback = VideoPlaybackClock()
@@ -119,19 +117,47 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    // MARK: - Presentation and pause control
+    // MARK: - Presentation & off-main-thread state
 
-    /// Both callbacks run on the main queue. The display clock is updated
-    /// only after successful GPU execution AND drawable presentation.
+    /// Invoked directly from Metal completion/presentation callbacks (zero
+    /// per-frame `DispatchQueue.main.async` overhead). Callers needing MainActor
+    /// UI updates should dispatch only on state transitions.
     var onFramePresented: (() -> Void)?
-    private(set) var lastPresentationTime: TimeInterval?
     var onRenderError: ((String) -> Void)?
+
+    private let presentationLock = NSLock()
     private var presentation = MetalPresentation()
-    var displayedSequence: UInt32? { presentation.displayedSequence }
-    private var presentationDirty = true
+    private var _lastPresentationTime: TimeInterval?
+    private var _presentationDirty = true
+    private var _activeColorSpace: MetalColorSpaceSelection = .srgb
+    private var _sourceWidth: Int = 0
+    private var _sourceHeight: Int = 0
+    private var _currentDrawableSize: CGSize = .zero
+
+    var lastPresentationTime: TimeInterval? {
+        presentationLock.withLock { _lastPresentationTime }
+    }
+
+    var displayedSequence: UInt32? {
+        presentationLock.withLock { presentation.displayedSequence }
+    }
+
+    var activeColorSpace: MetalColorSpaceSelection {
+        presentationLock.withLock { _activeColorSpace }
+    }
+
+    var usesDedicatedRenderThread: Bool { displayDriver != nil }
+
+    /// Serializes GPU encoding resources (`commandQueue`, `canvasTexture`,
+    /// `vertices`, `lastDrawableSize`) between the dedicated render thread and
+    /// occasional main-thread resets/rebuilds.
+    private let renderLock = NSLock()
     private var lastErrorTime: CFTimeInterval?
-    private var canvasTexture: MTLTexture? // Main thread only
-    private(set) var activeColorSpace: MetalColorSpaceSelection = .srgb // Main thread only
+    private var canvasTexture: MTLTexture?
+    private var vertices: MTLBuffer?
+    private var texCoords: MTLBuffer?
+    private var identityVertices: MTLBuffer?
+    private var lastDrawableSize: CGSize = .zero
 
     // Decoder and display link share this small inbox, never the GPU canvas.
     private var pendingTiles = PendingCanvasTiles() // frameQueueLock
@@ -177,9 +203,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
         if disconnected { resetPresentation() }
         if wasPaused != isPaused {
-            presentation.invalidateCallbacks()
-            presentationDirty = true
-            mtkView.isPaused = isPaused
+            presentationLock.withLock {
+                presentation.invalidateCallbacks()
+                _presentationDirty = true
+            }
+            displayDriver?.setPaused(isPaused)
+            mtkView?.isPaused = isPaused
         }
     }
 
@@ -188,10 +217,14 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     func retryPresentation() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isPresentationPaused else { return }
-            self.presentationDirty = true
-            self.mtkView.isPaused = true
-            self.mtkView.draw()
-            self.mtkView.isPaused = self.isPresentationPaused
+            self.presentationLock.withLock { self._presentationDirty = true }
+            if let driver = self.displayDriver {
+                driver.requestImmediateRender()
+            } else if let view = self.mtkView {
+                view.isPaused = true
+                view.draw()
+                view.isPaused = self.isPresentationPaused
+            }
         }
     }
 
@@ -199,15 +232,19 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// when a transport session is rebuilt. Called on the main thread.
     func resetPresentation() {
         dispatchPrecondition(condition: .onQueue(.main))
-        presentation.invalidateCallbacks()
-        presentationDirty = true
-        lastErrorTime = nil
-        lastPresentationTime = nil
-        canvasTexture = nil
-        sourceWidth = 0
-        sourceHeight = 0
-        lastDrawableSize = .zero
-        applyColorSpaceIfNeeded(.srgb, on: mtkView)
+        presentationLock.withLock {
+            presentation.invalidateCallbacks()
+            _presentationDirty = true
+            _lastPresentationTime = nil
+            _sourceWidth = 0
+            _sourceHeight = 0
+        }
+        renderLock.withLock {
+            lastErrorTime = nil
+            canvasTexture = nil
+            lastDrawableSize = .zero
+        }
+        applyColorSpaceIfNeeded(.srgb)
         frameQueueLock.lock()
         streamGeneration &+= 1
         frameQueue.removeAll()
@@ -221,7 +258,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     /// transport resets. Retire the old queue without blocking on its GPU work.
     func rebuildPresentation() {
         resetPresentation()
-        mtkView.releaseDrawables()
+        mtkView?.releaseDrawables()
         var cache: CVMetalTextureCache?
         guard let queue = device.makeCommandQueue(),
               CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess,
@@ -229,25 +266,37 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             reportFailure("Metal could not rebuild the display resources.")
             return
         }
-        commandQueue = queue
+        renderLock.withLock { commandQueue = queue }
         frameQueueLock.lock()
         textureCache = cache
         frameQueueLock.unlock()
-        mtkView.isPaused = isPresentationPaused
+        let paused = isPresentationPaused
+        displayDriver?.setPaused(paused)
+        mtkView?.isPaused = paused
     }
 
     private func reportFailure(_ message: String) {
         guard !isPresentationPaused else { return }
-        let now = CACurrentMediaTime()
-        if let lastErrorTime, now - lastErrorTime < 1 { return }
-        lastErrorTime = now
+        let shouldReport: Bool = renderLock.withLock {
+            let now = CACurrentMediaTime()
+            if let lastErrorTime, now - lastErrorTime < 1 { return false }
+            lastErrorTime = now
+            return true
+        }
+        guard shouldReport else { return }
         logger.error("Metal rendering failed: \(message)")
-        onRenderError?(message)
+        if Thread.isMainThread {
+            onRenderError?(message)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.onRenderError?(message) }
+        }
     }
 
     private func reportDecodeFailure(_ message: String, generation: UInt64) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.streamGeneration == generation else { return }
+            guard let self else { return }
+            let sameGeneration = self.frameQueueLock.withLock { self.streamGeneration == generation }
+            guard sameGeneration else { return }
             self.reportFailure(message)
         }
     }
@@ -258,29 +307,18 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return frameQueue.count
     }
 
-    /// MTKView size for input coordinate normalization.
-    var viewSize: CGSize { mtkView.frame.size }
+    /// Metal view size for input coordinate normalization.
+    var viewSize: CGSize { hostView.frame.size }
 
     /// The part of the Metal view actually covered by video, in view points.
-    /// The stream is letterboxed or pillarboxed to preserve its aspect ratio,
-    /// so remote coordinates must be normalized against this rect rather than
-    /// the whole view. Derived from the same source dimensions the vertex
-    /// buffer is built from: input used to letterbox against the last
-    /// resolution callback instead, which disagrees with what is drawn for
-    /// every frame after a host-side resolution change, and permanently in
-    /// tile mode where the canvas size never produces a callback. Main thread
-    /// only, like the source dimensions it reads.
     var videoRect: CGRect {
-        let size = mtkView.frame.size
-        return Self.aspectFitRect(source: CGSize(width: sourceWidth, height: sourceHeight), in: size)
+        let size = hostView.frame.size
+        let source = presentationLock.withLock { CGSize(width: _sourceWidth, height: _sourceHeight) }
+        return Self.aspectFitRect(source: source, in: size)
     }
 
     /// Letterbox (bars top and bottom) or pillarbox (bars left and right)
-    /// `source` inside `view`, preserving the source aspect ratio. The single
-    /// definition of where the video lands: the vertex buffer scales the quad
-    /// by it and input normalizes against it, so the picture and the click
-    /// cannot end up fitted differently. Degenerate inputs fill the view, which
-    /// is what the shader does before a frame has arrived.
+    /// `source` inside `view`, preserving the source aspect ratio.
     static func aspectFitRect(source: CGSize, in view: CGSize) -> CGRect {
         guard source.width > 0, source.height > 0, view.width > 0, view.height > 0 else {
             return CGRect(origin: .zero, size: view)
@@ -295,61 +333,52 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return CGRect(x: (view.width - width) / 2, y: 0, width: width, height: view.height)
     }
 
-    /// Re-read the refresh rate of the screen the view is on. Otherwise this is
-    /// only set at init and on a drawable size change, so dragging the viewer
-    /// between panels of different refresh rates left the display link paced
-    /// for the old one.
+    /// Re-read the refresh rate of the screen the view is on.
     func refreshDisplayLink() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.mtkView.preferredFramesPerSecond = Self.displayMaxFPS(for: self.mtkView)
+            let maxFPS = Self.displayMaxFPS(for: self.hostView)
+            self.displayDriver?.updateMaxFPS(maxFPS)
+            self.mtkView?.preferredFramesPerSecond = maxFPS
+            self.metalView?.updateDrawableSize()
         }
     }
 
-    /// Convert a point from the SwiftUI hosting content view into the MTKView's
-    /// coordinate space. This keeps input aligned in full screen where overlays
-    /// live in the hosting view but the video is rendered by the Metal view.
+    /// Convert a point from the SwiftUI hosting content view into the Metal view's
+    /// coordinate space.
     func viewPoint(fromContentPoint point: NSPoint, in contentView: NSView) -> NSPoint {
         let windowPoint = contentView.convert(point, to: nil)
-        return mtkView.convert(windowPoint, from: nil)
+        return hostView.convert(windowPoint, from: nil)
     }
 
     /// Convert a window-base point (e.g. `NSEvent.locationInWindow`) into the
-    /// MTKView's coordinate space. Input must be normalized against the Metal
-    /// view's own bounds, not the hosting view: with a full-size content view and
-    /// a transparent titlebar SwiftUI insets the Metal view by the top safe area
-    /// in windowed mode, so mapping against the hosting view leaves a vertical
-    /// offset that vanishes in full screen (no titlebar). This routes input
-    /// through the exact surface the video is drawn on.
+    /// Metal view's coordinate space.
     func viewPoint(fromWindowPoint point: NSPoint) -> NSPoint {
-        mtkView.convert(point, from: nil)
+        hostView.convert(point, from: nil)
     }
 
     /// Whether the Metal view uses a flipped (top-left origin) coordinate space.
-    var isViewFlipped: Bool { mtkView.isFlipped }
-    private var vertices: MTLBuffer?
-    private var texCoords: MTLBuffer?
-    /// Full-screen (-1..1) quad, used when converting an NV12 heal frame into
-    /// the BGRA canvas (no letterboxing, the target is exactly source-sized).
-    private var identityVertices: MTLBuffer?
-    
-    // Track source resolution for aspect-ratio-preserving scaling
-    private var sourceWidth: Int = 0
-    private var sourceHeight: Int = 0
-    
-    // Track last drawable size so we recalculate vertices when it changes
-    private var lastDrawableSize: CGSize = .zero
-    
+    var isViewFlipped: Bool { hostView.isFlipped }
+
     deinit {
+        displayDriver?.stop()
+        displayDriver = nil
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }
     }
-    
-    private static let shaderSource = """
+
+    /// Fast zero-`sin()` inline Metal shaders:
+    /// - Mode 0 (1:1): 1-tap nearest luma (bit-exact Retina text).
+    /// - Mode 1 (Lanczos-2 downscale): 8-tap bilinear using exact precomputed
+    ///   Lanczos-2 weights (`wInner = 81/256`, `wOuter = -9/128`, sum `63/64`),
+    ///   eliminating all 32 `sin()` calls per pixel and reusing cross taps for CAS.
+    /// - Mode 2 (Catmull-Rom upscale): 5-tap hardware-bilinear Catmull-Rom
+    ///   (center + N/S/E/W taps) reusing the 4 cardinal taps for CAS sharpening.
+    static let shaderSource = """
         #include <metal_stdlib>
         using namespace metal;
-        
+
         struct VertexOut {
             float4 position [[position]];
             float2 texCoord;
@@ -358,10 +387,10 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         struct ScalingParams {
             float2 sourceSize;
             float2 destSize;
-            uint mode; // 0 = exact 1:1, 1 = Lanczos-2 downscale, 2 = Catmull-Rom bicubic
+            uint mode; // 0 = exact 1:1, 1 = precomputed Lanczos-2 downscale, 2 = 5-tap bilinear Catmull-Rom
             float sharpenStrength;
         };
-        
+
         vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
                                        constant float2 *vertices [[buffer(0)]],
                                        constant float2 *texCoords [[buffer(1)]]) {
@@ -369,21 +398,6 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             out.position = float4(vertices[vertexID], 0.0, 1.0);
             out.texCoord = texCoords[vertexID];
             return out;
-        }
-
-        inline float lanczos2(float x) {
-            float ax = abs(x);
-            if (ax < 1e-5f) return 1.0f;
-            if (ax >= 2.0f) return 0.0f;
-            float px = M_PI_F * ax;
-            return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
-        }
-
-        inline float catmullRom(float x) {
-            float ax = abs(x);
-            if (ax < 1.0f) return (1.5f * ax - 2.5f) * ax * ax + 1.0f;
-            if (ax < 2.0f) return ((-0.5f * ax + 2.5f) * ax - 4.0f) * ax + 2.0f;
-            return 0.0f;
         }
 
         inline float casSharpenScalar(float c, float n, float s, float e, float w, float strength) {
@@ -412,47 +426,61 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             }
             float2 srcSize = max(p.sourceSize, float2(1.0f));
             float2 invSrc = 1.0f / srcSize;
-            float value = 0.0f;
-            float weightSum = 0.0f;
             if (p.mode == 1u) {
+                // Precomputed Lanczos-2 weights at +/-0.5 (9/16) and +/-1.5 (-1/16).
+                // 4 inner box bilinear taps + 4 outer cross bilinear taps, no trig calls.
                 float2 support = max(float2(1.0f), (srcSize / max(p.destSize, float2(1.0f))) * 0.5f);
-                for (int j = -1; j <= 2; ++j) {
-                    float dy = float(j) - 0.5f;
-                    float wy = lanczos2(dy);
-                    for (int i = -1; i <= 2; ++i) {
-                        float dx = float(i) - 0.5f;
-                        float w = lanczos2(dx) * wy;
-                        float2 sampleUV = uv + (float2(dx, dy) * support) * invSrc;
-                        value += tex.sample(linearS, sampleUV).r * w;
-                        weightSum += w;
-                    }
+                float2 halfStep = (0.5f * support) * invSrc;
+                float2 outerStep = (1.5f * support) * invSrc;
+                float i0 = tex.sample(linearS, uv + float2(-halfStep.x, -halfStep.y)).r;
+                float i1 = tex.sample(linearS, uv + float2( halfStep.x, -halfStep.y)).r;
+                float i2 = tex.sample(linearS, uv + float2(-halfStep.x,  halfStep.y)).r;
+                float i3 = tex.sample(linearS, uv + float2( halfStep.x,  halfStep.y)).r;
+                float oN = tex.sample(linearS, uv + float2(0.0f, -outerStep.y)).r;
+                float oS = tex.sample(linearS, uv + float2(0.0f,  outerStep.y)).r;
+                float oE = tex.sample(linearS, uv + float2( outerStep.x, 0.0f)).r;
+                float oW = tex.sample(linearS, uv + float2(-outerStep.x, 0.0f)).r;
+                constexpr float wInner = 81.0f / 256.0f;
+                constexpr float wOuter = -9.0f / 128.0f;
+                constexpr float invTotal = 64.0f / 63.0f;
+                float filtered = clamp(((i0 + i1 + i2 + i3) * wInner + (oN + oS + oE + oW) * wOuter) * invTotal, 0.0f, 1.0f);
+                if (p.sharpenStrength > 0.0f) {
+                    filtered = casSharpenScalar(filtered, i0, i3, i1, i2, p.sharpenStrength);
                 }
-            } else {
-                float2 pixelPos = uv * srcSize - 0.5f;
-                float2 base = floor(pixelPos);
-                float2 fracPos = pixelPos - base;
-                for (int j = -1; j <= 2; ++j) {
-                    float wy = catmullRom(float(j) - fracPos.y);
-                    for (int i = -1; i <= 2; ++i) {
-                        float w = catmullRom(float(i) - fracPos.x) * wy;
-                        float2 sampleUV = (base + float2(float(i), float(j)) + 0.5f) * invSrc;
-                        value += tex.sample(nearestS, sampleUV).r * w;
-                        weightSum += w;
-                    }
-                }
+                return filtered;
             }
-            float filtered = clamp(value / max(weightSum, 1e-5f), 0.0f, 1.0f);
+            // Fast 5-tap hardware-bilinear Catmull-Rom upscale (center + N/S/E/W).
+            float2 samplePos = uv * srcSize;
+            float2 texPos1 = floor(samplePos - 0.5f) + 0.5f;
+            float2 f = samplePos - texPos1;
+            float2 f2 = f * f;
+            float2 f3 = f2 * f;
+            float2 w0 = f2 - 0.5f * (f3 + f);
+            float2 w1 = 1.5f * f3 - 2.5f * f2 + 1.0f;
+            float2 w3 = 0.5f * (f3 - f2);
+            float2 w2 = 1.0f - w0 - w1 - w3;
+            float2 w12 = w1 + w2;
+            float2 offset12 = w2 / max(w12, float2(1e-5f));
+            float2 texPos0 = (texPos1 - 1.0f) * invSrc;
+            float2 texPos3 = (texPos1 + 2.0f) * invSrc;
+            float2 texPos12 = (texPos1 + offset12) * invSrc;
+            float c = tex.sample(linearS, float2(texPos12.x, texPos12.y)).r;
+            float n = tex.sample(linearS, float2(texPos12.x, texPos0.y)).r;
+            float s = tex.sample(linearS, float2(texPos12.x, texPos3.y)).r;
+            float w = tex.sample(linearS, float2(texPos0.x,  texPos12.y)).r;
+            float e = tex.sample(linearS, float2(texPos3.x,  texPos12.y)).r;
+            float wc = w12.x * w12.y;
+            float wn = w12.x * w0.y;
+            float ws = w12.x * w3.y;
+            float ww = w0.x  * w12.y;
+            float we = w3.x  * w12.y;
+            float filtered = clamp((c * wc + n * wn + s * ws + w * ww + e * we) / max(wc + wn + ws + ww + we, 1e-5f), 0.0f, 1.0f);
             if (p.sharpenStrength > 0.0f) {
-                float2 stepUV = 1.0f / max(p.destSize, float2(1.0f));
-                float n = tex.sample(linearS, uv + float2(0.0f, -stepUV.y)).r;
-                float s = tex.sample(linearS, uv + float2(0.0f,  stepUV.y)).r;
-                float e = tex.sample(linearS, uv + float2( stepUV.x, 0.0f)).r;
-                float w = tex.sample(linearS, uv + float2(-stepUV.x, 0.0f)).r;
                 filtered = casSharpenScalar(filtered, n, s, e, w, p.sharpenStrength);
             }
             return filtered;
         }
-        
+
         fragment float4 fragmentShader(VertexOut in [[stage_in]],
                                         texture2d<float> texture [[texture(0)]],
                                         constant ScalingParams &scaling [[buffer(0)]]) {
@@ -463,47 +491,58 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             }
             float2 srcSize = max(scaling.sourceSize, float2(1.0f));
             float2 invSrc = 1.0f / srcSize;
-            float3 rgb = float3(0.0f);
-            float weightSum = 0.0f;
             if (scaling.mode == 1u) {
                 float2 support = max(float2(1.0f), (srcSize / max(scaling.destSize, float2(1.0f))) * 0.5f);
-                for (int j = -1; j <= 2; ++j) {
-                    float dy = float(j) - 0.5f;
-                    float wy = lanczos2(dy);
-                    for (int i = -1; i <= 2; ++i) {
-                        float dx = float(i) - 0.5f;
-                        float w = lanczos2(dx) * wy;
-                        float2 sampleUV = in.texCoord + (float2(dx, dy) * support) * invSrc;
-                        rgb += texture.sample(linearS, sampleUV).rgb * w;
-                        weightSum += w;
-                    }
+                float2 halfStep = (0.5f * support) * invSrc;
+                float2 outerStep = (1.5f * support) * invSrc;
+                float3 i0 = texture.sample(linearS, in.texCoord + float2(-halfStep.x, -halfStep.y)).rgb;
+                float3 i1 = texture.sample(linearS, in.texCoord + float2( halfStep.x, -halfStep.y)).rgb;
+                float3 i2 = texture.sample(linearS, in.texCoord + float2(-halfStep.x,  halfStep.y)).rgb;
+                float3 i3 = texture.sample(linearS, in.texCoord + float2( halfStep.x,  halfStep.y)).rgb;
+                float3 oN = texture.sample(linearS, in.texCoord + float2(0.0f, -outerStep.y)).rgb;
+                float3 oS = texture.sample(linearS, in.texCoord + float2(0.0f,  outerStep.y)).rgb;
+                float3 oE = texture.sample(linearS, in.texCoord + float2( outerStep.x, 0.0f)).rgb;
+                float3 oW = texture.sample(linearS, in.texCoord + float2(-outerStep.x, 0.0f)).rgb;
+                constexpr float wInner = 81.0f / 256.0f;
+                constexpr float wOuter = -9.0f / 128.0f;
+                constexpr float invTotal = 64.0f / 63.0f;
+                float3 filtered = clamp(((i0 + i1 + i2 + i3) * wInner + (oN + oS + oE + oW) * wOuter) * invTotal, 0.0f, 1.0f);
+                if (scaling.sharpenStrength > 0.0f) {
+                    filtered = casSharpenRGB(filtered, i0, i3, i1, i2, scaling.sharpenStrength);
                 }
-            } else {
-                float2 pixelPos = in.texCoord * srcSize - 0.5f;
-                float2 base = floor(pixelPos);
-                float2 fracPos = pixelPos - base;
-                for (int j = -1; j <= 2; ++j) {
-                    float wy = catmullRom(float(j) - fracPos.y);
-                    for (int i = -1; i <= 2; ++i) {
-                        float w = catmullRom(float(i) - fracPos.x) * wy;
-                        float2 sampleUV = (base + float2(float(i), float(j)) + 0.5f) * invSrc;
-                        rgb += texture.sample(nearestS, sampleUV).rgb * w;
-                        weightSum += w;
-                    }
-                }
+                return float4(filtered, 1.0f);
             }
-            float3 filtered = clamp(rgb / max(weightSum, 1e-5f), 0.0f, 1.0f);
+            float2 samplePos = in.texCoord * srcSize;
+            float2 texPos1 = floor(samplePos - 0.5f) + 0.5f;
+            float2 f = samplePos - texPos1;
+            float2 f2 = f * f;
+            float2 f3 = f2 * f;
+            float2 w0 = f2 - 0.5f * (f3 + f);
+            float2 w1 = 1.5f * f3 - 2.5f * f2 + 1.0f;
+            float2 w3 = 0.5f * (f3 - f2);
+            float2 w2 = 1.0f - w0 - w1 - w3;
+            float2 w12 = w1 + w2;
+            float2 offset12 = w2 / max(w12, float2(1e-5f));
+            float2 texPos0 = (texPos1 - 1.0f) * invSrc;
+            float2 texPos3 = (texPos1 + 2.0f) * invSrc;
+            float2 texPos12 = (texPos1 + offset12) * invSrc;
+            float3 c = texture.sample(linearS, float2(texPos12.x, texPos12.y)).rgb;
+            float3 n = texture.sample(linearS, float2(texPos12.x, texPos0.y)).rgb;
+            float3 s = texture.sample(linearS, float2(texPos12.x, texPos3.y)).rgb;
+            float3 w = texture.sample(linearS, float2(texPos0.x,  texPos12.y)).rgb;
+            float3 e = texture.sample(linearS, float2(texPos3.x,  texPos12.y)).rgb;
+            float wc = w12.x * w12.y;
+            float wn = w12.x * w0.y;
+            float ws = w12.x * w3.y;
+            float ww = w0.x  * w12.y;
+            float we = w3.x  * w12.y;
+            float3 filtered = clamp((c * wc + n * wn + s * ws + w * ww + e * we) / max(wc + wn + ws + ww + we, 1e-5f), 0.0f, 1.0f);
             if (scaling.sharpenStrength > 0.0f) {
-                float2 stepUV = 1.0f / max(scaling.destSize, float2(1.0f));
-                float3 n = texture.sample(linearS, in.texCoord + float2(0.0f, -stepUV.y)).rgb;
-                float3 s = texture.sample(linearS, in.texCoord + float2(0.0f,  stepUV.y)).rgb;
-                float3 e = texture.sample(linearS, in.texCoord + float2( stepUV.x, 0.0f)).rgb;
-                float3 w = texture.sample(linearS, in.texCoord + float2(-stepUV.x, 0.0f)).rgb;
                 filtered = casSharpenRGB(filtered, n, s, e, w, scaling.sharpenStrength);
             }
             return float4(filtered, 1.0f);
         }
-        
+
         struct ColorConversion {
             float4 red;
             float4 green;
@@ -530,20 +569,57 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
         """
 
-    init?(mtkView: MTKView) {
-        guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice(),
-              let commandQueue = device.makeCommandQueue() else { return nil }
+    /// Production initializer: drives `LocalCastMetalView`'s `CAMetalLayer` from
+    /// a dedicated high-priority render thread (`CAMetalDisplayLink` on macOS 14+,
+    /// `CVDisplayLink` + render queue on macOS 13) with `maximumDrawableCount = 2`.
+    convenience init?(metalView: LocalCastMetalView) {
+        guard let device = metalView.metalLayer.device ?? MTLCreateSystemDefaultDevice() else { return nil }
+        self.init(
+            hostView: metalView,
+            mtkView: nil,
+            metalView: metalView,
+            metalLayer: metalView.metalLayer,
+            device: device,
+            pixelFormat: metalView.metalLayer.pixelFormat
+        )
+    }
+
+    /// Legacy / unit-test initializer accepting an `MTKView`. Also configures
+    /// `maximumDrawableCount = 2`, the fast zero-`sin()` shader, and lock-based
+    /// presentation callbacks with zero per-frame main-thread hops.
+    convenience init?(mtkView: MTKView) {
+        guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice() else { return nil }
+        self.init(
+            hostView: mtkView,
+            mtkView: mtkView,
+            metalView: nil,
+            metalLayer: mtkView.layer as? CAMetalLayer,
+            device: device,
+            pixelFormat: mtkView.colorPixelFormat
+        )
+    }
+
+    private init?(
+        hostView: NSView,
+        mtkView: MTKView?,
+        metalView: LocalCastMetalView?,
+        metalLayer: CAMetalLayer?,
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat
+    ) {
+        guard let commandQueue = device.makeCommandQueue() else { return nil }
+        self.hostView = hostView
         self.mtkView = mtkView
+        self.metalView = metalView
+        self.metalLayer = metalLayer
         self.device = device
         self.commandQueue = commandQueue
-        
-        // Create texture cache for converting CVPixelBuffer to MTLTexture
+
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess,
               let cache else { return nil }
         self.textureCache = cache
-        
-        // Compile inline shaders (no .metallib in SwiftPM bundle)
+
         var library: MTLLibrary?
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -551,17 +627,14 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         } catch {
             logger.error("🖥️ MetalRenderer: Failed to compile shaders: \(error.localizedDescription)")
         }
-        
-        // Create pipeline states for both the view's pixel format (e.g. bgr10a2Unorm
-        // or bgra8Unorm) and the bgra8Unorm tile/refinement canvas render target.
-        if let library = library,
+
+        if let library,
            let vertexFunc = library.makeFunction(name: "vertexShader"),
            let fragmentFunc = library.makeFunction(name: "fragmentShader"),
            let nv12Func = library.makeFunction(name: "fragmentShaderNV12") {
-            let viewFormat = mtkView.colorPixelFormat
-            self.pipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: fragmentFunc, pixelFormat: viewFormat, logger: logger)
-            self.nv12PipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: nv12Func, pixelFormat: viewFormat, logger: logger)
-            if viewFormat == .bgra8Unorm {
+            self.pipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: fragmentFunc, pixelFormat: pixelFormat, logger: logger)
+            self.nv12PipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: nv12Func, pixelFormat: pixelFormat, logger: logger)
+            if pixelFormat == .bgra8Unorm {
                 self.canvasBGRAPipelineState = self.pipelineState
                 self.canvasNV12PipelineState = self.nv12PipelineState
             } else {
@@ -578,58 +651,55 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             logger.error("🖥️ MetalRenderer: Could not create shader functions")
             self.pipelineState = nil
         }
-        
-        // Create initial vertex buffer for a full-screen quad (will be updated for aspect ratio)
-        let vertexData: [Float] = [
-            -1.0, -1.0,  // Bottom left
-             1.0, -1.0,  // Bottom right
-            -1.0,  1.0,  // Top left
-             1.0,  1.0   // Top right
-        ]
+
+        let vertexData: [Float] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
         self.vertices = device.makeBuffer(bytes: vertexData, length: vertexData.count * MemoryLayout<Float>.stride, options: [])
-        
-        let texCoordData: [Float] = [
-            0.0, 1.0,  // Bottom left
-            1.0, 1.0,  // Bottom right
-            0.0, 0.0,  // Top left
-            1.0, 0.0   // Top right
-        ]
+        let texCoordData: [Float] = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
         self.texCoords = device.makeBuffer(bytes: texCoordData, length: texCoordData.count * MemoryLayout<Float>.stride, options: [])
-        
-        let identityData: [Float] = [
-            -1.0, -1.0,
-             1.0, -1.0,
-            -1.0,  1.0,
-             1.0,  1.0
-        ]
+        let identityData: [Float] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
         self.identityVertices = device.makeBuffer(bytes: identityData, length: identityData.count * MemoryLayout<Float>.stride, options: [])
-        
+
         guard pipelineState != nil, nv12PipelineState != nil,
               canvasBGRAPipelineState != nil, canvasNV12PipelineState != nil,
               vertices != nil, texCoords != nil, identityVertices != nil else { return nil }
         super.init()
-        
-        mtkView.device = device
-        mtkView.delegate = self
-        // Display-linked: draw at the display cadence and release one buffered
-        // frame per measured source interval. The jitter buffer needs a steady
-        // tick to pace against, so we cannot use draw-on-demand here.
-        mtkView.isPaused = false
-        mtkView.enableSetNeedsDisplay = false
-        mtkView.preferredFramesPerSecond = Self.displayMaxFPS(for: mtkView)
-        mtkView.framebufferOnly = true
-        // Default to sRGB; per-frame attachments dynamically upgrade the layer
-        // to Display P3 or BT.2020 PQ + EDR when wide-gamut / HDR frames arrive.
-        if let metalLayer = mtkView.layer as? CAMetalLayer {
-            metalLayer.colorspace = MetalColorSpaceSelection.srgb.cgColorSpace
-            metalLayer.wantsExtendedDynamicRangeContent = false
+
+        // Configure double-buffered swapchain (maximumDrawableCount = 2) and sRGB baseline.
+        let resolvedLayer = metalLayer ?? (mtkView?.layer as? CAMetalLayer)
+        if let resolvedLayer {
+            resolvedLayer.maximumDrawableCount = 2
+            resolvedLayer.colorspace = MetalColorSpaceSelection.srgb.cgColorSpace
+            resolvedLayer.wantsExtendedDynamicRangeContent = false
         }
-        
-        if pipelineState != nil {
-            logger.info("MetalRenderer initialized successfully")
-        } else {
-            logger.error("MetalRenderer initialized but pipeline state is INVALID - video will NOT render!")
+
+        if let mtkView {
+            mtkView.device = device
+            mtkView.delegate = self
+            mtkView.isPaused = false
+            mtkView.enableSetNeedsDisplay = false
+            mtkView.preferredFramesPerSecond = Self.displayMaxFPS(for: mtkView)
+            mtkView.framebufferOnly = true
+            if let layer = mtkView.layer as? CAMetalLayer {
+                layer.maximumDrawableCount = 2
+                layer.colorspace = MetalColorSpaceSelection.srgb.cgColorSpace
+                layer.wantsExtendedDynamicRangeContent = false
+            }
+            presentationLock.withLock { _currentDrawableSize = mtkView.drawableSize }
+        } else if let metalView {
+            let maxFPS = Self.displayMaxFPS(for: metalView)
+            presentationLock.withLock { _currentDrawableSize = metalView.metalLayer.drawableSize }
+            metalView.onDrawableSizeChanged = { [weak self] size in
+                self?.drawableSizeDidChange(size)
+            }
+            displayDriver = MetalDisplayDriver(
+                metalLayer: metalView.metalLayer,
+                maxFPS: maxFPS
+            ) { [weak self] drawable, _, _ in
+                self?.renderTick(suppliedDrawable: drawable)
+            }
         }
+
+        logger.info("MetalRenderer initialized (dedicatedRenderThread=\(self.displayDriver != nil), maxDrawables=2)")
     }
 
     private static func makePipeline(
@@ -647,36 +717,33 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             return nil
         }
     }
-    
-    /// Update vertex buffer to maintain aspect ratio when view/source size changes.
-    /// Pass the view size explicitly to avoid reading a stale `drawableSize`.
-    private func updateVertexBufferForAspectRatio(viewSize: CGSize? = nil) {
-        guard sourceWidth > 0 && sourceHeight > 0 else { return }
-        
-        let size = viewSize ?? mtkView.drawableSize
-        guard size.width > 0 && size.height > 0 else { return }
-        
-        // Skip if nothing changed
+
+    private func drawableSizeDidChange(_ size: CGSize) {
+        presentationLock.withLock {
+            _currentDrawableSize = size
+            _presentationDirty = true
+        }
+        displayDriver?.requestImmediateRender()
+    }
+
+    /// Caller holds `renderLock`.
+    private func updateVertexBufferLocked(sourceWidth: Int, sourceHeight: Int, viewSize size: CGSize) {
+        guard sourceWidth > 0 && sourceHeight > 0, size.width > 0 && size.height > 0 else { return }
         if size == lastDrawableSize && vertices != nil { return }
         lastDrawableSize = size
-        
-        // Scale the clip-space quad by the same fit the input mapping uses.
-        let fit = Self.aspectFitRect(
-            source: CGSize(width: sourceWidth, height: sourceHeight), in: size)
+
+        let fit = Self.aspectFitRect(source: CGSize(width: sourceWidth, height: sourceHeight), in: size)
         let scaleX = Float(fit.width / size.width)
         let scaleY = Float(fit.height / size.height)
-        
-        // Update vertex positions to maintain aspect ratio
         let vertexData: [Float] = [
-            -scaleX, -scaleY,  // Bottom left
-             scaleX, -scaleY,  // Bottom right
-            -scaleX,  scaleY,  // Top left
-             scaleX,  scaleY   // Top right
+            -scaleX, -scaleY,
+            scaleX, -scaleY,
+            -scaleX, scaleY,
+            scaleX, scaleY
         ]
-        
-        self.vertices = device.makeBuffer(bytes: vertexData, length: vertexData.count * MemoryLayout<Float>.stride, options: [])
+        vertices = device.makeBuffer(bytes: vertexData, length: vertexData.count * MemoryLayout<Float>.stride, options: [])
     }
-    
+
     func update(with imageBuffer: CVImageBuffer, sequence: UInt32? = nil) {
         frameQueueLock.lock()
         let generation = streamGeneration
@@ -688,10 +755,6 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         let width = CVPixelBufferGetWidth(imageBuffer)
         let height = CVPixelBufferGetHeight(imageBuffer)
 
-        // Pick the pipeline per frame off the incoming pixel format so a mixed
-        // session renders both: decoded video arrives as 8-bit or 10-bit
-        // biplanar YCbCr (4:2:0 or 4:2:2), and any BGRA buffer uses the single-
-        // texture pipeline.
         let pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
         let isBiPlanarYCbCr = VideoColorConversion.isBiPlanarYCbCr(pixelFormat)
         guard isBiPlanarYCbCr || pixelFormat == kCVPixelFormatType_32BGRA
@@ -707,68 +770,69 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        // Adapt the buffer depth to measured arrival jitter: depth grows with
-        // (jitter / frame interval) so a jittery link gets enough cushion, while
-        // a clean link stays near one frame of latency.
         let now = CACurrentMediaTime()
         frameQueueLock.lock()
         guard generation == streamGeneration, !pauseReasons.contains(.disconnected) else {
             frameQueueLock.unlock()
             return
         }
-        // A new full picture supersedes earlier patches, including patches
-        // from the old resolution that have not been displayed yet.
         pendingTiles = PendingCanvasTiles()
         let cap = VideoPlaybackClock.capacity(_latencyMode)
         playback.arrived(at: now)
         frame.sequence = sequence
         frameQueue.append(frame)
-        // Drop-to-newest if the queue outgrows the cap (we're behind).
         if frameQueue.count > cap {
             if collectNetworkDetails { presentationSkips += frameQueue.count - cap }
             frameQueue.removeFirst(frameQueue.count - cap)
         }
         frameCount += 1
         let count = frameCount
+        let wakeImmediately = _latencyMode == .low && pauseReasons.isEmpty
         frameQueueLock.unlock()
 
+        if wakeImmediately {
+            displayDriver?.requestImmediateRender()
+        }
+
         if count % 120 == 0 {
-            // Flush stale cache entries periodically to bound GPU memory.
             CVMetalTextureCacheFlush(cache, 0)
         }
     }
-    
-    /// Maximum refresh rate of the screen hosting the view (falling back to the
-    /// main screen, then 60). 120 on ProMotion panels, so a 120fps stream is not
-    /// halved by the display link.
+
     private static func displayMaxFPS(for view: NSView) -> Int {
         let fps = (view.window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60
         return fps > 0 ? fps : 60
     }
 
-    // MARK: - MTKViewDelegate
-    
+    // MARK: - MTKViewDelegate (compatibility & unit-test path)
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         logger.info("View size changed to \(size.width)x\(size.height)")
-        // The view has a window by now (and may have moved displays), so refresh
-        // the display-link cap from the hosting screen's real refresh rate.
         view.preferredFramesPerSecond = Self.displayMaxFPS(for: view)
-        // Recalculate aspect ratio using the new size (not the possibly-stale drawableSize)
-        updateVertexBufferForAspectRatio(viewSize: size)
-        presentationDirty = true
-        // Trigger a redraw so the new vertices take effect immediately
+        presentationLock.withLock {
+            _currentDrawableSize = size
+            _presentationDirty = true
+        }
         Task { @MainActor in view.needsDisplay = true }
     }
-    
+
     func draw(in view: MTKView) {
+        presentationLock.withLock { _currentDrawableSize = view.drawableSize }
+        renderTick(suppliedDrawable: nil, mtkView: view)
+    }
+
+    // MARK: - Unified off-main-thread / MTKView render tick
+
+    /// Execute one presentation step. Runs on the dedicated render thread when
+    /// driven by `MetalDisplayDriver`, or on main when called via `MTKView`.
+    func renderTick(suppliedDrawable: CAMetalDrawable?, mtkView: MTKView? = nil) {
         let now = CACurrentMediaTime()
         frameQueueLock.lock()
         guard pauseReasons.isEmpty else { frameQueueLock.unlock(); return }
         let patches = pendingTiles
         pendingTiles = PendingCanvasTiles()
-        // Tiles patch the most recently decoded picture, which may still be in
-        // the jitter queue. Drain through that picture in the same transaction.
-        let newest = !patches.tiles.isEmpty || canvasTexture != nil
+        let hasCanvas = renderLock.withLock { canvasTexture != nil }
+        let newest = !patches.tiles.isEmpty || hasCanvas
         let dequeued = dequeueFrame(now: now, newest: newest)
         let frame = lastPresentedFrame
         frameQueueLock.unlock()
@@ -777,28 +841,52 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             reportFailure("Too many queued screen patches. A fresh picture is required.")
         }
         guard let frame else { return }
+
+        renderLock.lock()
+        defer { renderLock.unlock() }
+
         if dequeued { canvasTexture = nil }
-        let patched = !patches.tiles.isEmpty && composeCanvas(seed: frame, tiles: patches.tiles)
+        let patched = !patches.tiles.isEmpty && composeCanvasLocked(seed: frame, tiles: patches.tiles)
         if dequeued || patched {
-            presentation.pictureChanged(sequence: patched ? (patches.sequence ?? frame.sequence) : frame.sequence)
-            presentationDirty = true
+            presentationLock.withLock {
+                presentation.pictureChanged(sequence: patched ? (patches.sequence ?? frame.sequence) : frame.sequence)
+                _presentationDirty = true
+            }
         }
-        // No GPU work on a static screen, except after a resize, recovery or
-        // visibility change. A failed submission leaves the picture dirty.
-        guard presentationDirty || view.drawableSize != lastDrawableSize else { return }
-        if let canvas = canvasTexture {
-            presentationDirty = !presentTexture(canvas, chroma: nil, srcWidth: canvas.width, srcHeight: canvas.height,
-                                                in: view, retain: nil, colorSpace: frame.colorSpace)
+
+        let currentSize: CGSize
+        if let mtkView {
+            currentSize = mtkView.drawableSize
+        } else if let suppliedDrawable {
+            currentSize = CGSize(width: suppliedDrawable.texture.width, height: suppliedDrawable.texture.height)
         } else {
-            presentationDirty = !presentTexture(frame.texture, chroma: frame.chromaTexture,
-                                                srcWidth: frame.width, srcHeight: frame.height,
-                                                in: view, retain: frame, colorConversion: frame.colorConversion,
-                                                colorSpace: frame.colorSpace)
+            currentSize = presentationLock.withLock { _currentDrawableSize }
         }
+
+        let dirty = presentationLock.withLock { _presentationDirty }
+        guard dirty || currentSize != lastDrawableSize else { return }
+        guard currentSize.width > 0, currentSize.height > 0 else { return }
+
+        let presented: Bool
+        if let canvas = canvasTexture {
+            presented = presentTextureLocked(
+                canvas, chroma: nil, srcWidth: canvas.width, srcHeight: canvas.height,
+                drawableSize: currentSize, suppliedDrawable: suppliedDrawable,
+                mtkView: mtkView, retain: nil, colorSpace: frame.colorSpace
+            )
+        } else {
+            presented = presentTextureLocked(
+                frame.texture, chroma: frame.chromaTexture,
+                srcWidth: frame.width, srcHeight: frame.height,
+                drawableSize: currentSize, suppliedDrawable: suppliedDrawable,
+                mtkView: mtkView, retain: frame, colorConversion: frame.colorConversion,
+                colorSpace: frame.colorSpace
+            )
+        }
+        presentationLock.withLock { _presentationDirty = !presented }
     }
 
-    /// Caller holds frameQueueLock. Release one frame per measured source
-    /// interval unless the low latency mode or a pending canvas needs the newest.
+    /// Caller holds frameQueueLock.
     private func dequeueFrame(now: CFTimeInterval, newest: Bool) -> Bool {
         let count = playback.consume(at: now, queued: frameQueue.count, mode: _latencyMode,
                                      newest: newest, first: lastPresentedFrame == nil)
@@ -809,51 +897,96 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
-    private func applyColorSpaceIfNeeded(_ selection: MetalColorSpaceSelection, on view: MTKView) {
-        guard selection != activeColorSpace else { return }
-        activeColorSpace = selection
-        if let metalLayer = view.layer as? CAMetalLayer {
-            metalLayer.colorspace = selection.cgColorSpace
-            metalLayer.wantsExtendedDynamicRangeContent = selection.wantsExtendedDynamicRange
+    private func applyColorSpaceIfNeeded(_ selection: MetalColorSpaceSelection) {
+        let changed: Bool = presentationLock.withLock {
+            guard selection != _activeColorSpace else { return false }
+            _activeColorSpace = selection
+            return true
         }
-        logger.info("🎨 MetalRenderer: Color space → \(selection.colorSpaceName), EDR=\(selection.wantsExtendedDynamicRange)")
+        guard changed else { return }
+        let applyLayer = { [weak self] in
+            guard let self else { return }
+            let layer = self.metalLayer ?? (self.mtkView?.layer as? CAMetalLayer)
+            if let layer {
+                layer.colorspace = selection.cgColorSpace
+                layer.wantsExtendedDynamicRangeContent = selection.wantsExtendedDynamicRange
+            }
+            self.logger.info("🎨 MetalRenderer: Color space → \(selection.colorSpaceName), EDR=\(selection.wantsExtendedDynamicRange)")
+        }
+        if Thread.isMainThread {
+            applyLayer()
+        } else {
+            DispatchQueue.main.async(execute: applyLayer)
+        }
     }
 
-    /// Draw a texture to the view's drawable with aspect-ratio letterboxing.
-    /// When `chroma` is non-nil the source is NV12 and the YUV->RGB pipeline runs
-    /// (luma at index 0, chroma at index 1); otherwise the BGRA pipeline samples
-    /// `texture` directly. `retain` is held until the GPU finishes so a recycled
-    /// IOSurface can't be overwritten mid-read.
-    private func presentTexture(_ texture: MTLTexture, chroma: MTLTexture?, srcWidth: Int, srcHeight: Int,
-                                in view: MTKView, retain: DecodedFrame?,
-                                colorConversion: VideoColorConversion? = nil,
-                                colorSpace: MetalColorSpaceSelection = .srgb) -> Bool {
-        applyColorSpaceIfNeeded(colorSpace, on: view)
+    /// Caller holds `renderLock`.
+    private func presentTextureLocked(
+        _ texture: MTLTexture, chroma: MTLTexture?, srcWidth: Int, srcHeight: Int,
+        drawableSize currentSize: CGSize,
+        suppliedDrawable: CAMetalDrawable?,
+        mtkView: MTKView?,
+        retain: DecodedFrame?,
+        colorConversion: VideoColorConversion? = nil,
+        colorSpace: MetalColorSpaceSelection = .srgb
+    ) -> Bool {
+        applyColorSpaceIfNeeded(colorSpace)
         let pipeline = chroma != nil ? nv12PipelineState : pipelineState
-        guard let pipeline,
-              let drawable = view.currentDrawable,
-              let renderPassDescriptor = view.currentRenderPassDescriptor else {
+        guard let pipeline else { return false }
+
+        let drawable: CAMetalDrawable
+        let renderPassDescriptor: MTLRenderPassDescriptor
+        if let suppliedDrawable {
+            drawable = suppliedDrawable
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = drawable.texture
+            desc.colorAttachments[0].storeAction = .store
+            renderPassDescriptor = desc
+        } else if let mtkView {
+            guard let viewDrawable = mtkView.currentDrawable,
+                  let viewPass = mtkView.currentRenderPassDescriptor else { return false }
+            drawable = viewDrawable
+            renderPassDescriptor = viewPass
+        } else if let layer = metalLayer, let next = layer.nextDrawable() {
+            drawable = next
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = next.texture
+            desc.colorAttachments[0].storeAction = .store
+            renderPassDescriptor = desc
+        } else {
             return false
         }
 
-        if srcWidth != sourceWidth || srcHeight != sourceHeight {
-            sourceWidth = srcWidth
-            sourceHeight = srcHeight
+        let resolvedSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+        let previousSource = presentationLock.withLock { (_sourceWidth, _sourceHeight) }
+        if srcWidth != previousSource.0 || srcHeight != previousSource.1 {
+            presentationLock.withLock {
+                _sourceWidth = srcWidth
+                _sourceHeight = srcHeight
+            }
             lastDrawableSize = .zero
-            updateVertexBufferForAspectRatio(viewSize: view.drawableSize)
             logger.info("🖥️ MetalRenderer: Source resolution changed to \(srcWidth)x\(srcHeight)")
         }
-        let currentSize = view.drawableSize
-        if currentSize != lastDrawableSize || vertices == nil {
-            updateVertexBufferForAspectRatio(viewSize: currentSize)
+        if resolvedSize != lastDrawableSize || vertices == nil {
+            updateVertexBufferLocked(sourceWidth: srcWidth, sourceHeight: srcHeight, viewSize: resolvedSize)
         }
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(), let vertices else {
             reportFailure("Metal could not prepare a display command.")
             return false
         }
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        renderPassDescriptor.colorAttachments[0].loadAction = .clear
+
+        let sourceSize = CGSize(width: srcWidth, height: srcHeight)
+        let fittedDest = Self.aspectFitRect(source: sourceSize, in: resolvedSize).size
+        let fillsDrawable = abs(fittedDest.width - resolvedSize.width) <= 0.5
+            && abs(fittedDest.height - resolvedSize.height) <= 0.5
+        if fillsDrawable {
+            renderPassDescriptor.colorAttachments[0].loadAction = .dontCare
+        } else {
+            renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            renderPassDescriptor.colorAttachments[0].loadAction = .clear
+        }
+
         guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             reportFailure("Metal could not create a display encoder.")
             return false
@@ -863,8 +996,6 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         renderEncoder.setVertexBuffer(vertices, offset: 0, index: 0)
         renderEncoder.setVertexBuffer(texCoords, offset: 0, index: 1)
         renderEncoder.setFragmentTexture(texture, index: 0)
-        let sourceSize = CGSize(width: srcWidth, height: srcHeight)
-        let fittedDest = Self.aspectFitRect(source: sourceSize, in: currentSize).size
         var scaling = MetalScalingUniforms(source: sourceSize, fittedDest: fittedDest)
         if let chroma, var conversion = colorConversion {
             renderEncoder.setFragmentTexture(chroma, index: 1)
@@ -882,47 +1013,46 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
+    /// Lock-based presentation tracking with ZERO per-frame `DispatchQueue.main.async`
+    /// dispatches on the hot path. Errors hop to main via `reportFailure`.
     private func observePresentation(_ commandBuffer: MTLCommandBuffer, drawable: MTLDrawable, retaining frame: DecodedFrame?) {
-        let ticket = presentation.current
+        let ticket = presentationLock.withLock { presentation.current }
         let receipt = MetalPresentation.Receipt()
         commandBuffer.addCompletedHandler { [weak self] buffer in
             withExtendedLifetime(frame) {}
+            guard let self else { return }
             let error = buffer.status == .completed ? nil : buffer.error?.localizedDescription ?? "Metal display command failed."
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if let error {
-                    if ticket == self.presentation.current { self.presentationDirty = true }
-                    if self.presentation.isPending(ticket) { self.reportFailure(error) }
-                } else {
-                    self.receive(.completed, receipt: receipt, ticket: ticket)
+            if let error {
+                let pending = self.presentationLock.withLock { () -> Bool in
+                    if ticket == self.presentation.current { self._presentationDirty = true }
+                    return self.presentation.isPending(ticket)
                 }
+                if pending { self.reportFailure(error) }
+            } else {
+                self.receive(.completed, receipt: receipt, ticket: ticket)
             }
         }
         drawable.addPresentedHandler { [weak self] drawable in
             let time = drawable.presentedTime
-            DispatchQueue.main.async { [weak self] in
-                self?.receive(.presented(at: time), receipt: receipt, ticket: ticket)
-            }
+            self?.receive(.presented(at: time), receipt: receipt, ticket: ticket)
         }
     }
 
     private func receive(_ event: MetalPresentation.Receipt.Event, receipt: MetalPresentation.Receipt,
                          ticket: MetalPresentation.Ticket) {
-        // A skipped last drawable on a static screen has no successor to
-        // repaint it. Ask the next visible tick to try again.
-        if case .presented(let time) = event, time == 0, ticket == presentation.current {
-            presentationDirty = true
+        let confirmed: Bool = presentationLock.withLock {
+            if case .presented(let time) = event, time == 0, ticket == presentation.current {
+                _presentationDirty = true
+            }
+            guard receipt.record(event), presentation.confirm(ticket) else { return false }
+            _lastPresentationTime = receipt.presentedTime
+            return true
         }
-        if receipt.record(event), presentation.confirm(ticket) {
-            lastPresentationTime = receipt.presentedTime
+        if confirmed {
             onFramePresented?()
         }
     }
 
-    /// Wrap an 8-bit NV12 or 10-bit P010/P210 biplanar YCbCr buffer as two Metal
-    /// textures: plane 0 luma (`.r8Unorm` or `.r16Unorm`) and plane 1 chroma
-    /// (`.rg8Unorm` or `.rg16Unorm`). P010/P210 stores 10-bit samples in the high
-    /// bits of 16-bit unsigned integers, mapping directly to [0, 1] in Metal.
     private func makeNV12Frame(
         _ imageBuffer: CVImageBuffer, width: Int, height: Int,
         cache: CVMetalTextureCache, pixelFormat: OSType
@@ -963,7 +1093,6 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         )
     }
 
-    /// Wrap a packed BGRA (or RGBA) image buffer as a single Metal texture.
     private func makeBGRAFrame(_ imageBuffer: CVImageBuffer, width: Int, height: Int, cache: CVMetalTextureCache, pixelFormat: OSType) -> DecodedFrame? {
         let mtlPixelFormat: MTLPixelFormat = pixelFormat == kCVPixelFormatType_32RGBA ? .rgba8Unorm : .bgra8Unorm
         var cvTexture: CVMetalTexture?
@@ -991,20 +1120,22 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
     // MARK: - Region-aware tiles
 
-    /// Called from the serial decode worker. The display link is the only
-    /// writer of the canvas, so an old tile cannot race a full-frame heal.
     func applyTile(x: Int, y: Int, width: Int, height: Int, bgra: Data, sequence: UInt32? = nil) {
         guard x >= 0, y >= 0, width > 0, height > 0, width <= 16_384, height <= 16_384,
               bgra.count == width * height * 4 else { return }
         frameQueueLock.lock()
-        defer { frameQueueLock.unlock() }
-        guard !pauseReasons.contains(.disconnected), let seed = frameQueue.last ?? lastPresentedFrame,
-              x <= seed.width - width, y <= seed.height - height else { return }
-        pendingTiles.append(.init(x: x, y: y, width: width, height: height, bgra: bgra), sequence: sequence)
+        let wake: Bool
+        if !pauseReasons.contains(.disconnected), let seed = frameQueue.last ?? lastPresentedFrame,
+           x <= seed.width - width, y <= seed.height - height {
+            pendingTiles.append(.init(x: x, y: y, width: width, height: height, bgra: bgra), sequence: sequence)
+            wake = pauseReasons.isEmpty
+        } else {
+            wake = false
+        }
+        frameQueueLock.unlock()
+        if wake { displayDriver?.requestImmediateRender() }
     }
 
-    /// Append the whole optional pass atomically. Incoming ordinary tiles and
-    /// full frames always take priority over sharpening an older picture.
     func applyRefinement(_ tiles: [TileCodec.Tile]) -> Bool {
         frameQueueLock.lock()
         defer { frameQueueLock.unlock() }
@@ -1017,12 +1148,10 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
-    /// One command buffer per batch on the same queue as the display pass.
-    /// The first batch renders the full decoded picture into the canvas before
-    /// patching it. Later batches only copy changed regions.
-    private func composeCanvas(seed: DecodedFrame, tiles: [TileCodec.Tile]) -> Bool {
+    /// Caller holds `renderLock`.
+    private func composeCanvasLocked(seed: DecodedFrame, tiles: [TileCodec.Tile]) -> Bool {
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let canvas = canvasTexture ?? makeCanvas(seed: seed, on: commandBuffer),
+              let canvas = canvasTexture ?? makeCanvasLocked(seed: seed, on: commandBuffer),
               let blit = commandBuffer.makeBlitCommandEncoder() else {
             reportFailure("Metal could not prepare the screen canvas.")
             return false
@@ -1051,26 +1180,24 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         canvasTexture = canvas
         commandBuffer.addCompletedHandler { [weak self] buffer in
             withExtendedLifetime(seed) {}
-            guard buffer.status != .completed else { return }
+            guard let self, buffer.status != .completed else { return }
             let message = buffer.error?.localizedDescription ?? "Metal failed to update the screen canvas."
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.canvasTexture === canvas else { return }
+            self.renderLock.withLock {
+                guard self.canvasTexture === canvas else { return }
                 self.canvasTexture = nil
-                self.presentation.invalidateCallbacks()
-                // The old full-frame seed predates these changes. A retry
-                // showing that seed must not count as a successful repair.
-                self.frameQueueLock.lock()
-                self.lastPresentedFrame = nil
-                if self.frameQueue.isEmpty { self.pendingTiles = PendingCanvasTiles() }
-                self.frameQueueLock.unlock()
-                self.reportFailure(message)
             }
+            self.presentationLock.withLock { self.presentation.invalidateCallbacks() }
+            self.frameQueueLock.lock()
+            self.lastPresentedFrame = nil
+            if self.frameQueue.isEmpty { self.pendingTiles = PendingCanvasTiles() }
+            self.frameQueueLock.unlock()
+            self.reportFailure(message)
         }
         commandBuffer.commit()
         return true
     }
 
-    private func makeCanvas(seed: DecodedFrame, on commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+    private func makeCanvasLocked(seed: DecodedFrame, on commandBuffer: MTLCommandBuffer) -> MTLTexture? {
         guard let pipeline = seed.isNV12 ? canvasNV12PipelineState : canvasBGRAPipelineState,
               let identityVertices, let texCoords else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(

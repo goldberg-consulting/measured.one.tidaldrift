@@ -73,6 +73,7 @@ final class StreamingSharpnessTests: XCTestCase {
 
         // Decode IDR #1 -> session becomes hardware-accelerated and live.
         decoder.decode(collector.packets[0].data)
+        decoder.waitForAsynchronousFrames()
         XCTAssertEqual(collector.decodedCount, 1)
         XCTAssertTrue(decoder.isHardwareAccelerated)
         XCTAssertFalse(decoder.waitingForKeyframe)
@@ -85,11 +86,13 @@ final class StreamingSharpnessTests: XCTestCase {
 
         if !collector.packets[1].isKeyFrame {
             decoder.decode(collector.packets[1].data)
+            decoder.waitForAsynchronousFrames()
             XCTAssertEqual(collector.decodedCount, 1, "Delta must be ignored while awaiting IDR")
         }
 
         let nextIDR = try XCTUnwrap(collector.packets.dropFirst(1).first(where: \.isKeyFrame))
         decoder.decode(nextIDR.data)
+        decoder.waitForAsynchronousFrames()
         XCTAssertEqual(collector.decodedCount, 2)
         XCTAssertFalse(decoder.waitingForKeyframe)
     }

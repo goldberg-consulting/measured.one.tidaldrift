@@ -70,6 +70,9 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     private let keyboardTap = RemoteKeyboardTap()
     private var keyboardTapActive = false
     private var inputRouting = ViewerInputRouting()
+    private var inputCoalescer: ViewerInputCoalescer?
+    private var remoteCursor: NSCursor?
+    private var pointerInsideVideo = false
     private var capturesRemoteInput: Bool {
         clientSession.canControl && clientSession.inputCaptureEnabled && !clientSession.isOverlayActive
     }
@@ -101,16 +104,16 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         window.collectionBehavior = [.fullScreenPrimary]
         window.titlebarAppearsTransparent = true
         
-        // Set up Metal view
-        let mtkView = MTKView()
-        mtkView.device = MTLCreateSystemDefaultDevice()
-        mtkView.colorPixelFormat = .bgr10a2Unorm
-        mtkView.framebufferOnly = true
+        // Set up direct CAMetalLayer view driven off the main thread
+        let metalDevice = MTLCreateSystemDefaultDevice()
+        let metalView = metalDevice.map { LocalCastMetalView(device: $0, pixelFormat: .bgr10a2Unorm) }
+        let fallbackView = NSView()
+        let renderSurface: NSView = metalView ?? fallbackView
         
         var openPanel: (() -> Void)?
         // Wrap in hosting view with overlay
         let contentView = LocalCastContentView(
-            mtkView: mtkView,
+            metalView: renderSurface,
             session: session,
             tuning: LocalCastService.shared.streamingTuning,
             overlayFrames: overlayFrameStore,
@@ -137,7 +140,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         }
         
         window.delegate = self
-        guard let renderer = MetalRenderer(mtkView: mtkView) else {
+        guard let metalView, let renderer = MetalRenderer(metalView: metalView) else {
             session.connectionStatus = "Metal video rendering is unavailable on this Mac."
             session.connectionPhase = .disconnected
             window.contentView = NSHostingView(rootView:
@@ -152,6 +155,13 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         session.delegate = self
         session.displayProfileProvider = { [weak self] in
             self?.currentDisplayProfile()
+        }
+        session.onRemoteCursorChanged = { [weak self] cursor in
+            self?.remoteCursor = cursor
+            self?.applyEffectiveCursor()
+        }
+        inputCoalescer = ViewerInputCoalescer(flushIntervalSeconds: 0.002, queue: .main) { [weak session] input in
+            session?.sendInput(input)
         }
         
         lcDebug("🎮 LocalCastViewerWindowController: Calling setupInputCapture()...")
@@ -255,25 +265,55 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 }
                 return event
             }
-            guard self.capturesRemoteInput else { return event }
+            guard self.capturesRemoteInput else {
+                if self.pointerInsideVideo {
+                    self.pointerInsideVideo = false
+                    NSCursor.arrow.set()
+                }
+                return event
+            }
             let point = self.videoPoint(for: event.locationInWindow).map { CGPoint(x: $0.x, y: $0.y) }
+            let inside = point != nil
+            if inside != self.pointerInsideVideo || (inside && self.remoteCursor != nil) {
+                self.pointerInsideVideo = inside
+                self.applyEffectiveCursor()
+            }
             if event.type == .scrollWheel {
                 guard let point else { return event }
-                self.clientSession.sendInput(.scroll(
+                let scrollInput = InputInjector.RemoteInput.scroll(
                     deltaX: event.scrollingDeltaX,
                     deltaY: event.scrollingDeltaY,
                     precise: event.hasPreciseScrollingDeltas,
-                    position: point
-                ))
+                    position: point,
+                    phase: RemoteScrollPhase.encode(event.phase),
+                    momentumPhase: RemoteScrollPhase.encode(event.momentumPhase)
+                )
+                self.sendCoalescedInput(scrollInput)
             } else {
                 guard let input = self.inputRouting.pointer(event.type, at: point) else { return event }
-                self.clientSession.sendInput(input)
+                self.sendCoalescedInput(input)
             }
             return nil
         }
 
         localMonitors.append(mouseMonitor as Any)
         setupKeyboardCapture()
+    }
+
+    private func sendCoalescedInput(_ input: InputInjector.RemoteInput) {
+        if let inputCoalescer {
+            inputCoalescer.enqueue(input)
+        } else {
+            clientSession.sendInput(input)
+        }
+    }
+
+    private func applyEffectiveCursor() {
+        guard let window, window.isKeyWindow, capturesRemoteInput, pointerInsideVideo else {
+            NSCursor.arrow.set()
+            return
+        }
+        (remoteCursor ?? .arrow).set()
     }
 
     /// Keyboard: prefer a CGEventTap so system shortcuts (Cmd+Space, Cmd+Tab,
@@ -349,7 +389,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         if handlePasteKey(keyCode: keyCode, modifiers: modifiers, down: down) { return }
         if down { noteCopyKey(keyCode: keyCode, modifiers: modifiers) }
         if let input = inputRouting.key(keyCode, modifiers: modifiers, down: down) {
-            clientSession.sendInput(input)
+            sendCoalescedInput(input)
         }
     }
 
@@ -378,6 +418,9 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
 
     private func releaseHeldInput() {
         interceptedPasteKey = false
+        pointerInsideVideo = false
+        NSCursor.arrow.set()
+        inputCoalescer?.reset()
         keyboardTap.releaseHeldModifiers()
         inputRouting.releaseAll().forEach(clientSession.sendInput)
     }
@@ -412,6 +455,8 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
 
         cancellables.removeAll()
         releaseHeldInput()
+        remoteCursor = nil
+        inputCoalescer = nil
         keyboardTap.stop()
         keyboardTapActive = false
         pendingViewerSizeSend?.cancel()
@@ -606,7 +651,7 @@ private extension View {
 }
 
 struct LocalCastContentView: View {
-    let mtkView: MTKView
+    let metalView: NSView
     @ObservedObject var session: ClientSession
     @ObservedObject var tuning: StreamingTuning
     @ObservedObject var overlayFrames: ViewerOverlayFrames
@@ -619,7 +664,7 @@ struct LocalCastContentView: View {
     
     var body: some View {
         ZStack {
-            MetalViewRepresentable(mtkView: mtkView)
+            MetalViewRepresentable(metalView: metalView)
                 .allowsHitTesting(false)
             
             if let message = session.capturePauseMessage {
@@ -796,7 +841,7 @@ struct LocalCastContentView: View {
 
             if overlayFrames.fullScreen {
                 Button {
-                    guard let window = mtkView.window, window.styleMask.contains(.fullScreen) else { return }
+                    guard let window = metalView.window, window.styleMask.contains(.fullScreen) else { return }
                     window.toggleFullScreen(nil)
                 } label: {
                     Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
@@ -1238,13 +1283,13 @@ extension LocalCastContentView {
 }
 
 struct MetalViewRepresentable: NSViewRepresentable {
-    let mtkView: MTKView
+    let metalView: NSView
     
-    func makeNSView(context: Context) -> MTKView {
-        mtkView
+    func makeNSView(context: Context) -> NSView {
+        metalView
     }
     
-    func updateNSView(_ nsView: MTKView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 struct LocalCastStatsOverlay: View {

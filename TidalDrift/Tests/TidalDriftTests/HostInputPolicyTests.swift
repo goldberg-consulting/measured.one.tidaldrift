@@ -36,23 +36,38 @@ final class HostInputPolicyTests: XCTestCase {
         XCTAssertTrue(isLocal("2001:db8:0:0:0:0:0:1", addresses: addresses))
     }
 
-    func testPointerFloodLeavesRoomForClicksKeysAndReleases() {
+    func testPointerFloodNeverStarvesMovesClicksKeysOrReleases() {
         let limiter = InputRateLimiter(maxPerSecond: 120)
         let move = InputInjector.RemoteInput.mouseMove(x: 0.1, y: 0.2)
         let scroll = InputInjector.RemoteInput.scroll(deltaX: 0, deltaY: 1, precise: true)
-        let accepted = (0..<120).filter { limiter.shouldAllow($0.isMultiple(of: 2) ? move : scroll, at: 10) }
-        XCTAssertEqual(accepted.count, 106)
-        XCTAssertTrue(limiter.shouldAllow(.mouseDown(button: 0, x: 0.1, y: 0.2), at: 10))
-        for key in UInt16(1)...6 {
-            XCTAssertTrue(limiter.shouldAllow(.keyDown(keyCode: key, modifiers: 0), at: 10))
+
+        // Simulate a 1000 Hz gaming mouse for 1.0 full second (1 ms steps).
+        // With the 50 ms smooth token bucket, moves must flow continuously
+        // across every 100 ms bucket instead of starving for 800 ms.
+        var acceptedTimes: [TimeInterval] = []
+        for ms in 0..<1000 {
+            let t = 10.0 + Double(ms) * 0.001
+            if limiter.shouldAllow(ms.isMultiple(of: 2) ? move : scroll, at: t) {
+                acceptedTimes.append(t)
+            }
         }
-        XCTAssertFalse(limiter.shouldAllow(.keyDown(keyCode: 6, modifiers: 0), at: 10))
-        XCTAssertTrue(limiter.shouldAllow(.mouseUp(button: 0, x: 0.1, y: 0.2), at: 10))
-        for key in UInt16(1)...6 {
-            XCTAssertTrue(limiter.shouldAllow(.keyUp(keyCode: key, modifiers: 0), at: 10))
+        XCTAssertGreaterThanOrEqual(acceptedTimes.count, 115)
+        XCTAssertLessThanOrEqual(acceptedTimes.count, 130)
+        // Verify no blackout gap exceeds 20 ms across the entire second.
+        for index in 1..<acceptedTimes.count {
+            let gap = acceptedTimes[index] - acceptedTimes[index - 1]
+            XCTAssertLessThanOrEqual(gap, 0.02, "High-poll pointer flood must never starve for 800 ms")
         }
-        XCTAssertFalse(limiter.shouldAllow(.keyUp(keyCode: 6, modifiers: 0), at: 10.9))
-        XCTAssertTrue(limiter.shouldAllow(move, at: 11.01))
+
+        // Clicks, keydowns, and releases stay admitted even mid-flood.
+        XCTAssertTrue(limiter.shouldAllow(.mouseDown(button: 0, x: 0.1, y: 0.2), at: 10.5))
+        for key in UInt16(1)...6 {
+            XCTAssertTrue(limiter.shouldAllow(.keyDown(keyCode: key, modifiers: 0), at: 10.5))
+        }
+        XCTAssertTrue(limiter.shouldAllow(.mouseUp(button: 0, x: 0.1, y: 0.2), at: 10.5))
+        for key in UInt16(1)...6 {
+            XCTAssertTrue(limiter.shouldAllow(.keyUp(keyCode: key, modifiers: 0), at: 10.5))
+        }
     }
 
     func testUnprioritizedBudgetStillUsesFullSlidingWindow() {

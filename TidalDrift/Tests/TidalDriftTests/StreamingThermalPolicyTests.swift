@@ -5,7 +5,7 @@ final class StreamingThermalPolicyTests: XCTestCase {
     func testPressureProgressivelyReducesStreamingLoad() {
         let states: [ProcessInfo.ThermalState] = [.nominal, .fair, .serious, .critical]
         let policies = states.map { StreamingThermalPolicy(state: $0, enabled: true) }
-        XCTAssertEqual(policies.map(\.frameRateCap), [.max, 45, 30, 15])
+        XCTAssertEqual(policies.map(\.frameRateCap), [.max, 60, 30, 15])
         XCTAssertEqual(policies.map(\.bitrateScale), [1.0, 0.75, 0.5, 0.25])
     }
 

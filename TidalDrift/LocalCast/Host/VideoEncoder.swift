@@ -116,12 +116,12 @@ class VideoEncoder {
     private var currentFps: Int = 60
     private var currentQuality: Float = 0.8
 
-    /// When non-nil, Fast LAN is active and keyframe DataRateLimits are bounded
-    /// to this many bytes per 0.1s window so a keyframe cannot exceed the
-    /// receiver's fragment cap. Nil means resilient mode (the 1.5x/0.1s formula).
-    /// Guarded by sessionLock (read in setup, updateLiveParameters, and
-    /// dataRateLimits, all of which hold it).
+    /// When non-nil, Fast LAN is active and keyframe DataRateLimits (used only
+    /// when standard real-time mode is active, e.g. Main42210) are bounded to
+    /// this many bytes per 0.1s window. Low-latency rate control omits
+    /// DataRateLimits entirely in Fast LAN to avoid encoder-induced frame drops.
     private var keyframeCeilingBytes: Int?
+    private var isFastLANMode = false
 
     private var hardwareAccelerated = false
     private var usingLowLatencyRateControl = false
@@ -136,11 +136,28 @@ class VideoEncoder {
     /// Map normalized quality (0...1) to a VideoToolbox MaxAllowedFrameQP cap.
     /// EnableLowLatencyRateControl rejects kVTCompressionPropertyKey_Quality
     /// (-12900), whereas MaxAllowedFrameQP is honoured on Apple Silicon. Keep
-    /// the floor at QP 30 so high-contrast 5K@120fps frames stay within the
-    /// low-latency HRD budget without triggering encoder frame drops.
-    static func maxAllowedFrameQP(forQuality quality: Float) -> Int {
+    /// the floor at QP 30 on Resilient/Wi-Fi and lower it to QP 22 on Fast LAN
+    /// where 10 GbE links have abundant headroom for crisp high-contrast text.
+    static func maxAllowedFrameQP(forQuality quality: Float, fastLAN: Bool = false) -> Int {
         let clamped = quality.isFinite ? min(max(Double(quality), 0), 1) : 0.8
-        return Int((48.0 - clamped * 18.0).rounded())
+        let floorQP = fastLAN ? 22.0 : 30.0
+        return Int((48.0 - clamped * (48.0 - floorQP)).rounded())
+    }
+
+    /// Low-latency rate control manages per-frame HRD internally via
+    /// AverageBitRate + MaxAllowedFrameQP; imposing DataRateLimits alongside
+    /// EnableLowLatencyRateControl triggers encoder frame drops on complex
+    /// 4K/5K updates. Omit DataRateLimits whenever low-latency rate control
+    /// is active (especially on Fast LAN), keeping it only for standard
+    /// real-time mode (e.g. HEVC Main42210).
+    static func shouldApplyDataRateLimits(lowLatency: Bool, fastLAN: Bool) -> Bool {
+        if lowLatency && fastLAN { return false }
+        return !lowLatency
+    }
+
+    var isUsingLowLatencyRateControl: Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return usingLowLatencyRateControl
     }
 
     var isHardwareAccelerated: Bool {
@@ -390,7 +407,18 @@ class VideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Int(Int32.max) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: keyframeIntervalSeconds as CFNumber)
         if lowLatency {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: Self.maxAllowedFrameQP(forQuality: quality) as CFNumber)
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
+                value: Self.maxAllowedFrameQP(forQuality: quality, fastLAN: isFastLANMode) as CFNumber
+            )
+            if #available(macOS 14.0, *) {
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    value: kCFBooleanTrue
+                )
+            }
         } else {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: quality as CFNumber)
             if #available(macOS 15.0, *) {
@@ -405,7 +433,7 @@ class VideoEncoder {
             }
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         }
-        if !lowLatency || keyframeCeilingBytes != nil {
+        if Self.shouldApplyDataRateLimits(lowLatency: lowLatency, fastLAN: isFastLANMode) {
             let limitStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits(bitrateMbps: bitrateMbps))
             if limitStatus != noErr {
                 logger.warning("DataRateLimits rejected (\(limitStatus)); keyframe bursts are unbounded on this encoder config")
@@ -513,7 +541,7 @@ class VideoEncoder {
             guard (1...1_000).contains(bps) else { return false }
             let avgBitRate = bps * 1_000_000
             let s1 = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: avgBitRate as CFNumber)
-            let s2: OSStatus = (!usingLowLatencyRateControl || keyframeCeilingBytes != nil)
+            let s2: OSStatus = Self.shouldApplyDataRateLimits(lowLatency: usingLowLatencyRateControl, fastLAN: isFastLANMode)
                 ? VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits(bitrateMbps: bps))
                 : noErr
             
@@ -541,7 +569,11 @@ class VideoEncoder {
         if let q = quality, q != currentQuality {
             guard q.isFinite, (0...1).contains(q) else { return false }
             let s: OSStatus = usingLowLatencyRateControl
-                ? VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: Self.maxAllowedFrameQP(forQuality: q) as CFNumber)
+                ? VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
+                    value: Self.maxAllowedFrameQP(forQuality: q, fastLAN: isFastLANMode) as CFNumber
+                )
                 : VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
             if s == noErr {
                 currentQuality = q
@@ -592,21 +624,28 @@ class VideoEncoder {
     }
 
     /// Set the Fast LAN keyframe byte ceiling (nil means resilient mode).
-    /// Re-applies DataRateLimits live so an auto-selected switch, or a jumbo
-    /// on/off change that moves the ceiling, takes effect without recreating the
-    /// session. setup and updateLiveParameters read the same stored ceiling, so
-    /// the limits stay consistent across a later resolution reconfigure.
+    /// In low-latency rate control, omit DataRateLimits completely and instead
+    /// adjust MaxAllowedFrameQP to the Fast LAN quality floor. In standard
+    /// real-time mode (e.g. HEVC Main42210), re-apply DataRateLimits live.
     func setFastLAN(keyframeCeilingBytes: Int?) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
-        guard keyframeCeilingBytes != self.keyframeCeilingBytes else { return }
+        let nextFastLAN = keyframeCeilingBytes != nil
+        guard keyframeCeilingBytes != self.keyframeCeilingBytes || nextFastLAN != self.isFastLANMode else { return }
         self.keyframeCeilingBytes = keyframeCeilingBytes
+        self.isFastLANMode = nextFastLAN
         guard let session = session else { return }
-        // In low-latency rate control, omit DataRateLimits when leaving Fast LAN
-        // (empty CFArray clears the limit) so resilient mode avoids frame drops.
-        let value: CFArray = (usingLowLatencyRateControl && keyframeCeilingBytes == nil)
-            ? ([] as CFArray)
-            : dataRateLimits(bitrateMbps: currentBitrateMbps)
+        if usingLowLatencyRateControl {
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
+                value: Self.maxAllowedFrameQP(forQuality: currentQuality, fastLAN: nextFastLAN) as CFNumber
+            )
+            // Ensure no stale DataRateLimits remain active under low-latency mode.
+            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [] as CFArray)
+            return
+        }
+        let value = dataRateLimits(bitrateMbps: currentBitrateMbps)
         let status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: value)
         if status != noErr {
             logger.warning("Live DataRateLimits update failed: \(status)")

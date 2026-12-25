@@ -33,6 +33,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// its own queue and locking.
     let clipboardBulkHost = ClipboardBulkHost()
     var clipboardEngine: ClipboardSyncEngine?
+    /// Tracks active macOS cursor shape when `captureCursor == false` and sends
+    /// compact LRU-cached shape updates so the viewer's zero-latency local
+    /// pointer mirrors native host cursors (I-beam, resize arrows, hand, etc.).
+    var cursorMonitor: HostCursorMonitor?
     let captureTransitions = CaptureTransitionQueue()
     let settingsRecovery = CaptureSettingsRecovery()
     var onSettingsApplyFailed: ((String) -> Void)?
@@ -546,13 +550,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         if previous.transportProfile != newConfig.transportProfile {
             applyConfiguredTransportProfile()
         } else {
-            let autoFastLAN = profileLock.withLock { _fastLANActive && updated.transportProfile == .auto }
-            transport.fecEnabled = updated.forwardErrorCorrection && !autoFastLAN
+            transport.fecEnabled = profileLock.withLock {
+                Self.shouldEnableFEC(
+                    configured: updated.forwardErrorCorrection,
+                    fastLANActive: _fastLANActive,
+                    fastLANLossFallback: fastLANFECOverride
+                )
+            }
         }
         if previous.thermalThrottle != newConfig.thermalThrottle {
             refreshThermalPolicy()
         }
         captureManager.captureCursor = newConfig.captureCursor
+        updateCursorShapeSync()
         if rebuild {
             await retarget(to: captureTarget)
         } else {
@@ -575,94 +585,26 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     // telemetry tick from leaving the payload size and bitrate mismatched.
     // Transport profile state shared with HostSession+ThroughputP2.swift.
     var _fastLANActive = false             // guarded by profileLock
-    private var autoGoodTicks = 0          // guarded by profileLock
-    private var autoBadTicks = 0           // guarded by profileLock
+    var autoGoodTicks = 0                  // guarded by profileLock
+    var autoBadTicks = 0                   // guarded by profileLock
+    var fastLANFECOverride = false         // guarded by profileLock
+    var fastLANLossTicks = 0               // guarded by profileLock
+    var fastLANCleanTicks = 0              // guarded by profileLock
     var mtuProber = PathMTUProber()        // guarded by profileLock
     let profileLock = NSLock()
-    private static let autoFastRTTms = 1.5
-    private static let autoRevertRTTms = 3.0
-    private static let autoGoodTicksNeeded = 3
-    private static let autoBadTicksNeeded = 2
+    static let autoFastRTTms = 1.5
+    static let autoSubMsRTTms = 1.0
+    static let autoRevertRTTms = 3.0
+    static let autoGoodTicksNeeded = 3
+    static let autoBadTicksNeeded = 2
+    static let fastLANFECRearmLossTicks = 2
+    static let fastLANFECClearCleanTicks = 5
 
     /// Effective encoder bitrate target for the active profile.
     var effectiveBitrateMbps: Int {
         profileLock.lock(); defer { profileLock.unlock() }
         return streamingParameters?.bitrateMbps
             ?? (_fastLANActive ? configuration.fastLANBitrateMbps : configuration.bitrateMbps)
-    }
-
-    /// Push the current `_fastLANActive` decision to the transport and encoder.
-    /// Must be called with `profileLock` held. Jumbo payloads activate for
-    /// either explicit Fast LAN or Auto-promoted Fast LAN only after
-    /// `PathMTUProber` validates end-to-end 9000 B delivery.
-    func applyTransportProfileLocked() {
-        let active = _fastLANActive
-        if !active { mtuProber.reset() }
-        let validatedMTU = active ? mtuProber.validatedPathMTU : nil
-        let jumbo = active && mtuProber.hasValidatedJumbo
-        transport.setFastLAN(active, jumbo: jumbo, validatedPathMTU: validatedMTU)
-        // Auto-selected Fast LAN has proven a clean, sub-1.5ms wired link, so
-        // bypass FEC overhead there while keeping it active on Wi-Fi/Resilient.
-        let autoFastLAN = active && configuration.transportProfile == .auto
-        transport.fecEnabled = configuration.forwardErrorCorrection && !autoFastLAN
-        let ceiling = active ? transport.keyframeByteCeiling() : nil
-        encoder.setFastLAN(keyframeCeilingBytes: ceiling)
-        if withCaptureState({ captureActive }) {
-            adaptiveQueue.async { [weak self] in self?.applyAdaptiveBitrate() }
-        }
-    }
-
-    /// Resolve the configured profile into the initial `_fastLANActive` decision.
-    /// Explicit modes apply immediately; auto starts on the resilient baseline
-    /// and is promoted later by telemetry.
-    private func applyConfiguredTransportProfile() {
-        profileLock.lock()
-        defer { profileLock.unlock() }
-        autoGoodTicks = 0
-        autoBadTicks = 0
-        switch configuration.transportProfile {
-        case .fastLAN: _fastLANActive = true
-        case .resilient, .auto: _fastLANActive = false
-        }
-        applyTransportProfileLocked()
-    }
-
-    /// Auto controller: promote to Fast LAN after a run of clean, low-RTT ticks
-    /// and revert on sustained loss or rising RTT. Called from the per-second
-    /// telemetry path; all profile state is serialized under `profileLock`.
-    private func updateAutoTransportProfile(_ telemetry: LocalCastClientTelemetry) {
-        profileLock.lock()
-        defer { profileLock.unlock() }
-        guard configuration.transportProfile == .auto else { return }
-        let rtt = telemetry.latencyMs
-        if _fastLANActive {
-            if telemetry.droppedPerSec > 0 || rtt >= Self.autoRevertRTTms {
-                autoBadTicks += 1
-                autoGoodTicks = 0
-                if autoBadTicks >= Self.autoBadTicksNeeded {
-                    autoBadTicks = 0
-                    _fastLANActive = false
-                    applyTransportProfileLocked()
-                    logger.info("🌐 Transport auto: reverted to Resilient (rtt=\(String(format: "%.2f", rtt))ms, dropped=\(telemetry.droppedPerSec))")
-                }
-            } else {
-                autoBadTicks = 0
-            }
-        } else {
-            let clean = telemetry.droppedPerSec == 0 && rtt > 0 && rtt < Self.autoFastRTTms
-            if clean {
-                autoGoodTicks += 1
-                autoBadTicks = 0
-                if autoGoodTicks >= Self.autoGoodTicksNeeded {
-                    autoGoodTicks = 0
-                    _fastLANActive = true
-                    applyTransportProfileLocked()
-                    logger.info("🚀 Transport auto: selected Fast LAN (rtt=\(String(format: "%.2f", rtt))ms, dropped=0)")
-                }
-            } else {
-                autoGoodTicks = 0
-            }
-        }
     }
 
     // MARK: - Adaptive bitrate
@@ -765,6 +707,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         clientIdleTimer?.cancel()
         windowTrackTimer?.cancel()
         windowResizeRebuildWorkItem?.cancel()
+        cursorMonitor?.stop()
         transport.stopListening()
         encoder.invalidate()
         inputInjector.restoreApps()
@@ -829,7 +772,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         self.captureTarget = target
         logger.info("Starting host session with target: \(String(describing: target))")
         transport.configureNetworkTuning(configuration.networkTuning ?? NetworkTuning())
-        transport.fecEnabled = configuration.forwardErrorCorrection
+        applyConfiguredTransportProfile()
 
         // Check and log accessibility permission status (but don't prompt repeatedly)
         if inputInjector.hasAccessibilityPermission {
@@ -1509,12 +1452,14 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             onViewerStateChanged?()
             transport.resetMediaPacing()
             resetAdaptiveBitrate(graceUntil: ProcessInfo.processInfo.systemUptime + 4)
+            cursorMonitor?.resetForNewViewer()
             // Region-aware state (frameMode, lowCoverageStreak, lastFullRefresh)
             // is owned by the capture thread; _pendingFullRefresh (set above
             // under the lock) makes handleRegionAware reset it to VIDEO on the
             // next frame, so it is not touched from this queue.
             logger.info("👤 Active viewer → \(String(describing: endpoint)) (loopback: \(loopback))")
         }
+        updateCursorShapeSync()
     }
 
     /// True when a viewer endpoint or connection is installed.
@@ -1566,6 +1511,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         inputInjector.restoreApps()
 
         stopClipboardSync()
+        cursorMonitor?.stop()
     }
 
     /// Runs on the same receive queue as a graceful disconnect. Only a

@@ -4,6 +4,21 @@ import Foundation
 /// small delta may finish reassembly before the large picture it depends on.
 /// Keep this on the serial decode queue, including the deadline callback.
 final class MediaReorderBuffer {
+    static let defaultTimeoutMilliseconds = 30
+    static let fastLANMinTimeoutMilliseconds = 4
+
+    /// Compute RTT-adaptive reorder wait: 4 ms on sub-millisecond 10 GbE LANs
+    /// (clamped to 4...30 ms) so a single lost datagram does not stall playback
+    /// for 30 ms, while keeping a 30 ms cushion on Wi-Fi / unknown-RTT links.
+    static func reorderTimeoutMs(rttMs: Double, fastLAN: Bool) -> Int {
+        if fastLAN {
+            guard rttMs.isFinite, rttMs > 0 else { return fastLANMinTimeoutMilliseconds }
+            return min(defaultTimeoutMilliseconds, max(fastLANMinTimeoutMilliseconds, Int((4.0 * rttMs).rounded(.up))))
+        }
+        guard rttMs.isFinite, rttMs > 0 else { return defaultTimeoutMilliseconds }
+        return min(defaultTimeoutMilliseconds, max(8, Int((4.0 * rttMs).rounded(.up))))
+    }
+
     private let queue: DispatchQueue
     private let deliver: (LocalCastPacket, Bool) -> Void
     private var window = Window()
@@ -15,6 +30,11 @@ final class MediaReorderBuffer {
         self.deliver = deliver
     }
 
+    func setTimeoutMilliseconds(_ milliseconds: Int) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        window.timeoutMilliseconds = min(max(milliseconds, Self.fastLANMinTimeoutMilliseconds), Self.defaultTimeoutMilliseconds)
+    }
+
     func insert(_ packet: LocalCastPacket) {
         dispatchPrecondition(condition: .onQueue(queue))
         window.insert(packet, at: .now())
@@ -23,10 +43,11 @@ final class MediaReorderBuffer {
 
     func reset() {
         dispatchPrecondition(condition: .onQueue(queue))
+        let currentTimeout = window.timeoutMilliseconds
         wakeup?.cancel()
         wakeup = nil
         scheduledDeadline = nil
-        window = Window()
+        window = Window(timeoutMilliseconds: currentTimeout)
     }
 
     private func drain() {
@@ -63,10 +84,13 @@ final class MediaReorderBuffer {
         private var bytes = 0
         private let maxPackets: Int
         private let maxBytes: Int
+        var timeoutMilliseconds: Int
 
-        init(maxPackets: Int = 8, maxBytes: Int = 8 << 20) {
+        init(maxPackets: Int = 8, maxBytes: Int = 8 << 20, timeoutMilliseconds: Int = MediaReorderBuffer.defaultTimeoutMilliseconds) {
             self.maxPackets = maxPackets
             self.maxBytes = maxBytes
+            self.timeoutMilliseconds = min(max(timeoutMilliseconds, MediaReorderBuffer.fastLANMinTimeoutMilliseconds),
+                                           MediaReorderBuffer.defaultTimeoutMilliseconds)
         }
 
         var deadline: DispatchTime? { pending.first?.deadline }
@@ -92,7 +116,7 @@ final class MediaReorderBuffer {
                 discardOlderPackets(than: sequence)
                 expected = sequence
             }
-            pending.append(Entry(packet: packet, deadline: now + .milliseconds(30)))
+            pending.append(Entry(packet: packet, deadline: now + .milliseconds(timeoutMilliseconds)))
             bytes += packet.payload.count
         }
 

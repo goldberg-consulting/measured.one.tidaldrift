@@ -122,4 +122,152 @@ extension HostSession {
             self.capacityRestartInFlight = false
         }
     }
+
+    // MARK: - Transport Profile & Fast LAN FEC Policy
+
+    /// Bypass scalar Swift GF(256) FEC whenever Fast LAN is active (both explicit
+    /// `.fastLAN` and `.auto`-promoted) unless sustained packet loss re-arms it.
+    static func shouldEnableFEC(configured: Bool, fastLANActive: Bool, fastLANLossFallback: Bool = false) -> Bool {
+        configured && (!fastLANActive || fastLANLossFallback)
+    }
+
+    /// Push the current `_fastLANActive` decision to the transport and encoder.
+    /// Must be called with `profileLock` held.
+    func applyTransportProfileLocked() {
+        let active = _fastLANActive
+        if !active {
+            mtuProber.reset()
+            fastLANFECOverride = false
+            fastLANLossTicks = 0
+            fastLANCleanTicks = 0
+        }
+        let validatedMTU = active ? mtuProber.validatedPathMTU : nil
+        let jumbo = active && mtuProber.hasValidatedJumbo
+        transport.setFastLAN(active, jumbo: jumbo, validatedPathMTU: validatedMTU)
+        transport.fecEnabled = Self.shouldEnableFEC(
+            configured: configuration.forwardErrorCorrection,
+            fastLANActive: active,
+            fastLANLossFallback: fastLANFECOverride
+        )
+        let ceiling = active ? transport.keyframeByteCeiling() : nil
+        encoder.setFastLAN(keyframeCeilingBytes: ceiling)
+        if withCaptureState({ captureActive }) {
+            adaptiveQueue.async { [weak self] in self?.applyAdaptiveBitrate() }
+        }
+    }
+
+    /// Resolve the configured profile into the initial `_fastLANActive` decision.
+    func applyConfiguredTransportProfile() {
+        profileLock.lock()
+        defer { profileLock.unlock() }
+        autoGoodTicks = 0
+        autoBadTicks = 0
+        fastLANFECOverride = false
+        fastLANLossTicks = 0
+        fastLANCleanTicks = 0
+        switch configuration.transportProfile {
+        case .fastLAN: _fastLANActive = true
+        case .resilient, .auto: _fastLANActive = false
+        }
+        applyTransportProfileLocked()
+    }
+
+    /// Auto controller: promote to Fast LAN after clean low-RTT telemetry
+    /// (1 tick on sub-1ms wired LAN, or 3 clean <1.5ms ticks) and revert on
+    /// sustained loss or rising RTT. On explicit Fast LAN, adaptively re-arm
+    /// FEC only if consecutive packet drops appear.
+    func updateAutoTransportProfile(_ telemetry: LocalCastClientTelemetry) {
+        profileLock.lock()
+        defer { profileLock.unlock() }
+        if configuration.transportProfile == .fastLAN && _fastLANActive {
+            updateExplicitFastLANFEC(droppedPerSec: telemetry.droppedPerSec)
+            return
+        }
+        guard configuration.transportProfile == .auto else { return }
+        let rtt = telemetry.latencyMs
+        if _fastLANActive {
+            if telemetry.droppedPerSec > 0 || rtt >= Self.autoRevertRTTms {
+                autoBadTicks += 1
+                autoGoodTicks = 0
+                if autoBadTicks >= Self.autoBadTicksNeeded {
+                    autoBadTicks = 0
+                    _fastLANActive = false
+                    applyTransportProfileLocked()
+                    logger.info("🌐 Transport auto: reverted to Resilient (rtt=\(String(format: "%.2f", rtt))ms, dropped=\(telemetry.droppedPerSec))")
+                }
+            } else {
+                autoBadTicks = 0
+            }
+        } else {
+            let clean = telemetry.droppedPerSec == 0 && rtt > 0 && rtt < Self.autoFastRTTms
+            if clean {
+                autoGoodTicks += 1
+                autoBadTicks = 0
+                let ticksNeeded = rtt < Self.autoSubMsRTTms ? 1 : Self.autoGoodTicksNeeded
+                if autoGoodTicks >= ticksNeeded {
+                    autoGoodTicks = 0
+                    _fastLANActive = true
+                    applyTransportProfileLocked()
+                    logger.info("🚀 Transport auto: selected Fast LAN (rtt=\(String(format: "%.2f", rtt))ms, dropped=0)")
+                }
+            } else {
+                autoGoodTicks = 0
+            }
+        }
+    }
+
+    private func updateExplicitFastLANFEC(droppedPerSec: Int) {
+        if droppedPerSec > 0 {
+            fastLANLossTicks += 1
+            fastLANCleanTicks = 0
+            if !fastLANFECOverride && fastLANLossTicks >= Self.fastLANFECRearmLossTicks {
+                fastLANFECOverride = true
+                applyTransportProfileLocked()
+                logger.info("🛡️ Fast LAN: re-armed FEC after \(self.fastLANLossTicks) consecutive loss ticks")
+            }
+        } else {
+            fastLANLossTicks = 0
+            if fastLANFECOverride {
+                fastLANCleanTicks += 1
+                if fastLANCleanTicks >= Self.fastLANFECClearCleanTicks {
+                    fastLANFECOverride = false
+                    fastLANCleanTicks = 0
+                    applyTransportProfileLocked()
+                    logger.info("🚀 Fast LAN: bypassed FEC after \(Self.fastLANFECClearCleanTicks) clean ticks")
+                }
+            }
+        }
+    }
+
+    // MARK: - Remote Cursor Shape Sync
+
+    func updateCursorShapeSync() {
+        let shouldSync = isRunning && hasActiveClient && access == .authenticated
+            && !isLoopbackConnection && !configuration.captureCursor
+        if shouldSync {
+            if cursorMonitor == nil {
+                cursorMonitor = HostCursorMonitor { [weak self] message in
+                    self?.sendCursorShape(message)
+                }
+            }
+            cursorMonitor?.start()
+        } else {
+            cursorMonitor?.stop()
+        }
+    }
+
+    private func sendCursorShape(_ message: CursorShapeMessage) {
+        guard isRunning, access == .authenticated, let endpoint = clientEndpoint else { return }
+        let packet = LocalCastPacket(
+            type: .cursorShape,
+            sequenceNumber: 0,
+            timestamp: Date().timeIntervalSince1970,
+            payload: message.serialize()
+        )
+        if let connection = clientConnection {
+            transport.send(packet: packet, on: connection)
+        } else {
+            transport.send(packet: packet, to: endpoint)
+        }
+    }
 }

@@ -27,7 +27,7 @@ final class LocalCastPipelineTests: XCTestCase {
             .authComplete, .authSuccess, .focusAppRequest, .isolateAppRequest,
             .restoreAppsRequest, .qualityUpdate, .clipboardUpdate, .clipboardFetchRequest,
             .tileUpdate, .disconnect, .clipboardActionResult, .requestH264, .mediaFeedback,
-            .refinement, .displayProfile, .mtuProbe
+            .refinement, .displayProfile, .mtuProbe, .cursorShape
         ]
 
         for type in allTypes {

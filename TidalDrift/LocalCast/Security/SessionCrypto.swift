@@ -120,12 +120,20 @@ enum SessionCrypto {
     /// Encrypted prefix byte (used for all post-auth traffic).
     static let encryptedFlag: UInt8 = 0x01
     
-    /// Encrypt data with AES-256-GCM. Returns `[0x01] + nonce + ciphertext + tag`.
+    /// Encrypt data with AES-256-GCM. Returns `[0x01] + nonce + ciphertext + tag`
+    /// assembled directly into one pre-sized buffer without allocating `combined`
+    /// or copying the frame a second time.
     static func encrypt(_ plaintext: Data, using key: SymmetricKey) -> Data? {
         do {
             let sealed = try AES.GCM.seal(plaintext, using: key)
-            guard let combined = sealed.combined else { return nil }
-            return Data([encryptedFlag]) + combined
+            let ciphertext = sealed.ciphertext
+            let tag = sealed.tag
+            var output = Data(capacity: 1 + 12 + ciphertext.count + tag.count)
+            output.append(encryptedFlag)
+            sealed.nonce.withUnsafeBytes { output.append(contentsOf: $0) }
+            output.append(ciphertext)
+            output.append(tag)
+            return output
         } catch {
             logger.error("Encryption failed: \(error.localizedDescription)")
             return nil
@@ -135,7 +143,7 @@ enum SessionCrypto {
     /// Decrypt data produced by `encrypt(_:using:)`.
     /// Expects the `0x01` prefix followed by the AES-GCM combined representation.
     static func decrypt(_ data: Data, using key: SymmetricKey) -> Data? {
-        guard data.count > 1, data[0] == encryptedFlag else { return nil }
+        guard data.count > 1, data[data.startIndex] == encryptedFlag else { return nil }
         do {
             let box = try AES.GCM.SealedBox(combined: data.dropFirst())
             return try AES.GCM.open(box, using: key)
@@ -147,12 +155,15 @@ enum SessionCrypto {
     
     /// Wrap raw data with the plaintext flag (no encryption).
     static func wrapPlaintext(_ data: Data) -> Data {
-        Data([plaintextFlag]) + data
+        var output = Data(capacity: 1 + data.count)
+        output.append(plaintextFlag)
+        output.append(data)
+        return output
     }
     
     /// Unwrap plaintext-flagged data (strip the leading 0x00 byte).
     static func unwrapPlaintext(_ data: Data) -> Data? {
-        guard data.count > 1, data[0] == plaintextFlag else { return nil }
+        guard data.count > 1, data[data.startIndex] == plaintextFlag else { return nil }
         return Data(data.dropFirst())
     }
     
@@ -169,21 +180,34 @@ enum SessionCrypto {
 
 // MARK: - Input Rate Limiter
 
-/// Sliding-window rate limiter for input events.
+/// Rate limiter for auth requests (sliding 1s window) and high-frequency input
+/// events (short-window smooth token bucket so high-poll mice/trackpads never
+/// suffer 800 ms blackouts and clicks/keys are never starved by pointer floods).
 /// Thread-safe via NSLock.
 final class InputRateLimiter {
     let maxPerSecond: Int
     private var timestamps: [TimeInterval] = []
     private var firstActive = 0
+    // Smooth 50 ms token bucket for high-frequency pointer/scroll traffic.
+    private var pointerTokens: Double = 0
+    private var pointerLastRefill: TimeInterval?
+    // Independent discrete bucket for clicks and keystrokes so a 1000 Hz mouse
+    // flood can never starve presses or releases.
+    private var discreteTokens: Double = 0
+    private var discreteLastRefill: TimeInterval?
     private let lock = NSLock()
-    
+
+    /// Burst window for pointer/scroll token bucket (50 ms). Bounds burst size
+    /// so even a 1000 Hz mouse receives smooth, continuous updates across the
+    /// entire second instead of exhausting a 1 s window in 100 ms.
+    static let pointerBurstWindowSeconds: TimeInterval = 0.05
+
     /// Create a rate limiter. Pass 0 for unlimited.
     init(maxPerSecond: Int) {
         self.maxPerSecond = maxPerSecond
     }
-    
-    /// All priorities share one sliding budget. A caller can leave slots
-    /// available to higher priority events, never exceed the configured cap.
+
+    /// Sliding 1-second window for unprioritized callers (e.g. authRequestLimiter).
     func shouldAllow(reserving slots: Int = 0, at time: TimeInterval? = nil) -> Bool {
         guard maxPerSecond > 0 else { return true } // 0 = unlimited
         
@@ -203,6 +227,53 @@ final class InputRateLimiter {
         }
         guard timestamps.count - firstActive < maxPerSecond - max(0, slots) else { return false }
         timestamps.append(now)
+        return true
+    }
+
+    /// Smooth short-window token bucket for continuous pointer/scroll streams.
+    /// Refills continuously at `ratePerSecond` up to a 50 ms burst cap.
+    func shouldAllowContinuous(at time: TimeInterval? = nil) -> Bool {
+        guard maxPerSecond > 0 else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let now = time ?? ProcessInfo.processInfo.systemUptime
+        let rate = Double(maxPerSecond)
+        let capacity = max(1.0, rate * Self.pointerBurstWindowSeconds)
+        if let last = pointerLastRefill {
+            let elapsed = max(0, now - last)
+            pointerTokens = min(capacity, pointerTokens + elapsed * rate)
+        } else {
+            pointerTokens = capacity
+        }
+        pointerLastRefill = now
+        guard pointerTokens >= 1.0 else { return false }
+        pointerTokens -= 1.0
+        return true
+    }
+
+    /// Dedicated discrete bucket for clicks and keystrokes so pointer floods
+    /// never drop button presses or key releases. Releases (`allowRelease`)
+    /// retain a small extra reserve on top of presses.
+    func shouldAllowDiscrete(isRelease: Bool, at time: TimeInterval? = nil) -> Bool {
+        guard maxPerSecond > 0 else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let now = time ?? ProcessInfo.processInfo.systemUptime
+        let rate = Double(max(maxPerSecond, 60))
+        let capacity = max(16.0, rate * 0.25)
+        let releaseReserve = max(4.0, capacity * 0.25)
+        if let last = discreteLastRefill {
+            let elapsed = max(0, now - last)
+            discreteTokens = min(capacity, discreteTokens + elapsed * rate)
+        } else {
+            discreteTokens = capacity
+        }
+        discreteLastRefill = now
+        let floorTokens = isRelease ? 1.0 : (1.0 + releaseReserve)
+        guard discreteTokens >= floorTokens else { return false }
+        discreteTokens -= 1.0
         return true
     }
 }

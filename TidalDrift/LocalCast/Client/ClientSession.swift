@@ -68,8 +68,16 @@ class ClientSession: ObservableObject {
     private var presentedCount = 0
     private var lastDecoderRefresh = Date.distantPast
     private var canvas = ViewerCanvas() // decode queue
-    private var decodingSequence: UInt32 = 0 // stable during synchronous decode
+    private var decodingSequence: UInt32 = 0 // deliveryLock
     private var lastDecodedSequence: UInt32? // mediaClockLock
+    private var decodeStartTimes: [UInt32: TimeInterval] = [:] // mediaClockLock
+    private var pendingSyncSequences: Set<UInt32> = [] // mediaClockLock
+    private var steadyConnected = false // mediaClockLock
+    private var hasPendingPictureIssue = false // mediaClockLock
+    private var activeHostEndpoint: NWEndpoint? // mediaClockLock
+    private var allowDirectLossRepair = false // mediaClockLock
+    private var cursorCache = CursorShapeCache<NSCursor>(capacity: 32)
+    var onRemoteCursorChanged: ((NSCursor?) -> Void)?
     private var timings = ViewerTimings()
     private var refinementCount = 0
     private var decodeOverloads = 0
@@ -117,7 +125,7 @@ class ClientSession: ObservableObject {
     @Published var isolatedAppPID: Int32?
 
     let device: DiscoveredDevice
-    private var hostEndpoint: NWEndpoint?
+    var hostEndpoint: NWEndpoint?
     // Retain only for the user's explicit close. No automatic sends use it.
     private var pausedHostEndpoint: NWEndpoint?
     private var connectionCandidates: [String] = []
@@ -152,7 +160,7 @@ class ClientSession: ObservableObject {
     /// keyed session clears the key and re-drives the auth handshake, for the
     /// true host-restart case.
     private var hasBeenConnected = false
-    private var reauthInProgress = false
+    var reauthInProgress = false
     private var lastReauthAttempt: Date = .distantPast
     private var reauthCycles = 0
     private var recoveryAbandoned = false
@@ -198,7 +206,7 @@ class ClientSession: ObservableObject {
     // MARK: - Auth
 
     /// Password for authentication. Nil = no auth required.
-    private var password: String?
+    var password: String?
 
     /// Our 32-byte nonce used during the auth handshake.
     private var clientNonce: Data?
@@ -219,113 +227,24 @@ class ClientSession: ObservableObject {
     /// Auth error message, if any.
     @Published var authError: String?
 
-    // MARK: - Clipboard sync
-
-    @MainActor
-    func receiveDrop(from pasteboard: NSPasteboard, at point: ClipboardDropPoint? = nil) -> Bool {
-        let hasFiles = pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-        if hasFiles && (!remoteSupportsTargetedDrops || point == nil) {
-            dropStatus = "Update both Macs to drop files at their remote destination."
-            return false
-        }
-        guard canControl, remoteSupportsDrops,
-              clipboardEngine?.receiveDrop(from: pasteboard, at: point) == true else {
-            let alert = NSAlert()
-            alert.messageText = "LocalCast could not accept this drop"
-            alert.informativeText = "Both Macs need a version supporting LocalCast drops. Connect with a password and enable clipboard sync on both Macs. Drop regular files, text or images within the clipboard transfer limit; folders are not supported."
-            alert.runModal()
-            return false
-        }
-        if !hasFiles { dropStatus = "Clipboard content offered — press Paste after it reaches the host." }
-        return true
-    }
-
-    /// The viewer consumes Cmd-V and asks the host to paste only after the
-    /// content arrives. Sending an independent key event races clipboard sync.
-    @MainActor
-    func sendPaste(modifiers: UInt64) {
-        guard canControl, inputCaptureEnabled else { return }
-        guard Self.clipboardTransportReady(
-            requiresAuthentication: !(password?.isEmpty ?? true),
-            hasSessionKey: transport.sessionKey != nil,
-            isAuthenticating: isAuthenticating, isRecovering: reauthInProgress
-        ) else {
-            dropStatus = "Paste is unavailable while LocalCast reconnects."
-            return
-        }
-        guard let board = NSPasteboard.general as NSPasteboard? else {
-            dropStatus = "The Mac clipboard is unavailable."
-            return
-        }
-        if Self.shouldPasteExistingRemoteClipboard(
-            remoteCopyChangeCount: remoteCopyChangeCount,
-            currentChangeCount: board.changeCount,
-            clipboardFromPeer: clipboardEngine?.isCurrentClipboardFromPeer == true
-        ) {
-            // Cmd-C/X was forwarded to the host, but its copy may not have
-            // reached our polling clipboard channel yet. Preserve that copy.
-            sendInput(.keyDown(keyCode: 9, modifiers: modifiers))
-            sendInput(.keyUp(keyCode: 9, modifiers: modifiers))
-            return
-        }
-        remoteCopyChangeCount = nil
-        guard remoteSupportsPaste else {
-            dropStatus = "Update the host to support synchronized Paste in LocalCast."
-            return
-        }
-        guard remoteAccessibilityGranted != false else {
-            dropStatus = "Enable Accessibility for TidalDrift on the host to paste."
-            return
-        }
-        guard clipboardEngine?.sendPaste(modifiers: modifiers) == true else {
-            dropStatus = "Paste was not sent. Enable Clipboard Sync and copy supported text, an image, or regular files; files and large copies require a password."
-            return
-        }
-    }
-
-    static func shouldPasteExistingRemoteClipboard(remoteCopyChangeCount: Int?, currentChangeCount: Int,
-                                                   clipboardFromPeer: Bool) -> Bool {
-        (remoteCopyChangeCount != nil && remoteCopyChangeCount == currentChangeCount) || clipboardFromPeer
-    }
-
-    /// Password sessions never downgrade clipboard packets to plaintext while
-    /// recovery replaces their key. View-only connections have no clipboard.
-    static func clipboardTransportReady(requiresAuthentication: Bool, hasSessionKey: Bool,
-                                        isAuthenticating: Bool, isRecovering: Bool) -> Bool {
-        requiresAuthentication && hasSessionKey && !isAuthenticating && !isRecovering
-    }
-
-    @MainActor
-    func handleClipboardActionResult(_ result: ClipboardActionResult) {
-        clipboardEngine?.handleActionResult(result)
-    }
-
-    @MainActor
-    func noteRemoteCopy() {
-        guard isConnected, Self.clipboardTransportReady(
-            requiresAuthentication: !(password?.isEmpty ?? true),
-            hasSessionKey: transport.sessionKey != nil,
-            isAuthenticating: isAuthenticating, isRecovering: reauthInProgress
-        ) else { return }
-        remoteCopyChangeCount = (NSPasteboard.general as NSPasteboard?)?.changeCount
-    }
+    // MARK: - Clipboard sync state (methods in ClientSession+Clipboard.swift)
 
     /// Created and driven on the main actor once the session is post-auth.
-    private var clipboardEngine: ClipboardSyncEngine?
-    private var remoteCopyChangeCount: Int?
-    private let clipboardBulk = ClipboardBulkClient()
+    var clipboardEngine: ClipboardSyncEngine?
+    var remoteCopyChangeCount: Int?
+    let clipboardBulk = ClipboardBulkClient()
     /// The host resolves this address for the UDP session; the bulk channel
     /// connects to the same address on the clipboard port.
-    private var resolvedHostAddress: String?
+    var resolvedHostAddress: String?
     /// Outbound bulk content awaiting the host's clipboardFetchRequest.
     /// Written on the main actor, read on the transport queue.
-    private let clipboardOutboundLock = NSLock()
-    private var clipboardOutbound: ClipboardSyncEngine.OutboundBulk?
+    let clipboardOutboundLock = NSLock()
+    var clipboardOutbound: ClipboardSyncEngine.OutboundBulk?
     /// Dedup for the triple-sent fetch request. Time-windowed, not a permanent
     /// set: file tokens are multi-use (a promise can be pasted again after a
     /// failed or repeated paste), so only copies arriving close together may
     /// collapse.
-    private var recentFetchTokens: [(token: Data, at: Date)] = []
+    var recentFetchTokens: [(token: Data, at: Date)] = []
 
     private let eligibleAddresses: ([String]) -> [String]
 
@@ -387,7 +306,12 @@ class ClientSession: ObservableObject {
 
         // Store the host endpoint with resolved address (port from config so it can be changed if blocked)
         let port = NWEndpoint.Port(rawValue: LocalCastConfiguration.hostPort)!
-        hostEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(resolvedAddress), port: port)
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(resolvedAddress), port: port)
+        hostEndpoint = endpoint
+        mediaClockLock.withLock {
+            activeHostEndpoint = endpoint
+            allowDirectLossRepair = (password?.isEmpty ?? true)
+        }
         resolvedHostAddress = resolvedAddress
         logger.info("LocalCast: Host endpoint set to \(resolvedAddress):\(LocalCastConfiguration.hostPort)")
 
@@ -491,7 +415,9 @@ class ClientSession: ObservableObject {
         connectionCandidateIndex = (connectionCandidateIndex + 1) % connectionCandidates.count
         let address = connectionCandidates[connectionCandidateIndex]
         transport.stopListening()
-        hostEndpoint = .hostPort(host: .init(address), port: .init(rawValue: LocalCastConfiguration.hostPort)!)
+        let nextEndpoint = NWEndpoint.hostPort(host: .init(address), port: .init(rawValue: LocalCastConfiguration.hostPort)!)
+        hostEndpoint = nextEndpoint
+        mediaClockLock.withLock { activeHostEndpoint = nextEndpoint }
         resolvedHostAddress = address
         if !isAuthenticating { resetMediaPipeline(access: .viewOnly) }
         if isAuthenticating {
@@ -714,6 +640,7 @@ class ClientSession: ObservableObject {
         isAuthenticating = false
         authError = nil
         clientNonce = nil
+        mediaClockLock.withLock { allowDirectLossRepair = true }
         clearRecoveryState()
         connectionPhase = .waitingForVideo
         connectionStatus = connectionPhase.rawValue
@@ -769,6 +696,15 @@ class ClientSession: ObservableObject {
         transport.stopListening()
         pausedHostEndpoint = nil
         hostEndpoint = nil
+        mediaClockLock.withLock {
+            activeHostEndpoint = nil
+            allowDirectLossRepair = false
+            steadyConnected = false
+            hasPendingPictureIssue = false
+        }
+        cursorCache.clear()
+        onRemoteCursorChanged?(nil)
+        onRemoteCursorChanged = nil
         transport.sessionKey = nil
         authenticated = false
         isAuthenticating = false
@@ -864,17 +800,46 @@ class ClientSession: ObservableObject {
     private let lossRecoveryEnabled = UserDefaults.standard.object(forKey: "localCastLossRecovery") as? Bool ?? true
     private var lastLossKeyframeRequest = Date.distantPast
     private static let lossKeyframeMinInterval: TimeInterval = 0.3
+    private static let fastLANLossKeyframeMinInterval: TimeInterval = 0.08
 
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {
         noteLostFrame()
-        DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+        // Send keyframeRequest directly off the transport queue without
+        // waiting on DispatchQueue.main.async so Fast LAN recovery stays sub-ms.
+        repairLossDirect()
+    }
+
+    private func repairLossDirect() {
+        guard lossRecoveryEnabled else { return }
+        let minInterval = transport.isFastLAN ? Self.fastLANLossKeyframeMinInterval : Self.lossKeyframeMinInterval
+        let endpoint: NWEndpoint? = mediaClockLock.withLock {
+            guard allowDirectLossRepair, let ep = activeHostEndpoint else { return nil }
+            let now = Date()
+            guard now.timeIntervalSince(lastLossKeyframeRequest) >= minInterval else { return nil }
+            lastLossKeyframeRequest = now
+            return ep
+        }
+        guard let endpoint else { return }
+        let packet = LocalCastPacket(
+            type: .keyframeRequest,
+            sequenceNumber: 0,
+            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
+            payload: Data()
+        )
+        transport.send(packet: packet, to: endpoint)
+        logger.info("Requested keyframe from host")
     }
 
     private func repairLoss() {
         guard lossRecoveryEnabled, hostEndpoint != nil, !isAuthenticating, !canRetryPicture else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastLossKeyframeRequest) >= Self.lossKeyframeMinInterval else { return }
-        lastLossKeyframeRequest = now
+        let minInterval = transport.isFastLAN ? Self.fastLANLossKeyframeMinInterval : Self.lossKeyframeMinInterval
+        let allowed: Bool = mediaClockLock.withLock {
+            let now = Date()
+            guard now.timeIntervalSince(lastLossKeyframeRequest) >= minInterval else { return false }
+            lastLossKeyframeRequest = now
+            return true
+        }
+        guard allowed else { return }
         requestKeyFrame()
     }
 
@@ -1057,163 +1022,6 @@ class ClientSession: ObservableObject {
         } catch {
             lcDebug("❌ ClientSession: Failed to encode quality update: \(error)")
         }
-    }
-
-
-    // MARK: - Clipboard sync
-
-    @MainActor
-    private func startClipboardSync() {
-        guard authenticated, transport.sessionKey != nil, !isAuthenticating, !reauthInProgress else { return }
-        // A loopback session (viewing this same Mac) would have both roles
-        // watching one pasteboard.
-        if let host = resolvedHostAddress,
-           host == "127.0.0.1" || host == "::1" || host == NetworkUtils.getLocalIPAddress() {
-            return
-        }
-
-        guard let engine = clipboardEngine ?? ClipboardSyncEngine() else { return }
-        clipboardEngine = engine
-        engine.actionStatusChanged = { [weak self] message in
-            self?.dropStatus = message
-        }
-
-        engine.sendUpdate = { [weak self] payload in
-            self?.sendClipboardUpdate(payload)
-        }
-        engine.publishOutbound = { [weak self] outbound in
-            guard let self else { return }
-            self.clipboardOutboundLock.lock()
-            self.clipboardOutbound = outbound
-            self.clipboardOutboundLock.unlock()
-        }
-        engine.cancelOutbound = { [weak self] in
-            guard let self else { return }
-            self.clipboardOutboundLock.lock()
-            self.clipboardOutbound = nil
-            self.clipboardOutboundLock.unlock()
-            self.clipboardBulk.cancelActive()
-        }
-        engine.fetchEager = { [weak self] offer, kind, completion in
-            guard let self, let host = self.resolvedHostAddress else {
-                completion(.failure(ClipboardBulkError.cancelled))
-                return
-            }
-            let key = self.transport.sessionKey.map(SessionCrypto.deriveClipboardKey)
-            Task {
-                do {
-                    let received = try await self.clipboardBulk.fetch(
-                        offer: offer, expectedKind: kind, host: host, key: key, cacheDir: nil
-                    )
-                    completion(.success(received))
-                } catch {
-                    completion(.failure(error))
-                }
-            }
-        }
-        engine.fetchFilesForPaste = { [weak self] offer, completion in
-            guard let self, let host = self.resolvedHostAddress else {
-                completion(.failure(ClipboardBulkError.cancelled))
-                return
-            }
-            let key = self.transport.sessionKey.map(SessionCrypto.deriveClipboardKey)
-            Task {
-                do {
-                    let received = try await self.clipboardBulk.fetch(
-                        offer: offer, expectedKind: .files, host: host, key: key,
-                        cacheDir: Self.clipboardCacheDirectory()
-                    )
-                    guard case .files(let urls) = received else {
-                        completion(.failure(ClipboardBulkError.manifestMismatch))
-                        return
-                    }
-                    completion(.success(urls))
-                } catch {
-                    completion(.failure(error))
-                }
-            }
-        }
-        engine.isBulkSyncAllowed = { [weak self] in
-            self?.transport.sessionKey != nil
-        }
-        engine.start()
-    }
-
-    private func stopClipboardSync() {
-        // Recovery clears the transport key immediately after this call. An
-        // asynchronous stop leaves the retry task able to send in that gap.
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { stopClipboardSyncOnMain() }
-        } else {
-            DispatchQueue.main.sync { self.stopClipboardSyncOnMain() }
-        }
-    }
-
-    @MainActor
-    private func stopClipboardSyncOnMain() {
-        clipboardEngine?.stop()
-        remoteCopyChangeCount = nil
-        clipboardBulk.cancelActive()
-        clipboardOutboundLock.lock()
-        clipboardOutbound = nil
-        recentFetchTokens.removeAll()
-        clipboardOutboundLock.unlock()
-    }
-
-    @MainActor
-    private func sendClipboardUpdate(_ payload: ClipboardUpdatePayload) {
-        guard clipboardEngine?.isRunning == true,
-              Self.clipboardTransportReady(
-                requiresAuthentication: !(password?.isEmpty ?? true),
-                hasSessionKey: transport.sessionKey != nil,
-                isAuthenticating: isAuthenticating, isRecovering: reauthInProgress
-              ),
-              let endpoint = hostEndpoint,
-              let encoded = try? JSONEncoder().encode(payload) else { return }
-        let packet = LocalCastPacket(
-            type: .clipboardUpdate,
-            sequenceNumber: 0,
-            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
-            payload: encoded
-        )
-        transport.send(packet: packet, to: endpoint)
-    }
-
-    /// The host asked for our offered content (its user pasted, or it is
-    /// eagerly resolving an image/text offer). Triple-sent, so dedup by token.
-    private func handleClipboardFetchRequest(token: Data) {
-        guard ClipboardSyncPreferences.isEnabledSnapshot() else { return }
-
-        let now = Date()
-        clipboardOutboundLock.lock()
-        recentFetchTokens.removeAll { now.timeIntervalSince($0.at) > 2.0 }
-        if recentFetchTokens.contains(where: { $0.token == token }) {
-            clipboardOutboundLock.unlock()
-            return
-        }
-        recentFetchTokens.append((token, now))
-        let outbound = clipboardOutbound
-        clipboardOutboundLock.unlock()
-
-        guard let outbound, SessionCrypto.constantTimeEquals(outbound.token, token),
-              let host = resolvedHostAddress else { return }
-        let key = transport.sessionKey.map(SessionCrypto.deriveClipboardKey)
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.clipboardBulk.push(
-                    content: outbound.content, manifest: outbound.manifest,
-                    token: token, host: host, key: key
-                )
-            } catch {
-                lcDebug("📋 ClientSession: clipboard push failed: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private static func clipboardCacheDirectory() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("TidalDriftClipboard", isDirectory: true)
     }
 
     @MainActor
@@ -1558,6 +1366,10 @@ class ClientSession: ObservableObject {
         pictureRefresh = ViewerPictureRefresh()
         receivedCodec = "—"
         lastDecodedSequence = nil
+        decodeStartTimes.removeAll()
+        pendingSyncSequences.removeAll()
+        steadyConnected = false
+        hasPendingPictureIssue = false
         timings = ViewerTimings()
         refinementCount = 0
         decodeOverloads = 0
@@ -1580,30 +1392,35 @@ class ClientSession: ObservableObject {
     }
 
     private func decodeMedia(_ packet: LocalCastPacket, gapBefore: Bool) {
-        guard mediaInput.isCurrent(decodingEpoch) else { return }
+        let epoch = deliveryLock.withLock { decodingEpoch }
+        guard mediaInput.isCurrent(epoch) else { return }
         canvas.changed()
         if gapBefore {
             decoder.awaitRandomAccess()
             if packet.type != .videoFrame || !VideoAccessUnit.startsPictureSequence(packet.payload) {
-                DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+                repairLossDirect()
             }
         }
         switch packet.type {
         case .videoFrame:
             _ = noteVideoFrame(bytes: packet.payload.count)
-            decodingSequence = packet.sequenceNumber
-            let start = collectNetworkDetails ? ProcessInfo.processInfo.systemUptime : 0
-            decoder.decode(packet.payload)
-            guard mediaInput.isCurrent(decodingEpoch) else { return }
-            if canvas.decodedSequence == packet.sequenceNumber {
-                if collectNetworkDetails {
-                    let elapsed = ProcessInfo.processInfo.systemUptime - start
-                    mediaClockLock.withLock { timings.decoded(in: elapsed) }
-                }
-                if VideoAccessUnit.startsPictureSequence(packet.payload) {
-                    DispatchQueue.main.async { [weak self] in self?.sendMediaFeedback() }
+            let seq = packet.sequenceNumber
+            let isSync = VideoAccessUnit.startsPictureSequence(packet.payload)
+            deliveryLock.withLock { decodingSequence = seq }
+            if collectNetworkDetails || isSync {
+                let start = collectNetworkDetails ? ProcessInfo.processInfo.systemUptime : 0
+                mediaClockLock.withLock {
+                    if collectNetworkDetails {
+                        if decodeStartTimes.count > 32 { decodeStartTimes.removeAll(keepingCapacity: true) }
+                        decodeStartTimes[seq] = start
+                    }
+                    if isSync {
+                        if pendingSyncSequences.count > 16 { pendingSyncSequences.removeAll(keepingCapacity: true) }
+                        pendingSyncSequences.insert(seq)
+                    }
                 }
             }
+            decoder.decode(packet.payload, sequence: seq)
             let codec = decoder.codecName
             mediaClockLock.lock()
             receivedCodec = codec
@@ -1611,7 +1428,7 @@ class ClientSession: ObservableObject {
         case .tileUpdate:
             guard !decoder.waitingForKeyframe, let size = remoteResolution,
                   let tile = TileCodec.decode(packet.payload, canvas: (width: Int(size.width), height: Int(size.height))) else {
-                DispatchQueue.main.async { [weak self] in self?.repairLoss() }
+                repairLossDirect()
                 return
             }
             deliveryLock.lock()
@@ -1645,27 +1462,39 @@ class ClientSession: ObservableObject {
         }
     }
 
+    /// Called directly from Metal's completion/presentation handler with zero
+    /// per-frame `DispatchQueue.main.async` dispatches during steady streaming.
+    /// Only hops to main on first-frame connect or clearing a picture issue.
     private func picturePresented() {
-        guard hostEndpoint != nil, !isAuthenticating, authError == nil, !recoveryAbandoned else { return }
-        mediaClockLock.lock()
-        presentedCount += 1
-        if collectNetworkDetails, let time = renderer?.lastPresentationTime { timings.displayed(at: time) }
-        pictureRefresh.displayedSequence = renderer?.displayedSequence
-        pictureWatchdog.presented()
-        mediaClockLock.unlock()
-        if pictureIssue != nil { pictureIssue = nil }
-        if canRetryPicture { canRetryPicture = false }
-        guard !isConnected else { return }
-        if !hasBeenConnected, let address = resolvedHostAddress {
-            DispatchQueue.main.async { [device] in
-                NetworkDiscoveryService.shared.recordConnection(to: device, address: address)
-            }
+        let needsMainTransition: Bool = mediaClockLock.withLock {
+            guard activeHostEndpoint != nil else { return false }
+            presentedCount += 1
+            if collectNetworkDetails, let time = renderer?.lastPresentationTime { timings.displayed(at: time) }
+            pictureRefresh.displayedSequence = renderer?.displayedSequence
+            pictureWatchdog.presented()
+            return !steadyConnected || hasPendingPictureIssue
         }
-        isConnected = true
-        hasBeenConnected = true
-        clearRecoveryState()
-        connectionPhase = .streaming
-        connectionStatus = connectionPhase.rawValue
+        guard needsMainTransition else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.hostEndpoint != nil, !self.isAuthenticating,
+                  self.authError == nil, !self.recoveryAbandoned else { return }
+            if self.pictureIssue != nil { self.pictureIssue = nil }
+            if self.canRetryPicture { self.canRetryPicture = false }
+            self.mediaClockLock.withLock {
+                self.steadyConnected = true
+                self.hasPendingPictureIssue = false
+                self.allowDirectLossRepair = true
+            }
+            guard !self.isConnected else { return }
+            if !self.hasBeenConnected, let address = self.resolvedHostAddress {
+                NetworkDiscoveryService.shared.recordConnection(to: self.device, address: address)
+            }
+            self.isConnected = true
+            self.hasBeenConnected = true
+            self.clearRecoveryState()
+            self.connectionPhase = .streaming
+            self.connectionStatus = self.connectionPhase.rawValue
+        }
     }
 
     private func renderFailed(_ message: String) {
@@ -1673,6 +1502,7 @@ class ClientSession: ObservableObject {
         logger.error("Metal presentation failed: \(message)")
         pictureIssue = "The viewer could not display the picture. Retrying…"
         mediaClockLock.lock()
+        hasPendingPictureIssue = true
         pictureWatchdog.received(at: ProcessInfo.processInfo.systemUptime)
         pictureWatchdog.producedPicture()
         mediaClockLock.unlock()
@@ -1753,7 +1583,7 @@ extension ClientSession: UDPTransportDelegate {
                     guard let self else { return }
                     defer { self.mediaInput.finish(size: size) }
                     guard self.mediaInput.isCurrent(epoch) else { return }
-                    self.decodingEpoch = epoch
+                    self.deliveryLock.withLock { self.decodingEpoch = epoch }
                     if packet.type == .refinement {
                         self.refinePicture(packet)
                     } else {
@@ -1828,8 +1658,28 @@ extension ClientSession: UDPTransportDelegate {
         case .mtuProbe:
             handleMTUProbe(packet.payload, from: endpoint)
 
+        case .cursorShape:
+            handleCursorShape(packet.payload)
+
         default:
             lcDebug("❓ ClientSession: Received unknown packet type: \(packet.type)")
+        }
+    }
+
+    private func handleCursorShape(_ payload: Data) {
+        guard authenticated, let message = CursorShapeMessage.deserialize(payload) else { return }
+        switch message {
+        case .cacheHit(let cursorID):
+            if let cached = cursorCache.get(cursorID) {
+                onRemoteCursorChanged?(cached)
+            }
+        case .definition(let definition):
+            if let cursor = HostCursorMonitor.makeCursor(from: definition) {
+                cursorCache.put(definition.cursorID, value: cursor)
+                onRemoteCursorChanged?(cursor)
+            }
+        case .reset:
+            onRemoteCursorChanged?(nil)
         }
     }
 
@@ -1866,10 +1716,18 @@ extension ClientSession: UDPTransportDelegate {
             let hostFastLAN = flags & HostSession.pongFlagFastLAN != 0
             if hostFastLAN != transport.isFastLAN {
                 transport.setFastLAN(hostFastLAN, jumbo: false)
-                logger.info("⚡️ Host Fast LAN \(hostFastLAN ? "on" : "off"); widened reassembly window to match")
+                logger.info("⚡️ Host Fast LAN \(hostFastLAN ? "on" : "off"); updated reassembly window and reorder timeout")
+            }
+            let reorderMs = MediaReorderBuffer.reorderTimeoutMs(rttMs: lastRTTms, fastLAN: transport.isFastLAN)
+            decodeQueue.async { [weak self] in
+                self?.mediaReorder.setTimeoutMilliseconds(reorderMs)
             }
         } else if let sent = lastHeartbeatSent {
             lastRTTms = Date().timeIntervalSince(sent) * 1000
+            let reorderMs = MediaReorderBuffer.reorderTimeoutMs(rttMs: lastRTTms, fastLAN: transport.isFastLAN)
+            decodeQueue.async { [weak self] in
+                self?.mediaReorder.setTimeoutMilliseconds(reorderMs)
+            }
         }
         heartbeatsReceived += 1
         if !isConnected, !reauthInProgress, pictureIssue == nil,
@@ -1890,6 +1748,12 @@ extension ClientSession: UDPTransportDelegate {
         resetMediaPipeline(access: .stopped)
         pausedHostEndpoint = hostEndpoint
         hostEndpoint = nil
+        mediaClockLock.withLock {
+            activeHostEndpoint = nil
+            allowDirectLossRepair = false
+            steadyConnected = false
+        }
+        onRemoteCursorChanged?(nil)
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         diagnosticTimer?.invalidate()
@@ -1961,19 +1825,33 @@ extension ClientSession: UDPTransportDelegate {
 
 extension ClientSession: VideoDecoderDelegate {
     func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer) {
+        videoDecoder(decoder, didDecode: imageBuffer, sequence: nil)
+    }
+
+    func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer, sequence: UInt32?) {
         let width = CVPixelBufferGetWidth(imageBuffer)
         let height = CVPixelBufferGetHeight(imageBuffer)
         let size = CGSize(width: width, height: height)
 
         deliveryLock.lock()
-        defer { deliveryLock.unlock() }
         let epoch = decodingEpoch
-        guard mediaInput.isCurrent(epoch) else { return }
+        let resolvedSequence = sequence ?? decodingSequence
+        guard mediaInput.isCurrent(epoch) else {
+            deliveryLock.unlock()
+            return
+        }
+        var shouldSendSyncFeedback = false
         mediaClockLock.lock()
         decodedCount += 1
-        canvas.decoded(decodingSequence)
-        lastDecodedSequence = decodingSequence
+        canvas.decoded(resolvedSequence)
+        lastDecodedSequence = resolvedSequence
         pictureWatchdog.producedPicture()
+        if collectNetworkDetails, let start = decodeStartTimes.removeValue(forKey: resolvedSequence) {
+            timings.decoded(in: ProcessInfo.processInfo.systemUptime - start)
+        }
+        if pendingSyncSequences.remove(resolvedSequence) != nil {
+            shouldSendSyncFeedback = true
+        }
         mediaClockLock.unlock()
         if remoteResolution != size {
             remoteResolution = size
@@ -1983,9 +1861,13 @@ extension ClientSession: VideoDecoderDelegate {
             }
         }
 
-        // IMPORTANT: Update renderer synchronously (or at least within the same callback scope)
-        // to prevent VideoToolbox from recycling the buffer before we create the Metal texture.
-        // The renderer's update method creates a Metal texture which retains the buffer contents.
-        self.renderer?.update(with: imageBuffer, sequence: decodingSequence)
+        // Update renderer synchronously within the output handler so the
+        // Metal texture retains the IOSurface before VideoToolbox recycles it.
+        self.renderer?.update(with: imageBuffer, sequence: resolvedSequence)
+        deliveryLock.unlock()
+
+        if shouldSendSyncFeedback {
+            DispatchQueue.main.async { [weak self] in self?.sendMediaFeedback() }
+        }
     }
 }
