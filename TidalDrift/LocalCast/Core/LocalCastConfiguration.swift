@@ -14,6 +14,22 @@ struct LocalCastConfiguration: Codable {
         case hevc       // Better compression, newer Macs only
     }
 
+    enum ColorMode: String, CaseIterable, Codable {
+        case auto
+        case standard8Bit
+        case highColor10Bit
+        case chroma42210Bit
+
+        var displayName: String {
+            switch self {
+            case .auto: return "Auto (Best Hardware)"
+            case .standard8Bit: return "8-bit 4:2:0 (Standard)"
+            case .highColor10Bit: return "10-bit 4:2:0 (Main10)"
+            case .chroma42210Bit: return "10-bit 4:2:2 (Sharp Text)"
+            }
+        }
+    }
+
     enum LatencyMode: String, CaseIterable, Codable {
         case smooth
         case balanced
@@ -51,6 +67,10 @@ struct LocalCastConfiguration: Codable {
     /// VideoToolbox on modern Macs and uses fewer bits than H.264 at similar
     /// visual quality. The encoder falls back to H.264 if HEVC setup fails.
     var codec: Codec = .hevc
+    /// Negotiated bit depth and chroma subsampling when streaming HEVC. Auto
+    /// upgrades to 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) when both
+    /// host encode and authenticated viewer decode support it in hardware.
+    var colorMode: ColorMode = .auto
     var targetFrameRate: Int = 60
     /// On by default (matching the settings UI and the service fallback). The
     /// controller only steps bitrate down in response to reported loss and

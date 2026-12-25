@@ -22,6 +22,7 @@ final class VideoDecoder {
     private var formatDescription: CMVideoFormatDescription?
     private var parameterSets: [Int: Data] = [:]
     private var codec: LocalCastConfiguration.Codec = .h264
+    private var colorProfile: VideoColorProfile = .sdr8Bit420
     private var hardwareAccelerated = false
     private var lastError: String?
     private var needsKeyFrame = true
@@ -34,6 +35,11 @@ final class VideoDecoder {
     var codecName: String {
         sessionLock.lock(); defer { sessionLock.unlock() }
         return codec == .hevc ? "HEVC" : "H.264"
+    }
+
+    var activeColorProfile: VideoColorProfile {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return colorProfile
     }
 
     var isHardwareAccelerated: Bool {
@@ -104,11 +110,10 @@ final class VideoDecoder {
             reportError("Invalid compressed video format (\(formatStatus)). Waiting for a fresh keyframe.")
             return false
         }
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            kCVPixelBufferMetalCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
-        ]
+        let detected: (profile: VideoColorProfile, fullRange: Bool) = codec == .hevc
+            ? VideoColorProfile.detect(from: description)
+            : (.sdr8Bit420, true)
+        let candidateFormats = detected.profile.decoderOutputPixelFormats(fullRange: detected.fullRange)
         let specification: [CFString: Any] = [
             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true
         ]
@@ -116,31 +121,58 @@ final class VideoDecoder {
             decompressionOutputCallback: Self.decompressionCallback,
             decompressionOutputRefCon: nil)
         var createdSession: VTDecompressionSession?
-        let status = VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault, formatDescription: description,
-            decoderSpecification: specification as CFDictionary,
-            imageBufferAttributes: attributes as CFDictionary, outputCallback: &callback,
-            decompressionSessionOut: &createdSession)
-        guard status == noErr, let createdSession else {
-            reportError("Hardware video decoding is unavailable (\(status)). Free video resources or try H.264 on the host.")
-            return false
+        var selectedPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        var lastStatus: OSStatus = noErr
+        for pixelFormat in candidateFormats {
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: pixelFormat,
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
+            ]
+            var candidate: VTDecompressionSession?
+            let status = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault, formatDescription: description,
+                decoderSpecification: specification as CFDictionary,
+                imageBufferAttributes: attributes as CFDictionary, outputCallback: &callback,
+                decompressionSessionOut: &candidate)
+            lastStatus = status
+            guard status == noErr, let candidate else { continue }
+            var hardware: CFTypeRef?
+            let hardwareStatus = VTSessionCopyProperty(candidate,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: kCFAllocatorDefault, valueOut: &hardware)
+            if hardwareStatus == noErr, hardware as? Bool == true {
+                createdSession = candidate
+                selectedPixelFormat = pixelFormat
+                break
+            }
+            VTDecompressionSessionInvalidate(candidate)
         }
-        var hardware: CFTypeRef?
-        let hardwareStatus = VTSessionCopyProperty(createdSession,
-            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-            allocator: kCFAllocatorDefault, valueOut: &hardware)
-        guard hardwareStatus == noErr, hardware as? Bool == true else {
-            VTDecompressionSessionInvalidate(createdSession)
-            reportError("LocalCast could not verify hardware video decoding on this Mac.")
+        guard let createdSession else {
+            reportError("Hardware video decoding is unavailable (\(lastStatus)). Free video resources or try H.264 on the host.")
             return false
         }
         VTSessionSetProperty(createdSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         decompressionSession = createdSession
         formatDescription = description
+        colorProfile = Self.colorProfile(forOutputFormat: selectedPixelFormat)
         hardwareAccelerated = true
         lastError = nil
-        logger.info("Hardware \(self.codecName) decoder ready")
+        logger.info("Hardware \(self.codecName) decoder ready (\(self.colorProfile.displayName))")
         return true
+    }
+
+    private static func colorProfile(forOutputFormat format: OSType) -> VideoColorProfile {
+        switch format {
+        case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
+            return .hevc10Bit422
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+            return .hevc10Bit420
+        default:
+            return .sdr8Bit420
+        }
     }
 
     private struct Output {
@@ -207,6 +239,7 @@ final class VideoDecoder {
         if let session = decompressionSession { VTDecompressionSessionInvalidate(session) }
         decompressionSession = nil
         formatDescription = nil
+        colorProfile = .sdr8Bit420
         hardwareAccelerated = false
         needsKeyFrame = true
     }

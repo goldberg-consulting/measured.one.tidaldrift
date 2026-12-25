@@ -392,6 +392,12 @@ class LocalCastService: ObservableObject {
            let codec = LocalCastConfiguration.Codec(rawValue: codecRaw) {
             configuration.codec = codec
         }
+        if let colorRaw = defaults.string(forKey: "localCastColorMode"),
+           let colorMode = LocalCastConfiguration.ColorMode(rawValue: colorRaw) {
+            configuration.colorMode = colorMode
+        } else {
+            configuration.colorMode = .auto
+        }
 
         configuration.requireAuthentication = true
         configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 120

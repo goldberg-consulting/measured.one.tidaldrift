@@ -12,6 +12,52 @@ import ScreenCaptureKit
 
 extension HostSession {
 
+    /// Negotiated color profile for the active viewer, codec, and host hardware.
+    var effectiveColorProfile: VideoColorProfile {
+        VideoColorProfile.negotiate(
+            codec: effectiveCodec,
+            mode: configuration.colorMode,
+            viewerProfile: viewerDisplayProfile,
+            viewerAuthenticated: access == .authenticated
+        )
+    }
+
+    func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
+        // A previous stream may have finished a callback while it was
+        // being detached. Only this new encoder can satisfy startup.
+        pictureHealth.reset()
+        let preferred = effectiveCodec
+        let negotiatedColor = effectiveColorProfile
+        let tuning = streamingParameters
+        let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
+                                             enabled: configuration.thermalThrottle)
+        let requested = min(tuning?.fps ?? frameRate, thermal.frameRateCap)
+        let bitrate = max(5, Int(Double(effectiveBitrateMbps) * thermal.bitrateScale))
+        let quality = tuning?.quality ?? configuration.encoderQuality
+        for codec in preferred == .hevc ? [preferred, .h264] : [preferred] {
+            let (w, h) = VideoStreamPolicy.fit(width: width, height: height,
+                limit: effectiveMaxCaptureDimension, codec: codec)
+            let fpsLimit = VideoStreamPolicy.fps(120, codec: codec, width: w, height: h)
+            let fps = min(requested, fpsLimit)
+            let colorProfile: VideoColorProfile = codec == .hevc ? negotiatedColor : .sdr8Bit420
+            let started: Bool
+            if colorProfile == .sdr8Bit420 {
+                started = encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
+                                        fps: fps, quality: quality, allowDimensionFallback: false)
+            } else {
+                started = encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
+                                        fps: fps, quality: quality, allowDimensionFallback: false,
+                                        colorProfile: colorProfile)
+            }
+            guard started else { continue }
+            captureManager.colorProfile = codec == .hevc ? encoder.activeColorProfile : .sdr8Bit420
+            recordPreparedVideo(width: w, height: h, fpsLimit: fpsLimit, fellBackToH264: codec != preferred)
+            forceInitialKeyframes()
+            return (w, h, fps)
+        }
+        throw LocalCastError.encoderInitializationFailed
+    }
+
     /// Displays ScreenCaptureKit can actually deliver frames from. A
     /// clamshelled built-in panel either vanishes from the list or lingers
     /// as an inactive/asleep entry that produces no frames. Excluding it

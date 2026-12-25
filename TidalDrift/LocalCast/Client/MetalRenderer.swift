@@ -51,6 +51,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue
     private var pipelineState: MTLRenderPipelineState?
     private var nv12PipelineState: MTLRenderPipelineState?
+    private var canvasBGRAPipelineState: MTLRenderPipelineState?
+    private var canvasNV12PipelineState: MTLRenderPipelineState?
     
     private var textureCache: CVMetalTextureCache?
 
@@ -511,7 +513,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
                                            constant ScalingParams &scaling [[buffer(1)]]) {
             constexpr sampler chromaS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
             float y = sampleLumaFiltered(lumaTexture, in.texCoord, scaling);
-            float2 chromaUV = in.texCoord + float2(0.25f / max(float(chromaTexture.get_width()), 1.0f), 0.0f);
+            // Both 4:2:0 and 4:2:2 subsampling halve chroma horizontally (left-cosited);
+            // 4:2:2 preserves full vertical chroma resolution (chroma height == luma height).
+            float chromaXOffset = lumaTexture.get_width() > chromaTexture.get_width()
+                ? (0.25f / max(float(chromaTexture.get_width()), 1.0f))
+                : 0.0f;
+            float2 chromaUV = in.texCoord + float2(chromaXOffset, 0.0f);
             float2 cbcr = chromaTexture.sample(chromaS, chromaUV).rg;
             float4 sample = float4(y, cbcr, 1.0f);
             return float4(clamp(dot(conversion.red, sample), 0.0f, 1.0f),
@@ -542,39 +549,27 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             logger.error("🖥️ MetalRenderer: Failed to compile shaders: \(error.localizedDescription)")
         }
         
-        // Create pipeline state
+        // Create pipeline states for both the view's pixel format (e.g. bgr10a2Unorm
+        // or bgra8Unorm) and the bgra8Unorm tile/refinement canvas render target.
         if let library = library,
            let vertexFunc = library.makeFunction(name: "vertexShader"),
-           let fragmentFunc = library.makeFunction(name: "fragmentShader") {
-            
-            let pipelineDescriptor = MTLRenderPipelineDescriptor()
-            pipelineDescriptor.vertexFunction = vertexFunc
-            pipelineDescriptor.fragmentFunction = fragmentFunc
-            pipelineDescriptor.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
-            
-            do {
-                self.pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
-                logger.info("🖥️ MetalRenderer: Created render pipeline state")
-            } catch {
-                logger.error("🖥️ MetalRenderer: Failed to create pipeline state: \(error.localizedDescription)")
-                self.pipelineState = nil
-            }
-
-            // Separate pipeline for NV12 video frames: same vertex stage, YUV->RGB
-            // fragment stage sampling the two planes. The view's color format is
-            // bgra8Unorm, which also matches the canvas heal render target.
-            if let nv12Func = library.makeFunction(name: "fragmentShaderNV12") {
-                let nv12Descriptor = MTLRenderPipelineDescriptor()
-                nv12Descriptor.vertexFunction = vertexFunc
-                nv12Descriptor.fragmentFunction = nv12Func
-                nv12Descriptor.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
-                do {
-                    self.nv12PipelineState = try device.makeRenderPipelineState(descriptor: nv12Descriptor)
-                    logger.info("🖥️ MetalRenderer: Created NV12 render pipeline state")
-                } catch {
-                    logger.error("🖥️ MetalRenderer: Failed to create NV12 pipeline state: \(error.localizedDescription)")
-                    self.nv12PipelineState = nil
-                }
+           let fragmentFunc = library.makeFunction(name: "fragmentShader"),
+           let nv12Func = library.makeFunction(name: "fragmentShaderNV12") {
+            let viewFormat = mtkView.colorPixelFormat
+            self.pipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: fragmentFunc, pixelFormat: viewFormat, logger: logger)
+            self.nv12PipelineState = Self.makePipeline(device: device, vertex: vertexFunc, fragment: nv12Func, pixelFormat: viewFormat, logger: logger)
+            if viewFormat == .bgra8Unorm {
+                self.canvasBGRAPipelineState = self.pipelineState
+                self.canvasNV12PipelineState = self.nv12PipelineState
+            } else {
+                self.canvasBGRAPipelineState = Self.makePipeline(
+                    device: device, vertex: vertexFunc, fragment: fragmentFunc,
+                    pixelFormat: .bgra8Unorm, logger: logger
+                )
+                self.canvasNV12PipelineState = Self.makePipeline(
+                    device: device, vertex: vertexFunc, fragment: nv12Func,
+                    pixelFormat: .bgra8Unorm, logger: logger
+                )
             }
         } else {
             logger.error("🖥️ MetalRenderer: Could not create shader functions")
@@ -607,6 +602,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         self.identityVertices = device.makeBuffer(bytes: identityData, length: identityData.count * MemoryLayout<Float>.stride, options: [])
         
         guard pipelineState != nil, nv12PipelineState != nil,
+              canvasBGRAPipelineState != nil, canvasNV12PipelineState != nil,
               vertices != nil, texCoords != nil, identityVertices != nil else { return nil }
         super.init()
         
@@ -627,6 +623,22 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             logger.info("MetalRenderer initialized successfully")
         } else {
             logger.error("MetalRenderer initialized but pipeline state is INVALID - video will NOT render!")
+        }
+    }
+
+    private static func makePipeline(
+        device: MTLDevice, vertex: MTLFunction, fragment: MTLFunction,
+        pixelFormat: MTLPixelFormat, logger: Logger
+    ) -> MTLRenderPipelineState? {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertex
+        descriptor.fragmentFunction = fragment
+        descriptor.colorAttachments[0].pixelFormat = pixelFormat
+        do {
+            return try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            logger.error("🖥️ MetalRenderer: Failed to create pipeline state: \(error.localizedDescription)")
+            return nil
         }
     }
     
@@ -671,20 +683,19 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         let height = CVPixelBufferGetHeight(imageBuffer)
 
         // Pick the pipeline per frame off the incoming pixel format so a mixed
-        // session renders both: decoded video arrives as NV12 (two planes), the
-        // region-aware heal path also arrives as NV12, and any BGRA buffer falls
-        // back to the single-texture pipeline.
+        // session renders both: decoded video arrives as 8-bit or 10-bit
+        // biplanar YCbCr (4:2:0 or 4:2:2), and any BGRA buffer uses the single-
+        // texture pipeline.
         let pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
-        let isNV12 = pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        guard isNV12 || pixelFormat == kCVPixelFormatType_32BGRA
+        let isBiPlanarYCbCr = VideoColorConversion.isBiPlanarYCbCr(pixelFormat)
+        guard isBiPlanarYCbCr || pixelFormat == kCVPixelFormatType_32BGRA
                 || pixelFormat == kCVPixelFormatType_32RGBA else {
             reportDecodeFailure("Unsupported decoded pixel format: \(pixelFormat)", generation: generation)
             return
         }
 
-        guard var frame = isNV12
-            ? makeNV12Frame(imageBuffer, width: width, height: height, cache: cache)
+        guard var frame = isBiPlanarYCbCr
+            ? makeNV12Frame(imageBuffer, width: width, height: height, cache: cache, pixelFormat: pixelFormat)
             : makeBGRAFrame(imageBuffer, width: width, height: height, cache: cache, pixelFormat: pixelFormat) else {
             reportDecodeFailure("Could not create a Metal texture for the decoded frame.", generation: generation)
             return
@@ -888,27 +899,34 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// Wrap an NV12 image buffer as two Metal textures: plane 0 luma as `.r8Unorm`
-    /// (full res) and plane 1 chroma as `.rg8Unorm` (half res). Both texture-cache
-    /// wrappers are retained so the source IOSurface stays alive while in use.
-    private func makeNV12Frame(_ imageBuffer: CVImageBuffer, width: Int, height: Int, cache: CVMetalTextureCache) -> DecodedFrame? {
+    /// Wrap an 8-bit NV12 or 10-bit P010/P210 biplanar YCbCr buffer as two Metal
+    /// textures: plane 0 luma (`.r8Unorm` or `.r16Unorm`) and plane 1 chroma
+    /// (`.rg8Unorm` or `.rg16Unorm`). P010/P210 stores 10-bit samples in the high
+    /// bits of 16-bit unsigned integers, mapping directly to [0, 1] in Metal.
+    private func makeNV12Frame(
+        _ imageBuffer: CVImageBuffer, width: Int, height: Int,
+        cache: CVMetalTextureCache, pixelFormat: OSType
+    ) -> DecodedFrame? {
         let lumaWidth = CVPixelBufferGetWidthOfPlane(imageBuffer, 0)
         let lumaHeight = CVPixelBufferGetHeightOfPlane(imageBuffer, 0)
         let chromaWidth = CVPixelBufferGetWidthOfPlane(imageBuffer, 1)
         let chromaHeight = CVPixelBufferGetHeightOfPlane(imageBuffer, 1)
+        let is10Bit = VideoColorConversion.is10BitBiPlanar(pixelFormat)
+        let lumaFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
+        let chromaFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
 
         var lumaCV: CVMetalTexture?
         var chromaCV: CVMetalTexture?
         let lumaStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, imageBuffer, nil, .r8Unorm, lumaWidth, lumaHeight, 0, &lumaCV)
+            kCFAllocatorDefault, cache, imageBuffer, nil, lumaFormat, lumaWidth, lumaHeight, 0, &lumaCV)
         let chromaStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, imageBuffer, nil, .rg8Unorm, chromaWidth, chromaHeight, 1, &chromaCV)
+            kCFAllocatorDefault, cache, imageBuffer, nil, chromaFormat, chromaWidth, chromaHeight, 1, &chromaCV)
 
         guard lumaStatus == kCVReturnSuccess, chromaStatus == kCVReturnSuccess,
               let lumaCV, let chromaCV,
               let luma = CVMetalTextureGetTexture(lumaCV),
               let chroma = CVMetalTextureGetTexture(chromaCV) else {
-            logger.error("🖥️ MetalRenderer: Failed to create NV12 plane textures: \(lumaStatus)/\(chromaStatus)")
+            logger.error("🖥️ MetalRenderer: Failed to create YCbCr plane textures: \(lumaStatus)/\(chromaStatus)")
             return nil
         }
 
@@ -1030,7 +1048,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     }
 
     private func makeCanvas(seed: DecodedFrame, on commandBuffer: MTLCommandBuffer) -> MTLTexture? {
-        guard let pipeline = seed.isNV12 ? nv12PipelineState : pipelineState,
+        guard let pipeline = seed.isNV12 ? canvasNV12PipelineState : canvasBGRAPipelineState,
               let identityVertices, let texCoords else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: seed.width, height: seed.height, mipmapped: false)

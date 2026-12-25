@@ -82,7 +82,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         // Set up Metal view
         let mtkView = MTKView()
         mtkView.device = MTLCreateSystemDefaultDevice()
-        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.colorPixelFormat = .bgr10a2Unorm
         mtkView.framebufferOnly = true
         
         // Wrap in hosting view with overlay
@@ -526,14 +526,14 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
         let pixelWidth = Int((screen.frame.width * scale).rounded()) & ~1
         let pixelHeight = Int((screen.frame.height * scale).rounded()) & ~1
         let hz = max(30, min(120, screen.maximumFramesPerSecond))
-        let supportsHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+        let caps = VideoColorCapabilities.current
         return ViewerDisplayProfile(
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
             scaleFactor: Double(scale),
             maxRefreshRate: hz,
-            supportsHEVCMain10: supportsHEVC,
-            supportsHEVCMain42210: false
+            supportsHEVCMain10: caps.decodeMain10,
+            supportsHEVCMain42210: caps.decodeMain42210
         ).sanitized
     }
 
