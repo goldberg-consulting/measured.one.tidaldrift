@@ -3,8 +3,8 @@ import Network
 
 enum LocalLink {
     static func restrict(_ parameters: NWParameters, listener: Bool = false, routed: Bool) {
-        guard !routed else { return }
         parameters.includePeerToPeer = false
+        guard !routed else { return }
         parameters.prohibitedInterfaceTypes = [.other, .cellular]
         if listener { parameters.acceptLocalOnly = true }
     }

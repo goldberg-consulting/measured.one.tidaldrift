@@ -15,16 +15,19 @@ struct TrustedNetwork: Codable, Equatable, Hashable {
     var lan: LocalLink.Subnet { .init(address: gateway, mask: mask) }
 
     static func vpnRange(_ value: String) -> LocalLink.Subnet? {
-        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, let prefix = Int(parts[1]), (16...32).contains(prefix),
-              NetworkUtils.isLocalNetworkAddress(String(parts[0])),
-              !parts[0].hasPrefix("169.254.") else { return nil }
-        let mask = UInt32.max << (32 - prefix)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let prefix = Int(parts[1]), (16...32).contains(prefix) else { return nil }
+        let base = String(parts[0])
         var ip = in_addr()
-        guard inet_pton(AF_INET, String(parts[0]), &ip) == 1,
-              UInt32(bigEndian: ip.s_addr) & ~mask == 0 else { return nil }
-        let dotted = [24,16,8,0].map { String((mask >> $0) & 255) }.joined(separator: ".")
-        return .init(address: String(parts[0]), mask: dotted)
+        guard inet_pton(AF_INET, base, &ip) == 1 else { return nil }
+        let addr = UInt32(bigEndian: ip.s_addr)
+        let isCGNAT = (addr & 0xffc00000) == 0x64400000
+        let isPrivate = (NetworkUtils.isLocalNetworkAddress(base) && !base.hasPrefix("169.254.")) || isCGNAT
+        let mask = UInt32.max << (32 - prefix)
+        guard isPrivate, addr & ~mask == 0 else { return nil }
+        let dotted = [24, 16, 8, 0].map { String((mask >> $0) & 255) }.joined(separator: ".")
+        return .init(address: base, mask: dotted)
     }
 
     func acceptsVPN(_ value: String) -> Bool {

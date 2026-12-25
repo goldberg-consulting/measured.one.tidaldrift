@@ -3,16 +3,18 @@ import SwiftUI
 struct LocalCastSettingsView: View {
     @AppStorage("localCastQuality") var quality: LocalCastConfiguration.QualityPreset = .ultra
     @AppStorage("localCastCodec") var codec: LocalCastConfiguration.Codec = .hevc
+    @AppStorage("localCastColorMode") var colorMode: LocalCastConfiguration.ColorMode = .auto
     @AppStorage("localCastAdaptive") var adaptiveQuality = true
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
+    @AppStorage("localCastMatchViewerDisplay") var matchViewerDisplay = false
     @AppStorage("localCastInputRateLimit") var inputRateLimit = 120
     @AppStorage("localCastMaxDimension") var maxDimension = 0
     @AppStorage("localCastDropToNewest") var dropToNewest = true
     @AppStorage("localCastLossRecovery") var lossRecovery = true
     @AppStorage("localCastRegionAware") var regionAware = false
     @AppStorage("localCastRefineEdges") var refineEdges = true
-    @AppStorage("localCastFEC") var forwardErrorCorrection = false
+    @AppStorage("localCastFEC") var forwardErrorCorrection = true
     @AppStorage("localCastLatencyMode") var latencyMode: LocalCastConfiguration.LatencyMode = .low
     @AppStorage("localCastCaptureCursor") var captureCursor = false
     @AppStorage("localCastTransportProfile") var transportProfile: LocalCastConfiguration.TransportProfile = .auto
@@ -128,12 +130,26 @@ struct LocalCastSettingsView: View {
                         Text("H.264 (Compatibility)").tag(LocalCastConfiguration.Codec.h264)
                         Text("HEVC (Efficiency)").tag(LocalCastConfiguration.Codec.hevc)
                     }
+
+                    Picker("Color Depth & Chroma", selection: $colorMode) {
+                        ForEach(LocalCastConfiguration.ColorMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .disabled(codec != .hevc)
+                    .help(
+                        "HEVC color profile. Auto negotiates 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) "
+                        + "when both Macs support it in hardware; falls back to 8-bit 4:2:0 for H.264 or older hardware."
+                    )
                     
                     Toggle("Auto-host on launch", isOn: $autoHost)
                         .help("Automatically start hosting when TidalDrift launches")
 
                     Toggle("Allow a virtual display on a headless Mac", isOn: $allowHeadlessDisplay)
                         .help("Applies the next time hosting starts. A viewer may create a temporary display only when macOS reports no connected displays.")
+
+                    Toggle("Match viewer resolution with virtual display", isOn: $matchViewerDisplay)
+                        .help("Creates a temporary HiDPI virtual display sized 1:1 to the viewer's screen pixels and refresh rate for razor-sharp text. Removed automatically when the viewer disconnects.")
                 }
                 .padding(.leading, 8)
 
@@ -277,10 +293,12 @@ struct LocalCastSettingsView: View {
         .onChange(of: captureCursor) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: transportProfile) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: thermalThrottle) { _ in service.applyLiveResilienceSettingsFromDefaults() }
+        .onChange(of: matchViewerDisplay) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         // Codec and resolution need a fresh capture/encoder session, but the user
         // shouldn't have to find and click a button. Re-apply them automatically
         // (debounced) so changing them while hosting "just works".
         .onChange(of: codec) { _ in service.scheduleStreamingSettingsApply() }
+        .onChange(of: colorMode) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: maxDimension) { _ in
             service.streamingTuning.maxDimensionOverride = nil
             service.scheduleStreamingSettingsApply()

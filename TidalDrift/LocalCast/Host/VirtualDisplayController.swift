@@ -23,9 +23,49 @@ struct HeadlessDisplayPolicy {
     }
 }
 
+/// Validated geometry and refresh target for a CGVirtualDisplay mode.
+struct VirtualDisplaySpec: Equatable, Sendable {
+    let pixelsWide: Int
+    let pixelsHigh: Int
+    let refreshRate: Double
+    let hiDPI: Bool
+
+    /// Fallback 16:9 Retina-friendly logical size when no viewer profile is known.
+    static let `default` = VirtualDisplaySpec(pixelsWide: 2560, pixelsHigh: 1440, refreshRate: 60.0, hiDPI: true)
+
+    init(pixelsWide: Int, pixelsHigh: Int, refreshRate: Double, hiDPI: Bool) {
+        self.pixelsWide = min(max(pixelsWide, 640), 6144) & ~1
+        self.pixelsHigh = min(max(pixelsHigh, 480), 3456) & ~1
+        let clampedHz = refreshRate.isFinite ? min(max(refreshRate, 30.0), 120.0) : 60.0
+        self.refreshRate = clampedHz.rounded()
+        self.hiDPI = hiDPI
+    }
+
+    init(profile: ViewerDisplayProfile) {
+        let clean = profile.sanitized ?? ViewerDisplayProfile(
+            pixelWidth: 2560, pixelHeight: 1440, scaleFactor: 2.0, maxRefreshRate: 60,
+            supportsHEVCMain10: false, supportsHEVCMain42210: false
+        )
+        self.init(
+            pixelsWide: clean.pixelWidth,
+            pixelsHigh: clean.pixelHeight,
+            refreshRate: Double(clean.maxRefreshRate),
+            hiDPI: clean.scaleFactor >= 1.5
+        )
+    }
+
+    /// Approximate physical panel dimensions preserving exact aspect ratio so
+    /// WindowServer computes natural DPI/scaling heuristics.
+    var sizeInMillimeters: CGSize {
+        let heightMm = 340.0
+        let aspect = Double(pixelsWide) / Double(max(1, pixelsHigh))
+        return CGSize(width: (heightMm * aspect).rounded(), height: heightMm)
+    }
+}
+
 /// Creates a software display via CoreGraphics' private CGVirtualDisplay
-/// classes so a lid-closed or headless host has something for
-/// ScreenCaptureKit to capture.
+/// classes so a lid-closed or headless host (or a host opted into viewer
+/// display matching) has an exact-resolution display for ScreenCaptureKit.
 ///
 /// With the lid closed and no external monitor, the built-in panel drops out
 /// of `SCShareableContent.displays` entirely and full-display capture fails
@@ -53,16 +93,13 @@ final class VirtualDisplayController {
     /// The Quartz display ID of the live virtual display, or nil.
     private(set) var displayID: CGDirectDisplayID?
 
+    /// Spec of the currently attached virtual display, if any.
+    private(set) var activeSpec: VirtualDisplaySpec?
+
     var mayAttemptCreation: Bool {
         lock.lock(); defer { lock.unlock() }
         return !policy.attempted
     }
-
-    /// 16:9 at a Retina-friendly logical size; capped well under the
-    /// streaming pipeline's 4K ceiling.
-    private static let pixelsWide = 2560
-    private static let pixelsHigh = 1440
-    private static let refreshRate = 60.0
 
     /// Whether this macOS exposes the private classes at the expected shape.
     static var isSupported: Bool {
@@ -76,10 +113,32 @@ final class VirtualDisplayController {
     /// failed creation consumes this viewer's attempt too, so a heartbeat
     /// cannot repeatedly attach and detach monitors during display changes.
     func createIfHeadless(enabled: Bool, before: HeadlessDisplayPolicy.Inventory,
-                          after: HeadlessDisplayPolicy.Inventory) -> CGDirectDisplayID? {
+                          after: HeadlessDisplayPolicy.Inventory,
+                          spec: VirtualDisplaySpec = .default) -> CGDirectDisplayID? {
         lock.lock(); defer { lock.unlock() }
         guard policy.reserveCreation(enabled: enabled, before: before, after: after) else { return nil }
+        return createDisplayLocked(spec: spec)
+    }
 
+    /// Attach (or reuse if identical) a virtual display sized 1:1 to the
+    /// connecting viewer's backing pixels, HiDPI scale, and refresh rate.
+    /// Returns `(displayID, newlyCreated)` so callers wait for WindowServer
+    /// registration only when a fresh display was attached.
+    func ensureViewerMatched(spec: VirtualDisplaySpec) -> (displayID: CGDirectDisplayID, newlyCreated: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        if let existing = displayID, display != nil, activeSpec == spec {
+            return (existing, false)
+        }
+        if display != nil {
+            display = nil
+            displayID = nil
+            activeSpec = nil
+        }
+        guard let created = createDisplayLocked(spec: spec) else { return nil }
+        return (created, true)
+    }
+
+    private func createDisplayLocked(spec: VirtualDisplaySpec) -> CGDirectDisplayID? {
         guard Self.isSupported else {
             logger.warning("CGVirtualDisplay classes unavailable on this macOS — cannot create a virtual display")
             return nil
@@ -96,9 +155,9 @@ final class VirtualDisplayController {
         // properties on the private class, so KVC resolves the setters).
         let descriptor = descriptorClass.init()
         descriptor.setValue("TidalDrift Virtual Display", forKey: "name")
-        descriptor.setValue(Self.pixelsWide, forKey: "maxPixelsWide")
-        descriptor.setValue(Self.pixelsHigh, forKey: "maxPixelsHigh")
-        descriptor.setValue(CGSize(width: 600, height: 340), forKey: "sizeInMillimeters")
+        descriptor.setValue(spec.pixelsWide, forKey: "maxPixelsWide")
+        descriptor.setValue(spec.pixelsHigh, forKey: "maxPixelsHigh")
+        descriptor.setValue(spec.sizeInMillimeters, forKey: "sizeInMillimeters")
         // Arbitrary but stable identity so macOS reuses display settings.
         descriptor.setValue(0x54_44, forKey: "vendorID")   // "TD"
         descriptor.setValue(0x56_44, forKey: "productID")  // "VD"
@@ -130,14 +189,14 @@ final class VirtualDisplayController {
         }
         typealias ModeInit = @convention(c) (AnyObject, Selector, UInt, UInt, Double) -> Unmanaged<AnyObject>?
         let modeInit = unsafeBitCast(method_getImplementation(modeMethod), to: ModeInit.self)
-        guard let mode = modeInit(modeAlloc, modeInitSel, UInt(Self.pixelsWide), UInt(Self.pixelsHigh), Self.refreshRate)?.takeRetainedValue() else {
+        guard let mode = modeInit(modeAlloc, modeInitSel, UInt(spec.pixelsWide), UInt(spec.pixelsHigh), spec.refreshRate)?.takeRetainedValue() else {
             logger.error("CGVirtualDisplayMode creation failed")
             return nil
         }
 
         let settings = settingsClass.init()
         settings.setValue([mode], forKey: "modes")
-        settings.setValue(1, forKey: "hiDPI")
+        settings.setValue(spec.hiDPI ? 1 : 0, forKey: "hiDPI")
 
         // applySettings: returns BOOL; go through the IMP for the result.
         let applySel = NSSelectorFromString("applySettings:")
@@ -160,7 +219,8 @@ final class VirtualDisplayController {
         let id = CGDirectDisplayID(idNumber.uint32Value)
         display = instance
         displayID = id
-        logger.info("🖥️ Virtual display created: ID \(id) (\(Self.pixelsWide)x\(Self.pixelsHigh)@\(Int(Self.refreshRate)))")
+        activeSpec = spec
+        logger.info("🖥️ Virtual display created: ID \(id) (\(spec.pixelsWide)x\(spec.pixelsHigh)@\(Int(spec.refreshRate))Hz, hiDPI=\(spec.hiDPI))")
         return id
     }
 
@@ -169,6 +229,7 @@ final class VirtualDisplayController {
     func destroy() {
         lock.lock(); defer { lock.unlock() }
         policy = HeadlessDisplayPolicy()
+        activeSpec = nil
         guard display != nil else { return }
         display = nil
         displayID = nil

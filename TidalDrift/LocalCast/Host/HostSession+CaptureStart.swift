@@ -12,6 +12,52 @@ import ScreenCaptureKit
 
 extension HostSession {
 
+    /// Negotiated color profile for the active viewer, codec, and host hardware.
+    var effectiveColorProfile: VideoColorProfile {
+        VideoColorProfile.negotiate(
+            codec: effectiveCodec,
+            mode: configuration.colorMode,
+            viewerProfile: viewerDisplayProfile,
+            viewerAuthenticated: access == .authenticated
+        )
+    }
+
+    func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
+        // A previous stream may have finished a callback while it was
+        // being detached. Only this new encoder can satisfy startup.
+        pictureHealth.reset()
+        let preferred = effectiveCodec
+        let negotiatedColor = effectiveColorProfile
+        let tuning = streamingParameters
+        let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
+                                             enabled: configuration.thermalThrottle)
+        let requested = min(tuning?.fps ?? frameRate, thermal.frameRateCap)
+        let bitrate = max(5, Int(Double(effectiveBitrateMbps) * thermal.bitrateScale))
+        let quality = tuning?.quality ?? configuration.encoderQuality
+        for codec in preferred == .hevc ? [preferred, .h264] : [preferred] {
+            let (w, h) = VideoStreamPolicy.fit(width: width, height: height,
+                limit: effectiveMaxCaptureDimension, codec: codec)
+            let fpsLimit = VideoStreamPolicy.fps(120, codec: codec, width: w, height: h)
+            let fps = min(requested, fpsLimit)
+            let colorProfile: VideoColorProfile = codec == .hevc ? negotiatedColor : .sdr8Bit420
+            let started: Bool
+            if colorProfile == .sdr8Bit420 {
+                started = encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
+                                        fps: fps, quality: quality, allowDimensionFallback: false)
+            } else {
+                started = encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
+                                        fps: fps, quality: quality, allowDimensionFallback: false,
+                                        colorProfile: colorProfile)
+            }
+            guard started else { continue }
+            captureManager.colorProfile = codec == .hevc ? encoder.activeColorProfile : .sdr8Bit420
+            recordPreparedVideo(width: w, height: h, fpsLimit: fpsLimit, fellBackToH264: codec != preferred)
+            forceInitialKeyframes()
+            return (w, h, fps)
+        }
+        throw LocalCastError.encoderInitializationFailed
+    }
+
     /// Displays ScreenCaptureKit can actually deliver frames from. A
     /// clamshelled built-in panel either vanishes from the list or lingers
     /// as an inactive/asleep entry that produces no frames. Excluding it
@@ -52,6 +98,31 @@ extension HostSession {
         // capture the first usable one.
         var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         var usable = Self.usableDisplays(in: content)
+        let viewerSpec = viewerDisplayProfile.map(VirtualDisplaySpec.init(profile:)) ?? .default
+        var preferredDisplayID: CGDirectDisplayID?
+
+        // Opt-in 1:1 viewer display matching: attach a temporary HiDPI virtual
+        // display sized to the viewer's native backing pixels and refresh rate.
+        // Skip on loopback so we do not shift the local user's own desktop.
+        if configuration.matchViewerDisplay, !isLoopbackConnection, let profile = viewerDisplayProfile {
+            let spec = VirtualDisplaySpec(profile: profile)
+            if let result = virtualDisplay.ensureViewerMatched(spec: spec) {
+                preferredDisplayID = result.displayID
+                if result.newlyCreated {
+                    lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
+                    try await Task.sleep(for: .milliseconds(700))
+                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    usable = Self.usableDisplays(in: content)
+                }
+            }
+        } else if !usable.isEmpty, let existingVirtual = virtualDisplay.displayID,
+                  usable.contains(where: { $0.displayID != existingVirtual }) {
+            // Viewer-matching was turned off while a physical display is present;
+            // release the temporary virtual display and return to the physical one.
+            virtualDisplay.destroy()
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            usable = Self.usableDisplays(in: content)
+        }
 
         if usable.isEmpty, allowHeadlessDisplay, virtualDisplay.mayAttemptCreation {
             let before = Self.displayInventory(content)
@@ -60,8 +131,11 @@ extension HostSession {
                 try await Task.sleep(for: .milliseconds(700))
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard isRunning, hasActiveClient, authState == .authenticated else { throw CancellationError() }
-                if virtualDisplay.createIfHeadless(enabled: allowHeadlessDisplay, before: before,
-                                                   after: Self.displayInventory(content)) != nil {
+                if let created = virtualDisplay.createIfHeadless(enabled: allowHeadlessDisplay, before: before,
+                                                                 after: Self.displayInventory(content),
+                                                                 spec: viewerSpec) {
+                    preferredDisplayID = created
+                    lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
                     // Keep the display until this viewer leaves, even when
                     // WindowServer registration takes longer than this probe.
                     try await Task.sleep(for: .milliseconds(700))
@@ -72,7 +146,8 @@ extension HostSession {
         }
 
         let mainID = CGMainDisplayID()
-        guard let display = usable.first(where: { $0.displayID == mainID }) ?? usable.first else {
+        let preferred = preferredDisplayID.flatMap { id in usable.first(where: { $0.displayID == id }) }
+        guard let display = preferred ?? usable.first(where: { $0.displayID == mainID }) ?? usable.first else {
             logger.info("Waiting for a display available to ScreenCaptureKit")
             throw LocalCastError.noDisplayAvailable
         }

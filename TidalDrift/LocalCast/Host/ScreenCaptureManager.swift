@@ -108,6 +108,9 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// with no BGRA<->NV12 conversions. Read at `startStream` time.
     var regionAwareCapture = false
 
+    /// Negotiated color profile driving ScreenCaptureKit pixel format selection.
+    var colorProfile: VideoColorProfile = .sdr8Bit420
+
     /// Current capture mode
     private(set) var captureMode: CaptureMode?
     
@@ -375,46 +378,70 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         // the actual Retina window size and before allocating any surfaces.
         guard let delegate else { throw CancellationError() }
         let format = try delegate.prepareVideo(width: width, height: height, frameRate: frameRate)
+        let preferredFormat = colorProfile.preferredCapturePixelFormat(regionAware: regionAwareCapture)
+        let formats: [OSType] = preferredFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            ? [preferredFormat, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+            : [preferredFormat]
+
+        var lastError: Error?
+        for (index, pixelFormat) in formats.enumerated() {
+            let config = makeStreamConfiguration(width: format.width, height: format.height,
+                                                 fps: format.fps, pixelFormat: pixelFormat)
+            let nextStream = SCStream(filter: filter, configuration: config, delegate: self)
+            stream = nextStream
+            setOutputStream(nextStream)
+            activeConfig = config
+            do {
+                try nextStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+                try await nextStream.startCapture()
+                logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps (profile=\(self.colorProfile.rawValue))")
+                return
+            } catch {
+                lastError = error
+                if stream === nextStream {
+                    stream = nil
+                    setOutputStream(nil)
+                    activeConfig = nil
+                }
+                try? nextStream.removeStreamOutput(self, type: .screen)
+                if index + 1 < formats.count {
+                    logger.warning("10-bit capture format rejected (\(error.localizedDescription)); retrying with 8-bit NV12")
+                    continue
+                }
+            }
+        }
+        captureMode = nil
+        setGeometry(bounds: nil, windowID: nil)
+        if let lastError {
+            logger.error("Failed to start capture: \(lastError.localizedDescription)")
+            throw lastError
+        }
+    }
+
+    private func makeStreamConfiguration(width: Int, height: Int, fps: Int, pixelFormat: OSType) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        config.width = format.width
-        config.height = format.height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(format.fps))
-        config.queueDepth = 3  // Lower buffering for latency; still enough to absorb jitter
-        // Region-aware tiling copies tightly-packed 32BGRA sub-rects, so that
-        // path stays BGRA. The default video path captures NV12 (full range) to
-        // avoid the BGRA->NV12 encode and NV12->BGRA decode conversions; the
-        // client samples it with full-range BT.709 coefficients to match.
-        config.pixelFormat = regionAwareCapture ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = Self.frameInterval(for: fps)
+        config.queueDepth = 6  // Headroom so WindowServer does not stall while surfaces are in flight
+        if #available(macOS 14.0, *) {
+            config.captureResolution = .best
+        }
+        config.pixelFormat = pixelFormat
         config.colorSpaceName = CGColorSpace.sRGB
-        if !regionAwareCapture { config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2 }
+        if pixelFormat != kCVPixelFormatType_32BGRA {
+            config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        }
         config.showsCursor = captureCursor
-        // LocalCast is video-only (LocalCastConfiguration.captureAudio is a
-        // future flag). Pin both audio knobs explicitly so an SCStream never
-        // registers a Core Audio tap on this host: coreaudiod taps created by
-        // screen capture are a known CPU-spike source, and relying on the OS
-        // default leaves us exposed if a macOS release changes it.
         config.capturesAudio = false
         config.excludesCurrentProcessAudio = true
-        let nextStream = SCStream(filter: filter, configuration: config, delegate: self)
-        stream = nextStream
-        setOutputStream(nextStream)
-        activeConfig = config
-        do {
-            try nextStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-            try await nextStream.startCapture()
-            logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps")
-        } catch {
-            if stream === nextStream {
-                stream = nil
-                setOutputStream(nil)
-                activeConfig = nil
-                captureMode = nil
-                setGeometry(bounds: nil, windowID: nil)
-            }
-            try? nextStream.removeStreamOutput(self, type: .screen)
-            logger.error("Failed to start capture: \(error.localizedDescription)")
-            throw error
-        }
+        return config
+    }
+
+    /// Slightly below 1/fps so WindowServer's delivery clock does not beat
+    /// against an exact interval and suppress marginally early frames.
+    static func frameInterval(for fps: Int) -> CMTime {
+        CMTime(value: 9, timescale: CMTimeScale(max(1, fps) * 10))
     }
 
     /// Snapshot all configured capture properties before a live update. Failed
@@ -425,6 +452,9 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         copy.height = source.height
         copy.minimumFrameInterval = source.minimumFrameInterval
         copy.queueDepth = source.queueDepth
+        if #available(macOS 14.0, *) {
+            copy.captureResolution = source.captureResolution
+        }
         copy.pixelFormat = source.pixelFormat
         copy.colorSpaceName = source.colorSpaceName
         if source.pixelFormat != kCVPixelFormatType_32BGRA { copy.colorMatrix = source.colorMatrix }
@@ -447,7 +477,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func performUpdateFrameRate(_ fps: Int) async {
         guard (1...240).contains(fps), let stream, let previous = activeConfig else { return }
-        let interval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        let interval = Self.frameInterval(for: fps)
         guard CMTimeCompare(previous.minimumFrameInterval, interval) != 0 else { return }
         let next = copyConfiguration(previous)
         next.minimumFrameInterval = interval

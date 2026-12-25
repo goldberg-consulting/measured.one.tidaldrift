@@ -14,6 +14,22 @@ struct LocalCastConfiguration: Codable {
         case hevc       // Better compression, newer Macs only
     }
 
+    enum ColorMode: String, CaseIterable, Codable {
+        case auto
+        case standard8Bit
+        case highColor10Bit
+        case chroma42210Bit
+
+        var displayName: String {
+            switch self {
+            case .auto: return "Auto (Best Hardware)"
+            case .standard8Bit: return "8-bit 4:2:0 (Standard)"
+            case .highColor10Bit: return "10-bit 4:2:0 (Main10)"
+            case .chroma42210Bit: return "10-bit 4:2:2 (Sharp Text)"
+            }
+        }
+    }
+
     enum LatencyMode: String, CaseIterable, Codable {
         case smooth
         case balanced
@@ -51,6 +67,10 @@ struct LocalCastConfiguration: Codable {
     /// VideoToolbox on modern Macs and uses fewer bits than H.264 at similar
     /// visual quality. The encoder falls back to H.264 if HEVC setup fails.
     var codec: Codec = .hevc
+    /// Negotiated bit depth and chroma subsampling when streaming HEVC. Auto
+    /// upgrades to 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) when both
+    /// host encode and authenticated viewer decode support it in hardware.
+    var colorMode: ColorMode = .auto
     var targetFrameRate: Int = 60
     /// On by default (matching the settings UI and the service fallback). The
     /// controller only steps bitrate down in response to reported loss and
@@ -71,6 +91,11 @@ struct LocalCastConfiguration: Codable {
     /// (e.g. 5120x1440) need. Aspect ratio is always preserved.
     var maxDimensionOverride: Int = 0
 
+    /// Opt-in: attach a temporary CGVirtualDisplay matching the viewer's native
+    /// backing pixel resolution, HiDPI density, and refresh rate for 1:1 text
+    /// clarity without double scaling. Torn down when the viewer leaves.
+    var matchViewerDisplay: Bool = false
+
     /// Region-aware streaming (experimental): send only changed screen regions as
     /// lossless tiles, falling back to full-frame video on large changes.
     var regionAware: Bool = false
@@ -78,10 +103,12 @@ struct LocalCastConfiguration: Codable {
     /// detail pass only when region-aware streaming is active.
     var refineEdges: Bool? = true
 
-    /// Forward error correction over UDP video fragments. Adds parity packets so
-    /// the client can recover a single lost fragment per FEC block without a
-    /// retransmit. Host-side and safe to update live.
-    var forwardErrorCorrection: Bool = false
+    /// Forward error correction over UDP video fragments. Adds two parity
+    /// packets per 16 fragments so the client can recover up to two lost
+    /// fragments per block (including the final short fragment) without a
+    /// retransmit. Enabled by default for Wi-Fi resilience; automatically
+    /// bypassed when the Auto transport profile promotes to Fast LAN.
+    var forwardErrorCorrection: Bool = true
 
     /// Thermal throttling: when macOS reports fair or higher thermal pressure,
     /// the host steps the stream's frame rate and bitrate down (45 fps / 75% at fair, 30 fps / half
@@ -266,10 +293,10 @@ class StreamingTuning: ObservableObject {
         return Self.interpolate(low: 1280, high: 3840, t: quality) & ~1
     }
     
-    /// Effective keyframe interval in seconds. Higher quality = less frequent
-    /// keyframes (fewer massive I-frames on the wire).
+    /// Effective safety-net keyframe interval in seconds. Loss recovery uses
+    /// on-demand keyframeRequest, so a long GOP avoids periodic IDR pumping.
     var effectiveKeyframeInterval: Double {
-        Self.interpolateDouble(low: 2.0, high: 5.0, t: quality)
+        Self.interpolateDouble(low: 15.0, high: 60.0, t: quality)
     }
     
     // MARK: - Preset snap points
