@@ -87,6 +87,34 @@ final class MediaTransportRegressionTests: XCTestCase {
         XCTAssertEqual(receiver.losses, 0)
     }
 
+    func testFinalShortFragmentIsRecoverableSingleAndDoubleLoss() throws {
+        let sender = UDPTransport()
+        sender.fecEnabled = true
+        // 5000 bytes -> 4 data fragments (3x1390 + 1 short final) + P + Q = 6 datagrams.
+        // Index 3 is the final short data fragment; 4 is P; 5 is Q (carrying length trailer).
+        let receiver = Receiver(bytes: 5000)
+
+        // Single loss: drop only the final short fragment (index 3).
+        let single = try receiver.datagrams(1, from: sender)
+        XCTAssertEqual(single.count, 6)
+        for (i, d) in single.enumerated() where i != 3 { receiver.receive(d) }
+        XCTAssertEqual(receiver.sequences, [1])
+        XCTAssertEqual(receiver.transport.takeFECRecovered(), 1)
+        XCTAssertEqual(receiver.losses, 0)
+
+        // Double loss: drop an earlier fragment (index 1) AND the final short fragment (index 3).
+        let doubleLoss = try receiver.datagrams(2, from: sender)
+        for (i, d) in doubleLoss.enumerated() where i != 1 && i != 3 { receiver.receive(d) }
+        XCTAssertEqual(receiver.sequences, [1, 2])
+        XCTAssertEqual(receiver.transport.takeFECRecovered(), 2)
+        XCTAssertEqual(receiver.losses, 0)
+
+        // Loss of final fragment AND Q parity (index 3 and index 5): length unknown, must not corrupt.
+        let unrecoverable = try receiver.datagrams(3, from: sender)
+        for (i, d) in unrecoverable.enumerated() where i != 3 && i != 5 { receiver.receive(d) }
+        XCTAssertEqual(receiver.sequences, [1, 2])
+    }
+
     func testNewSessionMayReuseFrameIdentifiers() throws {
         let receiver = Receiver()
         receiver.transport.dropToNewestEnabled = false

@@ -52,6 +52,31 @@ extension HostSession {
         // capture the first usable one.
         var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         var usable = Self.usableDisplays(in: content)
+        let viewerSpec = viewerDisplayProfile.map(VirtualDisplaySpec.init(profile:)) ?? .default
+        var preferredDisplayID: CGDirectDisplayID?
+
+        // Opt-in 1:1 viewer display matching: attach a temporary HiDPI virtual
+        // display sized to the viewer's native backing pixels and refresh rate.
+        // Skip on loopback so we do not shift the local user's own desktop.
+        if configuration.matchViewerDisplay, !isLoopbackConnection, let profile = viewerDisplayProfile {
+            let spec = VirtualDisplaySpec(profile: profile)
+            if let result = virtualDisplay.ensureViewerMatched(spec: spec) {
+                preferredDisplayID = result.displayID
+                if result.newlyCreated {
+                    lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
+                    try await Task.sleep(for: .milliseconds(700))
+                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    usable = Self.usableDisplays(in: content)
+                }
+            }
+        } else if !usable.isEmpty, let existingVirtual = virtualDisplay.displayID,
+                  usable.contains(where: { $0.displayID != existingVirtual }) {
+            // Viewer-matching was turned off while a physical display is present;
+            // release the temporary virtual display and return to the physical one.
+            virtualDisplay.destroy()
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            usable = Self.usableDisplays(in: content)
+        }
 
         if usable.isEmpty, allowHeadlessDisplay, virtualDisplay.mayAttemptCreation {
             let before = Self.displayInventory(content)
@@ -60,8 +85,11 @@ extension HostSession {
                 try await Task.sleep(for: .milliseconds(700))
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard isRunning, hasActiveClient, authState == .authenticated else { throw CancellationError() }
-                if virtualDisplay.createIfHeadless(enabled: allowHeadlessDisplay, before: before,
-                                                   after: Self.displayInventory(content)) != nil {
+                if let created = virtualDisplay.createIfHeadless(enabled: allowHeadlessDisplay, before: before,
+                                                                 after: Self.displayInventory(content),
+                                                                 spec: viewerSpec) {
+                    preferredDisplayID = created
+                    lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
                     // Keep the display until this viewer leaves, even when
                     // WindowServer registration takes longer than this probe.
                     try await Task.sleep(for: .milliseconds(700))
@@ -72,7 +100,8 @@ extension HostSession {
         }
 
         let mainID = CGMainDisplayID()
-        guard let display = usable.first(where: { $0.displayID == mainID }) ?? usable.first else {
+        let preferred = preferredDisplayID.flatMap { id in usable.first(where: { $0.displayID == id }) }
+        guard let display = preferred ?? usable.first(where: { $0.displayID == mainID }) ?? usable.first else {
             logger.info("Waiting for a display available to ScreenCaptureKit")
             throw LocalCastError.noDisplayAvailable
         }

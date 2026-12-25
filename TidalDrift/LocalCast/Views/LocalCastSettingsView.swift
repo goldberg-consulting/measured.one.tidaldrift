@@ -6,13 +6,14 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastAdaptive") var adaptiveQuality = true
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
+    @AppStorage("localCastMatchViewerDisplay") var matchViewerDisplay = false
     @AppStorage("localCastInputRateLimit") var inputRateLimit = 120
     @AppStorage("localCastMaxDimension") var maxDimension = 0
     @AppStorage("localCastDropToNewest") var dropToNewest = true
     @AppStorage("localCastLossRecovery") var lossRecovery = true
     @AppStorage("localCastRegionAware") var regionAware = false
     @AppStorage("localCastRefineEdges") var refineEdges = true
-    @AppStorage("localCastFEC") var forwardErrorCorrection = false
+    @AppStorage("localCastFEC") var forwardErrorCorrection = true
     @AppStorage("localCastLatencyMode") var latencyMode: LocalCastConfiguration.LatencyMode = .low
     @AppStorage("localCastCaptureCursor") var captureCursor = false
     @AppStorage("localCastTransportProfile") var transportProfile: LocalCastConfiguration.TransportProfile = .auto
@@ -134,6 +135,9 @@ struct LocalCastSettingsView: View {
 
                     Toggle("Allow a virtual display on a headless Mac", isOn: $allowHeadlessDisplay)
                         .help("Applies the next time hosting starts. A viewer may create a temporary display only when macOS reports no connected displays.")
+
+                    Toggle("Match viewer resolution with virtual display", isOn: $matchViewerDisplay)
+                        .help("Creates a temporary HiDPI virtual display sized 1:1 to the viewer's screen pixels and refresh rate for razor-sharp text. Removed automatically when the viewer disconnects.")
                 }
                 .padding(.leading, 8)
 
@@ -277,6 +281,7 @@ struct LocalCastSettingsView: View {
         .onChange(of: captureCursor) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: transportProfile) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: thermalThrottle) { _ in service.applyLiveResilienceSettingsFromDefaults() }
+        .onChange(of: matchViewerDisplay) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         // Codec and resolution need a fresh capture/encoder session, but the user
         // shouldn't have to find and click a button. Re-apply them automatically
         // (debounced) so changing them while hosting "just works".
