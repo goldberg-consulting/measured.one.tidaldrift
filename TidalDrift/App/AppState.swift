@@ -152,6 +152,9 @@ class AppState: ObservableObject {
         saveTrustedDevices()
         UserDefaults.standard.removeObject(forKey: "connectionHistory")
         SettingsService.shared.resetToDefaults()
+        Task { @MainActor in
+            KeepAwakeService.shared.reset()
+        }
         refreshLocalInfo()
         (NSApp.delegate as? AppDelegate)?.showOnboarding()
     }

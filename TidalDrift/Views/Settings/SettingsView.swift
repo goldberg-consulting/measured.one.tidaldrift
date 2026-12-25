@@ -287,6 +287,7 @@ struct GeneralSettingsView: View {
     @AppStorage(TidalDropService.legacyPreference) private var allowLegacyDrops = false
     @EnvironmentObject var appState: AppState
     @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
+    @ObservedObject private var keepAwake = KeepAwakeService.shared
     @State private var launchAtLoginError: String?
 
     private var launchAtLoginBinding: Binding<Bool> {
@@ -315,6 +316,25 @@ struct GeneralSettingsView: View {
                 }
                 
                 Toggle("Show notifications", isOn: $appState.settings.showNotifications)
+            }
+
+            Section("Keep Awake") {
+                Toggle("Keep this Mac awake", isOn: Binding(
+                    get: { keepAwake.isEnabled },
+                    set: { keepAwake.setEnabled($0) }
+                ))
+
+                Toggle("Also prevent display sleep", isOn: Binding(
+                    get: { keepAwake.preventDisplaySleep },
+                    set: { keepAwake.setPreventDisplaySleep($0) }
+                ))
+
+                Text(
+                    "Prevents idle system sleep while TidalDrift is running so this Mac stays reachable for remote connections. "
+                    + "Leave display sleep allowed to let your screen dim and save power."
+                )
+                .font(.caption)
+                .foregroundColor(.secondary)
             }
             
             Section("Clipboard") {

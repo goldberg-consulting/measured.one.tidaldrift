@@ -101,6 +101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // every version upgrade. Permission repair is now an explicit action
         // surfaced in Settings > Troubleshooting.
         startNetworkServices()
+        KeepAwakeService.shared.restoreIfNeeded()
         observeWakeProgress()
         observeLiveStatusBadge()
 
@@ -127,6 +128,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         LocalCastService.shared.closeViewers()
         LocalCastService.shared.stopHosting()
         SpeedTestService.shared.stopResponder()
+        KeepAwakeService.shared.releaseAssertionsForTermination()
         DeviceDetailWindowManager.shared.closeAll()
     }
 
@@ -393,6 +395,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// triggers AppKit deactivation cascades and reorders windows behind the
     /// scenes. Combined with our outside-click monitor, that produced the
     /// "menu opens but controls don't respond / app appears frozen" behavior.
+    @MainActor
     @objc func toggleMenu(_ sender: Any?) {
         menuBarLogger.info("toggleMenu fired")
         guard let panel = menuPanel, let button = statusItem?.button else {
@@ -416,9 +419,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         installOutsideClickMonitor()
     }
 
+    @MainActor
     private func showStatusContextMenu() {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Open TidalDrift", action: #selector(openMenuFromContextMenu(_:)), keyEquivalent: ""))
+        let keepAwakeItem = NSMenuItem(title: "Keep Mac Awake", action: #selector(toggleKeepAwakeFromContextMenu(_:)), keyEquivalent: "")
+        keepAwakeItem.state = KeepAwakeService.shared.isEnabled ? .on : .off
+        menu.addItem(keepAwakeItem)
         menu.addItem(NSMenuItem(title: "Rescan Nearby Devices", action: #selector(rescanNearbyDevices(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Add Device by IP…", action: #selector(showAddDeviceWindow(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettingsWindow(_:)), keyEquivalent: ","))
@@ -475,6 +482,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         positionMenuPanel(panel, below: button)
         panel.makeKeyAndOrderFront(nil)
         installOutsideClickMonitor()
+    }
+
+    @MainActor
+    @objc private func toggleKeepAwakeFromContextMenu(_ sender: Any?) {
+        KeepAwakeService.shared.toggle()
     }
 
     @objc func requestQuit(_ sender: Any?) {
@@ -728,15 +740,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     @MainActor
     private func observeLiveStatusBadge() {
-        statusBadgeCancellable = Publishers.CombineLatest3(
+        statusBadgeCancellable = Publishers.CombineLatest4(
             LocalCastService.shared.$isHosting,
             LocalCastService.shared.$viewerState,
-            TidalTransferInbox.shared.$enabled
+            TidalTransferInbox.shared.$enabled,
+            KeepAwakeService.shared.$isEnabled
         )
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] isHosting, viewerState, transferReceiving in
+        .sink { [weak self] isHosting, viewerState, transferReceiving, keepAwakeEnabled in
             guard let button = self?.statusItem?.button else { return }
-            let isActive = isHosting || transferReceiving
+            let isActive = isHosting || transferReceiving || keepAwakeEnabled
             button.image = TidalDriftMenuBarIcon.image(active: isActive)
 
             var states: [String] = []
@@ -745,6 +758,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
             if transferReceiving {
                 states.append("Receiving Tidal Transfer")
+            }
+            if keepAwakeEnabled {
+                states.append("Keeping Mac Awake")
             }
             button.toolTip = states.isEmpty ? "TidalDrift" : "TidalDrift · " + states.joined(separator: " · ")
         }
