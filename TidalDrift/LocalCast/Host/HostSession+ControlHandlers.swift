@@ -218,4 +218,19 @@ extension HostSession {
         logger.info("🎚️ Quality update from client: q=\(update.quality), fps=\(tuning.effectiveFps), bitrate=\(tuning.effectiveBitrateMbps)Mbps")
         updateStreamingQuality(tuning)
     }
+
+    func receiveDisplayProfile(_ profile: ViewerDisplayProfile) {
+        guard let clean = profile.sanitized, storeViewerDisplayProfileIfAuthenticated(clean) else { return }
+        logger.info("🖥️ Viewer display profile: \(clean.pixelWidth)x\(clean.pixelHeight) @\(clean.maxRefreshRate)Hz (\(clean.scaleFactor)x, main10=\(clean.supportsHEVCMain10), main42210=\(clean.supportsHEVCMain42210))")
+        if configuration.matchViewerDisplay, !isLoopbackConnection,
+           case .fullDisplay = captureTarget, isCaptureActive {
+            let targetSpec = VirtualDisplaySpec(profile: clean)
+            if virtualDisplay.activeSpec != targetSpec {
+                Task { [weak self] in
+                    guard let self, self.isRunning, self.hasActiveClient else { return }
+                    await self.retarget(to: .fullDisplay)
+                }
+            }
+        }
+    }
 }

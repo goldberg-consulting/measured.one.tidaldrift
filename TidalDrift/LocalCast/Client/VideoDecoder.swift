@@ -187,11 +187,12 @@ final class VideoDecoder {
         reportError(message)
     }
 
-    /// A dependent picture can reference a lost frame. Keep the parameter
-    /// sets but discard the reference chain until the next random access unit.
+    /// A dependent picture can reference a lost frame. Keep the active hardware
+    /// decompression session and parameter sets intact, dropping deltas until
+    /// the next random access unit so recovery avoids session teardown stutter.
     func awaitRandomAccess() {
         sessionLock.lock(); defer { sessionLock.unlock() }
-        resetSession()
+        needsKeyFrame = true
     }
 
     func invalidate() {

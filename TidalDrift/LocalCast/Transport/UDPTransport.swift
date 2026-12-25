@@ -434,7 +434,7 @@ class UDPTransport {
     // without a retransmit. Parity reuses the 10-byte fragment header: high bit
     // of `fragmentIndex` marks parity and the next bit marks Q parity, so the
     // base header stays unchanged.
-    private var _fecEnabled = UserDefaults.standard.object(forKey: "localCastFEC") as? Bool ?? false
+    private var _fecEnabled = UserDefaults.standard.object(forKey: "localCastFEC") as? Bool ?? true
     var fecEnabled: Bool {
         get { fragmentLock.lock(); defer { fragmentLock.unlock() }; return _fecEnabled }
         set { fragmentLock.lock(); _fecEnabled = newValue; fragmentLock.unlock() }
@@ -804,15 +804,27 @@ class UDPTransport {
                 pData.append(parity.p)
                 sendList.append(pData)
 
+                let isFinalBlock = (i + 1) == totalFragmentCount
+                var qPayload = parity.q
+                // Carry the final short fragment's exact byte length as a 2-byte
+                // big-endian trailer on the final block's Q parity. Older peers
+                // derive payloadSize from P and read only 0..<payloadSize of Q,
+                // staying wire-compatible while updated peers can recover the
+                // final fragment too.
+                if isFinalBlock, payloadSize + 2 <= Self.jumboPayloadSize - FragmentHeader.size {
+                    let lastLength = data.count - (totalFragmentCount - 1) * payloadSize
+                    qPayload.append(UInt8(truncatingIfNeeded: lastLength >> 8))
+                    qPayload.append(UInt8(truncatingIfNeeded: lastLength))
+                }
                 let qHeader = FragmentHeader(
                     frameId: frameId,
                     fragmentIndex: Self.fecParityFlag | Self.fecQParityFlag | blockIndex,
                     totalFragments: totalFragments,
-                    payloadLength: UInt16(parity.q.count)
+                    payloadLength: UInt16(qPayload.count)
                 )
-                var qData = Data(capacity: FragmentHeader.size + parity.q.count)
+                var qData = Data(capacity: FragmentHeader.size + qPayload.count)
                 qHeader.append(into: &qData)
-                qData.append(parity.q)
+                qData.append(qPayload)
                 sendList.append(qData)
             }
         }
@@ -1314,9 +1326,9 @@ class UDPTransport {
     }
     
     /// Reconstruct up to two missing data fragments in `blockIndex` from P/Q
-    /// parity. Must be called with `fragmentLock` held. We still skip the
-    /// frame's last (short) fragment because its exact payload length is not in
-    /// the frame metadata; all earlier fragments are full-sized.
+    /// parity. Must be called with `fragmentLock` held. The final (short)
+    /// fragment is recoverable whenever the final block's Q parity carries its
+    /// 2-byte trailing length.
     private func recoverBlock(_ frameId: UInt32, blockIndex: UInt16, totalFragments: Int) {
         guard totalFragments > 0,
               let pParity = parityBuffers[frameId]?[blockIndex],
@@ -1338,7 +1350,25 @@ class UDPTransport {
         }
         guard !missing.isEmpty else { return }
         guard missing.count <= 2 else { return }
-        guard !missing.contains(lastFrameIndex) else { return }
+
+        let qParity = qParityBuffers[frameId]?[blockIndex]
+        let lastFragmentLength: Int? = {
+            guard blockEnd == totalFragments,
+                  let qParity,
+                  qParity.count == payloadSize + 2 else { return nil }
+            let hi = Int(qParity[qParity.startIndex + payloadSize])
+            let lo = Int(qParity[qParity.startIndex + payloadSize + 1])
+            let length = (hi << 8) | lo
+            return (1...payloadSize).contains(length) ? length : nil
+        }()
+        if missing.contains(lastFrameIndex), lastFragmentLength == nil { return }
+
+        func trim(_ bytes: [UInt8], for index: Int) -> Data {
+            if index == lastFrameIndex, let length = lastFragmentLength {
+                return Data(bytes.prefix(length))
+            }
+            return Data(bytes)
+        }
 
         if missing.count == 1 {
             var recovered = [UInt8](repeating: 0, count: payloadSize)
@@ -1349,14 +1379,15 @@ class UDPTransport {
                 guard let frag = frags[UInt16(i)] else { return }
                 xorInto(&recovered, fragment: frag, payloadSize: payloadSize)
             }
-            frags[UInt16(missing[0])] = Data(recovered)
+            let data = trim(recovered, for: missing[0])
+            frags[UInt16(missing[0])] = data
             fragmentBuffers[frameId] = frags
-            bufferedFragmentBytes += payloadSize
+            bufferedFragmentBytes += data.count
             _fecRecovered += 1
             return
         }
 
-        guard let qParity = qParityBuffers[frameId]?[blockIndex] else { return }
+        guard let qParity else { return }
         let missingA = missing[0]
         let missingB = missing[1]
         let coeffA = UInt8((missingA - blockStart) + 1)
@@ -1395,10 +1426,12 @@ class UDPTransport {
             recoveredB[k] = pSyndrome[k] ^ a
         }
 
-        frags[UInt16(missingA)] = Data(recoveredA)
-        frags[UInt16(missingB)] = Data(recoveredB)
+        let dataA = trim(recoveredA, for: missingA)
+        let dataB = trim(recoveredB, for: missingB)
+        frags[UInt16(missingA)] = dataA
+        frags[UInt16(missingB)] = dataB
         fragmentBuffers[frameId] = frags
-        bufferedFragmentBytes += 2 * payloadSize
+        bufferedFragmentBytes += dataA.count + dataB.count
         _fecRecovered += 2
     }
 

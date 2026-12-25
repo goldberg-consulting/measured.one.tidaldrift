@@ -3,6 +3,46 @@ import AppKit
 import MetalKit
 import OSLog
 import CoreVideo
+import simd
+
+/// Selects the Metal resampling kernel based on the ratio between source video
+/// pixels and the aspect-fitted destination drawable pixels.
+enum MetalScalingMode: UInt32, Equatable {
+    case exact1to1 = 0
+    case lanczosDownscale = 1
+    case bicubicUpscale = 2
+
+    static func choose(source: CGSize, fittedDest: CGSize) -> MetalScalingMode {
+        guard source.width > 0, source.height > 0,
+              fittedDest.width > 0, fittedDest.height > 0 else { return .exact1to1 }
+        if abs(fittedDest.width - source.width) <= 0.5
+            && abs(fittedDest.height - source.height) <= 0.5 {
+            return .exact1to1
+        }
+        let scale = min(fittedDest.width / source.width, fittedDest.height / source.height)
+        return scale < 0.85 ? .lanczosDownscale : .bicubicUpscale
+    }
+}
+
+/// Shared layout with `struct ScalingParams` in the inline Metal shaders.
+struct MetalScalingUniforms {
+    var sourceSize: SIMD2<Float>
+    var destSize: SIMD2<Float>
+    var mode: UInt32
+    var sharpenStrength: Float
+
+    init(source: CGSize, fittedDest: CGSize, sharpen: Bool = true) {
+        let resolved = MetalScalingMode.choose(source: source, fittedDest: fittedDest)
+        self.sourceSize = SIMD2(Float(max(1, source.width)), Float(max(1, source.height)))
+        self.destSize = SIMD2(Float(max(1, fittedDest.width)), Float(max(1, fittedDest.height)))
+        self.mode = resolved.rawValue
+        if !sharpen || resolved == .exact1to1 {
+            self.sharpenStrength = 0
+        } else {
+            self.sharpenStrength = resolved == .bicubicUpscale ? 0.35 : 0.15
+        }
+    }
+}
 
 class MetalRenderer: NSObject, MTKViewDelegate {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "MetalRenderer")
@@ -301,6 +341,185 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         }
     }
     
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        
+        struct VertexOut {
+            float4 position [[position]];
+            float2 texCoord;
+        };
+
+        struct ScalingParams {
+            float2 sourceSize;
+            float2 destSize;
+            uint mode; // 0 = exact 1:1, 1 = Lanczos-2 downscale, 2 = Catmull-Rom bicubic
+            float sharpenStrength;
+        };
+        
+        vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
+                                       constant float2 *vertices [[buffer(0)]],
+                                       constant float2 *texCoords [[buffer(1)]]) {
+            VertexOut out;
+            out.position = float4(vertices[vertexID], 0.0, 1.0);
+            out.texCoord = texCoords[vertexID];
+            return out;
+        }
+
+        inline float lanczos2(float x) {
+            float ax = abs(x);
+            if (ax < 1e-5f) return 1.0f;
+            if (ax >= 2.0f) return 0.0f;
+            float px = M_PI_F * ax;
+            return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
+        }
+
+        inline float catmullRom(float x) {
+            float ax = abs(x);
+            if (ax < 1.0f) return (1.5f * ax - 2.5f) * ax * ax + 1.0f;
+            if (ax < 2.0f) return ((-0.5f * ax + 2.5f) * ax - 4.0f) * ax + 2.0f;
+            return 0.0f;
+        }
+
+        inline float casSharpenScalar(float c, float n, float s, float e, float w, float strength) {
+            if (strength <= 0.0f) return c;
+            float mn = min(c, min(min(n, s), min(e, w)));
+            float mx = max(c, max(max(n, s), max(e, w)));
+            float amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, 1e-4f), 0.0f, 1.0f));
+            float weight = -amp * (0.125f * clamp(strength, 0.0f, 1.0f));
+            return clamp((c + weight * (n + s + e + w)) / (1.0f + 4.0f * weight), 0.0f, 1.0f);
+        }
+
+        inline float3 casSharpenRGB(float3 c, float3 n, float3 s, float3 e, float3 w, float strength) {
+            if (strength <= 0.0f) return c;
+            float3 mn = min(c, min(min(n, s), min(e, w)));
+            float3 mx = max(c, max(max(n, s), max(e, w)));
+            float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));
+            float3 weight = -amp * (0.125f * clamp(strength, 0.0f, 1.0f));
+            return clamp((c + weight * (n + s + e + w)) / (1.0f + 4.0f * weight), 0.0f, 1.0f);
+        }
+
+        inline float sampleLumaFiltered(texture2d<float> tex, float2 uv, constant ScalingParams &p) {
+            constexpr sampler nearestS(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+            constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            if (p.mode == 0u) {
+                return tex.sample(nearestS, uv).r;
+            }
+            float2 srcSize = max(p.sourceSize, float2(1.0f));
+            float2 invSrc = 1.0f / srcSize;
+            float value = 0.0f;
+            float weightSum = 0.0f;
+            if (p.mode == 1u) {
+                float2 support = max(float2(1.0f), (srcSize / max(p.destSize, float2(1.0f))) * 0.5f);
+                for (int j = -1; j <= 2; ++j) {
+                    float dy = float(j) - 0.5f;
+                    float wy = lanczos2(dy);
+                    for (int i = -1; i <= 2; ++i) {
+                        float dx = float(i) - 0.5f;
+                        float w = lanczos2(dx) * wy;
+                        float2 sampleUV = uv + (float2(dx, dy) * support) * invSrc;
+                        value += tex.sample(linearS, sampleUV).r * w;
+                        weightSum += w;
+                    }
+                }
+            } else {
+                float2 pixelPos = uv * srcSize - 0.5f;
+                float2 base = floor(pixelPos);
+                float2 fracPos = pixelPos - base;
+                for (int j = -1; j <= 2; ++j) {
+                    float wy = catmullRom(float(j) - fracPos.y);
+                    for (int i = -1; i <= 2; ++i) {
+                        float w = catmullRom(float(i) - fracPos.x) * wy;
+                        float2 sampleUV = (base + float2(float(i), float(j)) + 0.5f) * invSrc;
+                        value += tex.sample(nearestS, sampleUV).r * w;
+                        weightSum += w;
+                    }
+                }
+            }
+            float filtered = clamp(value / max(weightSum, 1e-5f), 0.0f, 1.0f);
+            if (p.sharpenStrength > 0.0f) {
+                float2 stepUV = 1.0f / max(p.destSize, float2(1.0f));
+                float n = tex.sample(linearS, uv + float2(0.0f, -stepUV.y)).r;
+                float s = tex.sample(linearS, uv + float2(0.0f,  stepUV.y)).r;
+                float e = tex.sample(linearS, uv + float2( stepUV.x, 0.0f)).r;
+                float w = tex.sample(linearS, uv + float2(-stepUV.x, 0.0f)).r;
+                filtered = casSharpenScalar(filtered, n, s, e, w, p.sharpenStrength);
+            }
+            return filtered;
+        }
+        
+        fragment float4 fragmentShader(VertexOut in [[stage_in]],
+                                        texture2d<float> texture [[texture(0)]],
+                                        constant ScalingParams &scaling [[buffer(0)]]) {
+            constexpr sampler nearestS(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+            constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            if (scaling.mode == 0u) {
+                return texture.sample(nearestS, in.texCoord);
+            }
+            float2 srcSize = max(scaling.sourceSize, float2(1.0f));
+            float2 invSrc = 1.0f / srcSize;
+            float3 rgb = float3(0.0f);
+            float weightSum = 0.0f;
+            if (scaling.mode == 1u) {
+                float2 support = max(float2(1.0f), (srcSize / max(scaling.destSize, float2(1.0f))) * 0.5f);
+                for (int j = -1; j <= 2; ++j) {
+                    float dy = float(j) - 0.5f;
+                    float wy = lanczos2(dy);
+                    for (int i = -1; i <= 2; ++i) {
+                        float dx = float(i) - 0.5f;
+                        float w = lanczos2(dx) * wy;
+                        float2 sampleUV = in.texCoord + (float2(dx, dy) * support) * invSrc;
+                        rgb += texture.sample(linearS, sampleUV).rgb * w;
+                        weightSum += w;
+                    }
+                }
+            } else {
+                float2 pixelPos = in.texCoord * srcSize - 0.5f;
+                float2 base = floor(pixelPos);
+                float2 fracPos = pixelPos - base;
+                for (int j = -1; j <= 2; ++j) {
+                    float wy = catmullRom(float(j) - fracPos.y);
+                    for (int i = -1; i <= 2; ++i) {
+                        float w = catmullRom(float(i) - fracPos.x) * wy;
+                        float2 sampleUV = (base + float2(float(i), float(j)) + 0.5f) * invSrc;
+                        rgb += texture.sample(nearestS, sampleUV).rgb * w;
+                        weightSum += w;
+                    }
+                }
+            }
+            float3 filtered = clamp(rgb / max(weightSum, 1e-5f), 0.0f, 1.0f);
+            if (scaling.sharpenStrength > 0.0f) {
+                float2 stepUV = 1.0f / max(scaling.destSize, float2(1.0f));
+                float3 n = texture.sample(linearS, in.texCoord + float2(0.0f, -stepUV.y)).rgb;
+                float3 s = texture.sample(linearS, in.texCoord + float2(0.0f,  stepUV.y)).rgb;
+                float3 e = texture.sample(linearS, in.texCoord + float2( stepUV.x, 0.0f)).rgb;
+                float3 w = texture.sample(linearS, in.texCoord + float2(-stepUV.x, 0.0f)).rgb;
+                filtered = casSharpenRGB(filtered, n, s, e, w, scaling.sharpenStrength);
+            }
+            return float4(filtered, 1.0f);
+        }
+        
+        struct ColorConversion {
+            float4 red;
+            float4 green;
+            float4 blue;
+        };
+        fragment float4 fragmentShaderNV12(VertexOut in [[stage_in]],
+                                           texture2d<float> lumaTexture [[texture(0)]],
+                                           texture2d<float> chromaTexture [[texture(1)]],
+                                           constant ColorConversion &conversion [[buffer(0)]],
+                                           constant ScalingParams &scaling [[buffer(1)]]) {
+            constexpr sampler chromaS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            float y = sampleLumaFiltered(lumaTexture, in.texCoord, scaling);
+            float2 chromaUV = in.texCoord + float2(0.25f / max(float(chromaTexture.get_width()), 1.0f), 0.0f);
+            float2 cbcr = chromaTexture.sample(chromaS, chromaUV).rg;
+            float4 sample = float4(y, cbcr, 1.0f);
+            return float4(clamp(dot(conversion.red, sample), 0.0f, 1.0f),
+                          clamp(dot(conversion.green, sample), 0.0f, 1.0f),
+                          clamp(dot(conversion.blue, sample), 0.0f, 1.0f), 1.0f);
+        }
+        """
+
     init?(mtkView: MTKView) {
         guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { return nil }
@@ -314,54 +533,10 @@ class MetalRenderer: NSObject, MTKViewDelegate {
               let cache else { return nil }
         self.textureCache = cache
         
-        // Create a simple render pipeline for displaying textures
-        // MUST compile shaders from source since we don't have a .metallib in bundle
-        let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
-        
-        struct VertexOut {
-            float4 position [[position]];
-            float2 texCoord;
-        };
-        
-        vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
-                                       constant float2 *vertices [[buffer(0)]],
-                                       constant float2 *texCoords [[buffer(1)]]) {
-            VertexOut out;
-            out.position = float4(vertices[vertexID], 0.0, 1.0);
-            out.texCoord = texCoords[vertexID];
-            return out;
-        }
-        
-        fragment float4 fragmentShader(VertexOut in [[stage_in]],
-                                        texture2d<float> texture [[texture(0)]]) {
-            constexpr sampler textureSampler(mag_filter::linear, min_filter::linear);
-            return texture.sample(textureSampler, in.texCoord);
-        }
-        
-        struct ColorConversion {
-            float4 red;
-            float4 green;
-            float4 blue;
-        };
-        fragment float4 fragmentShaderNV12(VertexOut in [[stage_in]],
-                                           texture2d<float> lumaTexture [[texture(0)]],
-                                           texture2d<float> chromaTexture [[texture(1)]],
-                                           constant ColorConversion &conversion [[buffer(0)]]) {
-            constexpr sampler s(mag_filter::linear, min_filter::linear);
-            float y = lumaTexture.sample(s, in.texCoord).r;
-            float2 cbcr = chromaTexture.sample(s, in.texCoord).rg;
-            float4 sample = float4(y, cbcr, 1.0);
-            return float4(dot(conversion.red, sample), dot(conversion.green, sample),
-                          dot(conversion.blue, sample), 1.0);
-        }
-        """
-        
-        // Compile shaders
+        // Compile inline shaders (no .metallib in SwiftPM bundle)
         var library: MTLLibrary?
         do {
-            library = try device.makeLibrary(source: shaderSource, options: nil)
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
             logger.info("🖥️ MetalRenderer: Compiled inline shaders successfully")
         } catch {
             logger.error("🖥️ MetalRenderer: Failed to compile shaders: \(error.localizedDescription)")
@@ -657,9 +832,15 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         renderEncoder.setVertexBuffer(vertices, offset: 0, index: 0)
         renderEncoder.setVertexBuffer(texCoords, offset: 0, index: 1)
         renderEncoder.setFragmentTexture(texture, index: 0)
+        let sourceSize = CGSize(width: srcWidth, height: srcHeight)
+        let fittedDest = Self.aspectFitRect(source: sourceSize, in: currentSize).size
+        var scaling = MetalScalingUniforms(source: sourceSize, fittedDest: fittedDest)
         if let chroma, var conversion = colorConversion {
             renderEncoder.setFragmentTexture(chroma, index: 1)
             renderEncoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
+            renderEncoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 1)
+        } else {
+            renderEncoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 0)
         }
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         renderEncoder.endEncoding()
@@ -866,10 +1047,15 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         encoder.setVertexBuffer(identityVertices, offset: 0, index: 0)
         encoder.setVertexBuffer(texCoords, offset: 0, index: 1)
         encoder.setFragmentTexture(seed.texture, index: 0)
+        let canvasSize = CGSize(width: seed.width, height: seed.height)
+        var scaling = MetalScalingUniforms(source: canvasSize, fittedDest: canvasSize, sharpen: false)
         if let chroma = seed.chromaTexture {
             encoder.setFragmentTexture(chroma, index: 1)
             var conversion = seed.colorConversion
             encoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
+            encoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 1)
+        } else {
+            encoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 0)
         }
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()

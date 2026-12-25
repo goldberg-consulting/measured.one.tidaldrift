@@ -378,8 +378,11 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = format.width
         config.height = format.height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(format.fps))
-        config.queueDepth = 3  // Lower buffering for latency; still enough to absorb jitter
+        config.minimumFrameInterval = Self.frameInterval(for: format.fps)
+        config.queueDepth = 6  // Headroom so WindowServer does not stall while surfaces are in flight
+        if #available(macOS 14.0, *) {
+            config.captureResolution = .best
+        }
         // Region-aware tiling copies tightly-packed 32BGRA sub-rects, so that
         // path stays BGRA. The default video path captures NV12 (full range) to
         // avoid the BGRA->NV12 encode and NV12->BGRA decode conversions; the
@@ -417,6 +420,12 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// Slightly below 1/fps so WindowServer's delivery clock does not beat
+    /// against an exact interval and suppress marginally early frames.
+    static func frameInterval(for fps: Int) -> CMTime {
+        CMTime(value: 9, timescale: CMTimeScale(max(1, fps) * 10))
+    }
+
     /// Snapshot all configured capture properties before a live update. Failed
     /// updates leave the applied configuration available for a later retry.
     private func copyConfiguration(_ source: SCStreamConfiguration) -> SCStreamConfiguration {
@@ -425,6 +434,9 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         copy.height = source.height
         copy.minimumFrameInterval = source.minimumFrameInterval
         copy.queueDepth = source.queueDepth
+        if #available(macOS 14.0, *) {
+            copy.captureResolution = source.captureResolution
+        }
         copy.pixelFormat = source.pixelFormat
         copy.colorSpaceName = source.colorSpaceName
         if source.pixelFormat != kCVPixelFormatType_32BGRA { copy.colorMatrix = source.colorMatrix }
@@ -447,7 +459,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func performUpdateFrameRate(_ fps: Int) async {
         guard (1...240).contains(fps), let stream, let previous = activeConfig else { return }
-        let interval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        let interval = Self.frameInterval(for: fps)
         guard CMTimeCompare(previous.minimumFrameInterval, interval) != 0 else { return }
         let next = copyConfiguration(previous)
         next.minimumFrameInterval = interval

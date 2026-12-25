@@ -71,6 +71,11 @@ struct LocalCastConfiguration: Codable {
     /// (e.g. 5120x1440) need. Aspect ratio is always preserved.
     var maxDimensionOverride: Int = 0
 
+    /// Opt-in: attach a temporary CGVirtualDisplay matching the viewer's native
+    /// backing pixel resolution, HiDPI density, and refresh rate for 1:1 text
+    /// clarity without double scaling. Torn down when the viewer leaves.
+    var matchViewerDisplay: Bool = false
+
     /// Region-aware streaming (experimental): send only changed screen regions as
     /// lossless tiles, falling back to full-frame video on large changes.
     var regionAware: Bool = false
@@ -78,10 +83,12 @@ struct LocalCastConfiguration: Codable {
     /// detail pass only when region-aware streaming is active.
     var refineEdges: Bool? = true
 
-    /// Forward error correction over UDP video fragments. Adds parity packets so
-    /// the client can recover a single lost fragment per FEC block without a
-    /// retransmit. Host-side and safe to update live.
-    var forwardErrorCorrection: Bool = false
+    /// Forward error correction over UDP video fragments. Adds two parity
+    /// packets per 16 fragments so the client can recover up to two lost
+    /// fragments per block (including the final short fragment) without a
+    /// retransmit. Enabled by default for Wi-Fi resilience; automatically
+    /// bypassed when the Auto transport profile promotes to Fast LAN.
+    var forwardErrorCorrection: Bool = true
 
     /// Thermal throttling: when macOS reports fair or higher thermal pressure,
     /// the host steps the stream's frame rate and bitrate down (45 fps / 75% at fair, 30 fps / half
@@ -266,10 +273,10 @@ class StreamingTuning: ObservableObject {
         return Self.interpolate(low: 1280, high: 3840, t: quality) & ~1
     }
     
-    /// Effective keyframe interval in seconds. Higher quality = less frequent
-    /// keyframes (fewer massive I-frames on the wire).
+    /// Effective safety-net keyframe interval in seconds. Loss recovery uses
+    /// on-demand keyframeRequest, so a long GOP avoids periodic IDR pumping.
     var effectiveKeyframeInterval: Double {
-        Self.interpolateDouble(low: 2.0, high: 5.0, t: quality)
+        Self.interpolateDouble(low: 15.0, high: 60.0, t: quality)
     }
     
     // MARK: - Preset snap points
