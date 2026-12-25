@@ -33,6 +33,7 @@ targets:
       - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
       - path: ../TidalDrift/LocalCast/Transport/PacketProtocol.swift
       - path: ../TidalDrift/LocalCast/Transport/MediaSendScheduler.swift
+      - path: ../TidalDrift/LocalCast/Transport/FragmentReassemblySlab.swift
       - path: ../TidalDrift/LocalCast/Transport/UDPTransport.swift
       - path: ../TidalDrift/LocalCast/Client/VideoAccessUnit.swift
       - path: ../TidalDrift/LocalCast/Client/MediaReorderBuffer.swift
@@ -58,3 +59,31 @@ targets:
       - path: Sources/Pairing.swift
       - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
       - path: ../TidalDrift/LocalCast/Transport/MobileMirror.swift
+  TidalDriftMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: ""
+        PRODUCT_BUNDLE_IDENTIFIER: com.goldbergconsulting.tidaldrift.mobile.tests
+        DEVELOPMENT_TEAM: 97UY84BV45
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+    sources:
+      - path: Tests/ViewportTransformTests.swift
+      - path: Sources/ViewportTransform.swift
+      - path: Sources/Pairing.swift
+      - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
+schemes:
+  TidalDriftMobile:
+    build:
+      targets:
+        TidalDriftMobile: all
+        TidalDriftMobileTests: [test]
+    test:
+      targets:
+        - TidalDriftMobileTests

@@ -1,6 +1,8 @@
 import SwiftUI
 import ReplayKit
+#if canImport(ScreenCaptureKit)
 import ScreenCaptureKit
+#endif
 
 struct ShareScreen: View {
     @Environment(\.dismiss) private var dismiss
@@ -28,6 +30,7 @@ struct ShareScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 if prepared {
+                    #if canImport(ScreenCaptureKit)
                     if #available(iOS 27, *) {
                         Section {
                             Label(status, systemImage: "rectangle.on.rectangle")
@@ -40,6 +43,13 @@ struct ShareScreen: View {
                             Button("Reset pairing") { stop() }
                         }
                     }
+                    #else
+                    Section("Tap the broadcast button, then Start Broadcast") {
+                        BroadcastPicker().frame(width: 54, height: 54).frame(maxWidth: .infinity)
+                        Text("Stop from the recording indicator or Control Center.").font(.footnote)
+                        Button("Reset pairing") { stop() }
+                    }
+                    #endif
                 } else {
                     Section("Enter the details shown on the Mac") {
                         TextField("Mac’s IPv4 address", text: $address).keyboardType(.decimalPad)
@@ -69,6 +79,7 @@ struct ShareScreen: View {
 
     private func prepare() {
         error = nil
+        #if canImport(ScreenCaptureKit)
         if #available(iOS 27, *) {
             status = "Connecting…"
             let capture = DisplayCapture()
@@ -83,13 +94,23 @@ struct ShareScreen: View {
             error = "Couldn’t prepare the broadcast. Check Keychain signing."
             return
         }
+        #else
+        if !BroadcastTicket(address: trimmedAddress, code: password).save() {
+            error = "Couldn’t prepare the broadcast. Check Keychain signing."
+            return
+        }
+        #endif
         code = ""
         prepared = true
     }
 
     private func stop() {
+        #if canImport(ScreenCaptureKit)
         if #available(iOS 27, *) { (session as? DisplayCapture)?.stop() }
         else { BroadcastTicket.clear() }
+        #else
+        BroadcastTicket.clear()
+        #endif
         session = nil
         prepared = false
     }
@@ -105,6 +126,7 @@ private struct BroadcastPicker: UIViewRepresentable {
     func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
 }
 
+#if canImport(ScreenCaptureKit)
 @available(iOS 27, *)
 private final class DisplayCapture: NSObject, SCContentSharingPickerObserver, SCStreamOutput, SCStreamDelegate {
     var changed: ((String, Bool) -> Void)?
@@ -183,3 +205,4 @@ private final class DisplayCapture: NSObject, SCContentSharingPickerObserver, SC
     func contentSharingPickerStartDidFailWithError(_ error: Error) { end(error.localizedDescription) }
     func stream(_ stream: SCStream, didStopWithError error: Error) { end(error.localizedDescription) }
 }
+#endif

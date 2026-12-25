@@ -8,18 +8,22 @@
 
 /* Begin PBXBuildFile section */
 		037547F6422A9294ED93719C /* VideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8376EB9D1B26F355A328F3B7 /* VideoDecoder.swift */; };
+		06E273211BD426DE3E6C726C /* ViewportTransform.swift in Sources */ = {isa = PBXBuildFile; fileRef = D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */; };
 		145B4A9FBBFFD61827103BEA /* MediaSendScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */; };
 		1DAFA480E8C3F365D714F6F6 /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
 		1E4762477C7F56FBD60B54C4 /* TidalDrift.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B10316907417672EF6C39C1 /* TidalDrift.swift */; };
 		1EC95A69DFD781B37F1932C2 /* MobileLAN.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC1E796713E48EEB4045F38 /* MobileLAN.swift */; };
 		2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */; };
 		215E1577E4C290AD8955EFB5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2941121A2C72A9C42CF5F490 /* Assets.xcassets */; };
+		3AD8F3D5ECA4AD72BB270B5D /* ViewportTransform.swift in Sources */ = {isa = PBXBuildFile; fileRef = D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */; };
+		3BCB9B957C783DC66C4BAE5D /* ViewportTransformTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */; };
 		42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */; };
 		4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */; };
 		5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87953152BBA0784829294A08 /* LocalCastAccess.swift */; };
 		5CD36745749451EA456667A3 /* NetworkTuning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B503301C210A2D643E4809C /* NetworkTuning.swift */; };
 		5D6B74B6B216D182B1CBFBA1 /* BroadcastTicket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B625521525B811D6A80ADB75 /* BroadcastTicket.swift */; };
 		610D15BBFA51C23FA8CE0F56 /* UDPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A006CD29060EAED96A5FD46F /* UDPTransport.swift */; };
+		628521A5265B698F901FCAA2 /* FragmentReassemblySlab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3084EAE21B9498B5257A8D2F /* FragmentReassemblySlab.swift */; };
 		678A9F93F6E9F35C6B152190 /* BroadcastTicket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B625521525B811D6A80ADB75 /* BroadcastTicket.swift */; };
 		6B90C18F5FE772D125017C2D /* MobileMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */; };
 		7984682877BD313AFE8561FC /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE6CDC7412F17E28BE92B58 /* Discovery.swift */; };
@@ -31,13 +35,16 @@
 		89CB99AAF814DDE982877C7B /* VideoAccessUnit.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B4152D6E09228181485943 /* VideoAccessUnit.swift */; };
 		946909FA58B6D9A8B6EEBC3E /* MacKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = E701835151641E61F0631320 /* MacKey.swift */; };
 		948B8A52520FD7B2BED1D0E1 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
+		9D29A9451FAD6F2BF369060D /* ViewerHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EB9814C9514016C10168191 /* ViewerHUD.swift */; };
 		A4965614D8F3E92089E67AAF /* PacketProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334052F84302D9574E058CFC /* PacketProtocol.swift */; };
 		B6D832AFCD283BD3C46DD94F /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
 		BA10E8FFA2E04F8338FFAE54 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
 		C711F7CA3763029D51BD0EA6 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */; };
 		C96EB7F08B8E9C6FC92A9ADC /* Stream.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCDDB520AA4CBCA4687D85EC /* Stream.swift */; };
 		D6A4113D0CEDFAB9DA7F789B /* TidalDriftBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		DEB3A135CE1E2A3342C0C9DF /* SessionCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04709CAAB145ECF137C242E9 /* SessionCrypto.swift */; };
 		E6080F8C184E95B2B6FA7121 /* MobileMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */; };
+		FA8320A2E460055D240755C2 /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -70,6 +77,8 @@
 		151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = TidalDriftBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MirrorSender.swift; sourceTree = "<group>"; };
 		2941121A2C72A9C42CF5F490 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2EB9814C9514016C10168191 /* ViewerHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerHUD.swift; sourceTree = "<group>"; };
+		3084EAE21B9498B5257A8D2F /* FragmentReassemblySlab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FragmentReassemblySlab.swift; sourceTree = "<group>"; };
 		334052F84302D9574E058CFC /* PacketProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketProtocol.swift; sourceTree = "<group>"; };
 		4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareScreen.swift; sourceTree = "<group>"; };
 		4F6347CF2352DD7C6366F125 /* Screen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screen.swift; sourceTree = "<group>"; };
@@ -77,15 +86,18 @@
 		56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoColorProfile.swift; sourceTree = "<group>"; };
 		695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaReorderBuffer.swift; sourceTree = "<group>"; };
 		6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSendScheduler.swift; sourceTree = "<group>"; };
+		717C3E730ABA9575DDBB9C4A /* TidalDriftMobileTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = TidalDriftMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7B10316907417672EF6C39C1 /* TidalDrift.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TidalDrift.swift; sourceTree = "<group>"; };
 		7B503301C210A2D643E4809C /* NetworkTuning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkTuning.swift; sourceTree = "<group>"; };
 		8376EB9D1B26F355A328F3B7 /* VideoDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoDecoder.swift; sourceTree = "<group>"; };
 		87953152BBA0784829294A08 /* LocalCastAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalCastAccess.swift; sourceTree = "<group>"; };
+		961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportTransformTests.swift; sourceTree = "<group>"; };
 		A006CD29060EAED96A5FD46F /* UDPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UDPTransport.swift; sourceTree = "<group>"; };
 		AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMirror.swift; sourceTree = "<group>"; };
 		B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TidalDriftMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B625521525B811D6A80ADB75 /* BroadcastTicket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastTicket.swift; sourceTree = "<group>"; };
 		BCDDB520AA4CBCA4687D85EC /* Stream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stream.swift; sourceTree = "<group>"; };
+		D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportTransform.swift; sourceTree = "<group>"; };
 		DBC1E796713E48EEB4045F38 /* MobileLAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLAN.swift; sourceTree = "<group>"; };
 		E327DC5D80351824B2594337 /* Pairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pairing.swift; sourceTree = "<group>"; };
 		E3B4152D6E09228181485943 /* VideoAccessUnit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoAccessUnit.swift; sourceTree = "<group>"; };
@@ -104,6 +116,7 @@
 				D2628609732E44E3D2488233 /* Security */,
 				5718F82C9E40A2A996B31F48 /* Sharing */,
 				E97C0D87CACEDB194C0E611C /* Sources */,
+				8B3D538AE0CE1E4730D6B6EA /* Tests */,
 				44DA7BD899A4E3EEEA3D3694 /* Transport */,
 				365939E2FF4F5716C0C7068C /* Products */,
 			);
@@ -114,6 +127,7 @@
 			children = (
 				151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */,
 				B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */,
+				717C3E730ABA9575DDBB9C4A /* TidalDriftMobileTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -121,6 +135,7 @@
 		44DA7BD899A4E3EEEA3D3694 /* Transport */ = {
 			isa = PBXGroup;
 			children = (
+				3084EAE21B9498B5257A8D2F /* FragmentReassemblySlab.swift */,
 				6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */,
 				AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */,
 				334052F84302D9574E058CFC /* PacketProtocol.swift */,
@@ -145,6 +160,14 @@
 				52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */,
 			);
 			path = Broadcast;
+			sourceTree = "<group>";
+		};
+		8B3D538AE0CE1E4730D6B6EA /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */,
+			);
+			path = Tests;
 			sourceTree = "<group>";
 		};
 		B3F6BC5A2F708C3260FCAE0F /* Client */ = {
@@ -190,6 +213,8 @@
 				4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */,
 				BCDDB520AA4CBCA4687D85EC /* Stream.swift */,
 				7B10316907417672EF6C39C1 /* TidalDrift.swift */,
+				2EB9814C9514016C10168191 /* ViewerHUD.swift */,
+				D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -234,6 +259,23 @@
 			productReference = B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */;
 			productType = "com.apple.product-type.application";
 		};
+		92C0150DF6A31F29FA652B64 /* TidalDriftMobileTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6F03E1941A273DE2B5240E2F /* Build configuration list for PBXNativeTarget "TidalDriftMobileTests" */;
+			buildPhases = (
+				65470EE9D2DC2B3BCBF2C59F /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TidalDriftMobileTests;
+			packageProductDependencies = (
+			);
+			productName = TidalDriftMobileTests;
+			productReference = 717C3E730ABA9575DDBB9C4A /* TidalDriftMobileTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -248,6 +290,10 @@
 						ProvisioningStyle = Automatic;
 					};
 					3CD633543D2D2D6E487CB558 = {
+						DevelopmentTeam = 97UY84BV45;
+						ProvisioningStyle = Automatic;
+					};
+					92C0150DF6A31F29FA652B64 = {
 						DevelopmentTeam = 97UY84BV45;
 						ProvisioningStyle = Automatic;
 					};
@@ -269,6 +315,7 @@
 			targets = (
 				000E1128530EF254F52ED474 /* TidalDriftBroadcast */,
 				3CD633543D2D2D6E487CB558 /* TidalDriftMobile */,
+				92C0150DF6A31F29FA652B64 /* TidalDriftMobileTests */,
 			);
 		};
 /* End PBXProject section */
@@ -285,12 +332,24 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		65470EE9D2DC2B3BCBF2C59F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FA8320A2E460055D240755C2 /* Pairing.swift in Sources */,
+				DEB3A135CE1E2A3342C0C9DF /* SessionCrypto.swift in Sources */,
+				3AD8F3D5ECA4AD72BB270B5D /* ViewportTransform.swift in Sources */,
+				3BCB9B957C783DC66C4BAE5D /* ViewportTransformTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		86F64B2BD29BB43B6D813CB4 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				5D6B74B6B216D182B1CBFBA1 /* BroadcastTicket.swift in Sources */,
 				7984682877BD313AFE8561FC /* Discovery.swift in Sources */,
+				628521A5265B698F901FCAA2 /* FragmentReassemblySlab.swift in Sources */,
 				5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */,
 				946909FA58B6D9A8B6EEBC3E /* MacKey.swift in Sources */,
 				2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */,
@@ -311,6 +370,8 @@
 				89CB99AAF814DDE982877C7B /* VideoAccessUnit.swift in Sources */,
 				4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */,
 				037547F6422A9294ED93719C /* VideoDecoder.swift in Sources */,
+				9D29A9451FAD6F2BF369060D /* ViewerHUD.swift in Sources */,
+				06E273211BD426DE3E6C726C /* ViewportTransform.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -422,6 +483,50 @@
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		53DFEAB0CE7AF1EE434192A6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 97UY84BV45;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.goldbergconsulting.tidaldrift.mobile.tests;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		92E7B9385972A7A2275F7687 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 97UY84BV45;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.goldbergconsulting.tidaldrift.mobile.tests;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -572,6 +677,15 @@
 			buildConfigurations = (
 				F1F31E23346EB9217B13BF67 /* Debug */,
 				AB7702B178703CAC1BD98E4F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6F03E1941A273DE2B5240E2F /* Build configuration list for PBXNativeTarget "TidalDriftMobileTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				92E7B9385972A7A2275F7687 /* Debug */,
+				53DFEAB0CE7AF1EE434192A6 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

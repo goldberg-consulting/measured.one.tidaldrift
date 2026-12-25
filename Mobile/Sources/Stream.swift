@@ -31,6 +31,35 @@ enum Credentials {
     }
 }
 
+struct StreamStats: Equatable {
+    enum Quality: String {
+        case excellent = "Excellent"
+        case good = "Good"
+        case fair = "Fair"
+        case poor = "Poor"
+    }
+
+    var latencyMs: Double = 0
+    var bitrateMbps: Double = 0
+    var fps: Double = 0
+    var resolutionWidth: Int = 0
+    var resolutionHeight: Int = 0
+    var droppedPerSec: Int = 0
+    var viaVPN: Bool = false
+
+    var resolutionLabel: String {
+        guard resolutionWidth > 0, resolutionHeight > 0 else { return "—" }
+        return "\(resolutionWidth)×\(resolutionHeight)"
+    }
+
+    var quality: Quality {
+        if droppedPerSec >= 4 || latencyMs >= 120 { return .poor }
+        if droppedPerSec >= 1 || latencyMs >= 50 { return .fair }
+        if latencyMs >= 20 { return .good }
+        return .excellent
+    }
+}
+
 final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate {
     @Published private(set) var status = "Connecting…"
     @Published private(set) var failed = false
@@ -38,6 +67,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
     @Published private(set) var live = false
     @Published private(set) var viaVPN = false
     @Published private(set) var warning: String?
+    @Published private(set) var stats = StreamStats()
     let frames = FrameStore()
     let address: String
     let hostName: String
@@ -76,6 +106,9 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
     private var decodedSequence: UInt32?
     private var losses = 0
     private var receivedBytes = 0
+    private var decodedFrames = 0
+    private var frameWidth = 0
+    private var frameHeight = 0
     private var lastStats = 0.0
     private var rttMilliseconds = 0.0
     private var timer: DispatchSourceTimer?
@@ -129,13 +162,26 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
             sendMediaFeedback()
             let now = ProcessInfo.processInfo.systemUptime
             let interval = max(0.001, now - lastStats)
-            let stats = LocalCastClientTelemetry(droppedPerSec: losses,
+            let bitrateMbps = Double(receivedBytes) * 8 / interval / 1_000_000
+            let fps = Double(decodedFrames) / interval
+            let snapshot = StreamStats(
+                latencyMs: rttMilliseconds,
+                bitrateMbps: bitrateMbps,
+                fps: fps,
+                resolutionWidth: frameWidth,
+                resolutionHeight: frameHeight,
+                droppedPerSec: losses,
+                viaVPN: routeKind == .vpn
+            )
+            let telemetry = LocalCastClientTelemetry(droppedPerSec: losses,
                 fecRecoveredPerSec: transport.takeFECRecovered(), latencyMs: rttMilliseconds,
-                bufferDepth: 0, bitrateMbps: Double(receivedBytes) * 8 / interval / 1_000_000)
-            if let payload = try? JSONEncoder().encode(stats) { send(.stats, payload) }
+                bufferDepth: 0, bitrateMbps: bitrateMbps)
+            if let payload = try? JSONEncoder().encode(telemetry) { send(.stats, payload) }
             receivedBytes = 0
+            decodedFrames = 0
             losses = 0
             lastStats = now
+            DispatchQueue.main.async { self.stats = snapshot }
             if Date().timeIntervalSince(lastFrame) > 2 {
                 if ticks == 5 { send(.requestH264) }
                 if ticks > 14 && lastFrame == .distantPast {
@@ -249,17 +295,41 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
     }
 
     func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer) {
+        let width = CVPixelBufferGetWidth(imageBuffer)
+        let height = CVPixelBufferGetHeight(imageBuffer)
         frames.push(imageBuffer)
         let decoded = decodingSequence
         worker.async { [weak self] in
             guard let self, self.phase == .watching else { return }
             self.decodedSequence = decoded
+            self.decodedFrames += 1
+            let resolutionChanged = width != self.frameWidth || height != self.frameHeight
+            self.frameWidth = width
+            self.frameHeight = height
             if self.lastFrame == .distantPast {
                 self.sendMediaFeedback()
-                DispatchQueue.main.async { self.live = true; self.status = "Encrypted" }
+                DispatchQueue.main.async {
+                    self.live = true
+                    self.status = "Encrypted"
+                    self.stats.resolutionWidth = width
+                    self.stats.resolutionHeight = height
+                    self.stats.viaVPN = self.routeKind == .vpn
+                }
+            } else if resolutionChanged {
+                DispatchQueue.main.async {
+                    self.stats.resolutionWidth = width
+                    self.stats.resolutionHeight = height
+                }
             }
             self.lastFrame = Date()
         }
+    }
+
+    private func clampedNormalized(_ point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, 0), 1),
+            y: min(max(point.y, 0), 1)
+        )
     }
 
     func typeKeys(_ keys: [MacKey]) {
@@ -273,12 +343,61 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
+    func moveMouse(to point: CGPoint) {
+        let target = clampedNormalized(point)
+        worker.async { [self] in
+            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
+            send(.inputEvent, Pairing.mouseMove(x: target.x, y: target.y))
+        }
+    }
+
+    func mouseDown(at point: CGPoint, right: Bool) {
+        let target = clampedNormalized(point)
+        worker.async { [self] in
+            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
+            send(.inputEvent, Pairing.mouse(down: true, right: right, x: target.x, y: target.y))
+        }
+    }
+
+    func mouseUp(at point: CGPoint, right: Bool) {
+        let target = clampedNormalized(point)
+        worker.async { [self] in
+            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
+            send(.inputEvent, Pairing.mouse(down: false, right: right, x: target.x, y: target.y))
+        }
+    }
+
     func click(_ point: CGPoint, right: Bool) {
+        let target = clampedNormalized(point)
         worker.async { [self] in
             guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
             for down in [true, false] {
-                send(.inputEvent, Pairing.mouse(down: down, right: right, x: point.x, y: point.y))
+                send(.inputEvent, Pairing.mouse(down: down, right: right, x: target.x, y: target.y))
             }
+        }
+    }
+
+    func scroll(
+        deltaX: Double,
+        deltaY: Double,
+        at point: CGPoint,
+        precise: Bool = true,
+        phase scrollPhase: UInt8 = Pairing.ScrollPhase.none
+    ) {
+        let target = clampedNormalized(point)
+        worker.async { [self] in
+            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
+            send(
+                .inputEvent,
+                Pairing.scroll(
+                    deltaX: deltaX,
+                    deltaY: deltaY,
+                    precise: precise,
+                    x: target.x,
+                    y: target.y,
+                    phase: scrollPhase
+                )
+            )
         }
     }
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {
