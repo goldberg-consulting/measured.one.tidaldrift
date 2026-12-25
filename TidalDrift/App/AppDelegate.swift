@@ -2,9 +2,21 @@ import SwiftUI
 import AppKit
 import Combine
 import OSLog
+import QuartzCore
 import UserNotifications
 
 private let menuBarLogger = Logger(subsystem: "com.tidaldrift", category: "MenuBar")
+
+private struct MenuContentHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
 
 private final class MenuStatusPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -69,6 +81,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var statusItem: NSStatusItem?
     private var menuPanel: NSPanel?
     private var menuPanelHostingController: NSHostingController<AnyView>?
+    private var currentMenuScreenHeight: CGFloat = 900
+    private var targetMenuPanelHeight: CGFloat = 0
     private var localMenuPanelMonitor: Any?
     private var globalMenuPanelMonitor: Any?
 
@@ -286,7 +300,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// Width of the menu panel. Height is computed from current content so
     /// we do not leave a giant blank tail when there are no nearby devices.
     private static let menuPanelWidth: CGFloat = 360
-    private static let maxMenuPanelHeight: CGFloat = 600
+    private static let maxMenuPanelHeight: CGFloat = MenuBarDeviceListPolicy.default.maxPanelHeightCap
 
     /// Creates the menu-bar status item (the "TD" icon) and the panel that
     /// hosts `MenuBarView`. Called once from `applicationDidFinishLaunching`.
@@ -367,7 +381,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// The menu content at its natural size. Used both as the scroll-view
     /// content for display and, unwrapped, for measuring the panel height.
     private func menuContentView() -> some View {
-        MenuBarView()
+        MenuBarView(availableScreenHeight: currentMenuScreenHeight)
             .environmentObject(AppState.shared)
             .frame(width: Self.menuPanelWidth, alignment: .topLeading)
     }
@@ -376,10 +390,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         AnyView(
             ScrollView(.vertical, showsIndicators: false) {
                 menuContentView()
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: MenuContentHeightPreferenceKey.self,
+                                value: proxy.size.height
+                            )
+                        }
+                    )
             }
             .frame(width: Self.menuPanelWidth)
             .background(.background)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onPreferenceChange(MenuContentHeightPreferenceKey.self) { [weak self] height in
+                guard height > 0 else { return }
+                DispatchQueue.main.async {
+                    self?.resizeMenuPanel(toContentHeight: height)
+                }
+            }
         )
     }
 
@@ -502,31 +530,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
               let screen = buttonWindow.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let buttonFrameInScreen = buttonWindow.convertToScreen(button.frame)
         let screenFrame = screen.visibleFrame
+        currentMenuScreenHeight = screenFrame.height
 
-        let desiredHeight = currentMenuPanelHeight(maxScreenHeight: screenFrame.height - 16)
-        let panelSize = NSSize(width: Self.menuPanelWidth, height: desiredHeight)
-        if panel.frame.size != panelSize {
-            panel.setContentSize(panelSize)
-        }
-        updateMenuPanelContentFrame(size: panelSize)
-        var origin = NSPoint(
-            x: buttonFrameInScreen.midX - panelSize.width / 2,
-            // In AppKit coords (origin bottom-left), "below" the button is
-            // a SMALLER y. The button is at the top of the screen, so we
-            // subtract the panel height from the button's bottom edge.
-            y: buttonFrameInScreen.minY - panelSize.height - 4
+        let desiredHeight = currentMenuPanelHeight(screenVisibleHeight: screenFrame.height)
+        targetMenuPanelHeight = desiredHeight
+        let targetFrame = MenuBarDeviceListPolicy.default.panelFrame(
+            width: Self.menuPanelWidth,
+            height: desiredHeight,
+            below: buttonFrameInScreen,
+            in: screenFrame
         )
-        // Clamp so we don't overrun the right edge of the screen.
-        let maxX = screenFrame.maxX - panelSize.width - 8
-        if origin.x > maxX { origin.x = maxX }
-        let minX = screenFrame.minX + 8
-        if origin.x < minX { origin.x = minX }
-        let maxY = screenFrame.maxY - panelSize.height - 8
-        if origin.y > maxY { origin.y = maxY }
-        let minY = screenFrame.minY + 8
-        if origin.y < minY { origin.y = minY }
+        panel.setFrame(targetFrame, display: false)
+        updateMenuPanelContentFrame(size: targetFrame.size)
+    }
 
-        panel.setFrameOrigin(origin)
+    private func resizeMenuPanel(toContentHeight contentHeight: CGFloat) {
+        guard let panel = menuPanel, panel.isVisible,
+              let button = statusItem?.button,
+              let buttonWindow = button.window,
+              let screen = buttonWindow.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+
+        let screenFrame = screen.visibleFrame
+        let targetHeight = MenuBarDeviceListPolicy.default.clampedPanelHeight(
+            contentHeight: contentHeight,
+            screenVisibleHeight: screenFrame.height
+        )
+        guard abs(targetMenuPanelHeight - targetHeight) >= 1 else { return }
+        targetMenuPanelHeight = targetHeight
+
+        let buttonFrameInScreen = buttonWindow.convertToScreen(button.frame)
+        let targetFrame = MenuBarDeviceListPolicy.default.panelFrame(
+            width: Self.menuPanelWidth,
+            height: targetHeight,
+            below: buttonFrameInScreen,
+            in: screenFrame
+        )
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().setFrame(targetFrame, display: true)
+        }
     }
 
     private func updateMenuPanelContentFrame(size: NSSize) {
@@ -536,7 +580,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         menuPanel?.contentView?.frame = frame
     }
 
-    private func currentMenuPanelHeight(maxScreenHeight: CGFloat) -> CGFloat {
+    private func currentMenuPanelHeight(screenVisibleHeight: CGFloat) -> CGFloat {
         // Measure the natural height of the unscrolled menu content. The panel
         // displays this wrapped in a ScrollView, so when the content is taller
         // than the cap (or the screen) the panel scrolls instead of clipping.
@@ -544,8 +588,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let fitting = measuring.sizeThatFits(
             in: NSSize(width: Self.menuPanelWidth, height: CGFloat.greatestFiniteMagnitude)
         )
-        let desired = max(280, min(ceil(fitting.height), Self.maxMenuPanelHeight))
-        return min(desired, maxScreenHeight)
+        return MenuBarDeviceListPolicy.default.clampedPanelHeight(
+            contentHeight: fitting.height,
+            screenVisibleHeight: screenVisibleHeight
+        )
     }
 
     @objc func hideMenuPanel() {
