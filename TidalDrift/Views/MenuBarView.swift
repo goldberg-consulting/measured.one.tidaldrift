@@ -42,6 +42,10 @@ struct MenuBarView: View {
 
             Divider().padding(.vertical, 6)
 
+            KeepAwakeMenuBox()
+
+            Divider().padding(.vertical, 6)
+
             actionsSection
         }
         .padding(12)
@@ -1077,5 +1081,80 @@ private struct MetalNetworkStatus: View {
             }
         }
         .help("\(lan.title) · \(lan.network.mac)")
+    }
+}
+
+private struct KeepAwakeMenuBox: View {
+    @ObservedObject private var keepAwake = KeepAwakeService.shared
+
+    private var statusSubtitle: String {
+        if !keepAwake.isEnabled {
+            return "Prevent idle sleep while TidalDrift runs"
+        }
+        return keepAwake.preventDisplaySleep
+            ? "Staying awake · Display awake"
+            : "Staying awake · Display may sleep"
+    }
+
+    private var tooltipText: String {
+        keepAwake.preventDisplaySleep
+            ? "Prevent idle system and display sleep while TidalDrift is running (configure in Settings → General)"
+            : "Prevent idle system sleep so this Mac stays reachable for remote connections (display may still sleep)"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { keepAwake.isEnabled },
+                set: { keepAwake.setEnabled($0) }
+            )) {
+                HStack(spacing: 6) {
+                    Image(systemName: keepAwake.isEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
+                        .font(.system(size: 11))
+                        .foregroundColor(keepAwake.isEnabled ? .orange : .secondary)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Keep Mac Awake")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.primary)
+                        Text(statusSubtitle)
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .toggleStyle(.checkbox)
+            .accessibilityLabel("Keep Mac Awake")
+            .accessibilityValue(keepAwake.isEnabled ? "On" : "Off")
+            .accessibilityHint(tooltipText)
+
+            Spacer(minLength: 4)
+
+            if keepAwake.isEnabled {
+                Text("Active")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule().fill(Color.orange.opacity(0.14))
+                    )
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(keepAwake.isEnabled ? Color.orange.opacity(0.08) : Color.secondary.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(
+                    keepAwake.isEnabled ? Color.orange.opacity(0.28) : Color.clear,
+                    lineWidth: 1
+                )
+        )
+        .help(tooltipText)
     }
 }
