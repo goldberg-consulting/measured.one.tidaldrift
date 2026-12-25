@@ -4,7 +4,19 @@ import ScreenCaptureKit
 /// Failure state for one viewer. Starting a stream successfully does not
 /// clear recent failures: WindowServer may immediately stop the new stream.
 struct CaptureFailurePolicy {
-    private(set) var isPaused = false
+    enum PauseReason: Equatable {
+        case userStop
+        case failureBudget
+        case displayUnavailable
+    }
+
+    private(set) var pauseReason: PauseReason?
+    var isPaused: Bool { pauseReason != nil }
+    /// Set when macOS stops capture for a recoverable system event (lid close,
+    /// display sleep, `SCStreamError.Code.systemStoppedStream`). Unlike a user
+    /// stop (`isPaused`), this does not terminate the viewer's session and
+    /// clears automatically once a display wakes.
+    private(set) var isSystemInterrupted = false
     private var recentFailures: [TimeInterval] = []
     private var retryAfter: TimeInterval = 0
 
@@ -15,11 +27,11 @@ struct CaptureFailurePolicy {
     private var displayDelay: TimeInterval = 1
 
     func canStart(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        !isPaused && now >= retryAfter && now >= displayRetryAfter
+        !isPaused && !isSystemInterrupted && now >= retryAfter && now >= displayRetryAfter
     }
 
     /// A successful start ends only the display wait. Keep real failures
-    /// and any user or system stop recorded while startup was in flight.
+    /// and any explicit user stop recorded while startup was in flight.
     mutating func displayBecameAvailable() {
         displayDeadline = nil
         displayRetryAfter = 0
@@ -32,27 +44,74 @@ struct CaptureFailurePolicy {
         retryAfter = 0
     }
 
+    /// Explicit user-initiated stop or permission denial. Permanent for the
+    /// current viewer until they disconnect and reconnect.
     static func isStopRequest(_ error: Error) -> Bool {
         let failure = error as NSError
         guard failure.domain == SCStreamError.errorDomain else { return false }
-        if [SCStreamError.Code.userStopped, .userDeclined].contains(where: { $0.rawValue == failure.code }) { return true }
-        if #available(macOS 15, *), failure.code == SCStreamError.Code.systemStoppedStream.rawValue { return true }
+        return [SCStreamError.Code.userStopped, .userDeclined].contains { $0.rawValue == failure.code }
+    }
+
+    /// Recoverable WindowServer / display-sleep interruption (macOS 15+
+    /// `systemStoppedStream`). Should suspend capture without latching a
+    /// permanent user-stop pause.
+    static func isSystemInterruption(_ error: Error) -> Bool {
+        let failure = error as NSError
+        guard failure.domain == SCStreamError.errorDomain else { return false }
+        if #available(macOS 15, *), failure.code == SCStreamError.Code.systemStoppedStream.rawValue {
+            return true
+        }
         return false
+    }
+
+    /// Proactively suspend capture when displays go to sleep so lid-close
+    /// transitions do not consume the transient failure budget.
+    mutating func recordDisplaySleep() {
+        guard !isPaused else { return }
+        isSystemInterrupted = true
+    }
+
+    /// Clear a recoverable display-sleep interruption or `noDisplayAvailable`
+    /// wait when a usable display wakes. Never overrides an explicit user stop
+    /// or exhausted failure budget.
+    @discardableResult
+    mutating func resumeFromSystemInterruption() -> Bool {
+        switch pauseReason {
+        case .userStop, .failureBudget:
+            return false
+        case .displayUnavailable:
+            pauseReason = nil
+            isSystemInterrupted = false
+            displayBecameAvailable()
+            retryAfter = 0
+            return true
+        case nil:
+            guard isSystemInterrupted else { return false }
+            isSystemInterrupted = false
+            displayBecameAvailable()
+            retryAfter = 0
+            return true
+        }
     }
 
     mutating func record(_ error: Error, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard !isPaused else { return }
         if Self.isStopRequest(error) {
-            isPaused = true
+            pauseReason = .userStop
+            isSystemInterrupted = false
+            return
+        }
+        if Self.isSystemInterruption(error) {
+            isSystemInterrupted = true
             return
         }
         if let failure = error as? LocalCastError, case .noDisplayAvailable = failure {
             let deadline = displayDeadline ?? (now + 45)
             displayDeadline = deadline
             // Allow one last probe at the deadline. A failed probe pauses
-            // this viewer even if its heartbeats continue indefinitely.
+            // this viewer until a display wakes or the viewer disconnects.
             if now >= deadline {
-                isPaused = true
+                pauseReason = .displayUnavailable
             } else {
                 displayRetryAfter = min(now + displayDelay, deadline)
                 displayDelay = min(displayDelay * 2, 4)
@@ -61,7 +120,9 @@ struct CaptureFailurePolicy {
         }
         recentFailures.removeAll { now - $0 >= 60 }
         recentFailures.append(now)
-        isPaused = recentFailures.count >= 5
+        if recentFailures.count >= 5 {
+            pauseReason = .failureBudget
+        }
         retryAfter = now + 0.8
     }
 }

@@ -2,16 +2,36 @@ import Foundation
 import CoreGraphics
 import OSLog
 
-/// A sleeping or mirrored display can be online even when ScreenCaptureKit
-/// has no drawable display. Only two matching, successful inventories allow
-/// an opted-in host to attach a new WindowServer display.
+/// A clamshelled MacBook panel can linger in `CGGetOnlineDisplayList` or
+/// `SCShareableContent.displays` as an inactive/asleep display while offering
+/// zero usable (active & awake) displays. Require two matching, successful
+/// inventories reporting zero usable displays before attaching a virtual display.
 struct HeadlessDisplayPolicy {
     static let preferenceKey = "localCastAllowHeadlessDisplay"
 
-    struct Inventory {
-        let shareableCount: Int
-        let onlineCount: UInt32?
-        var isHeadless: Bool { shareableCount == 0 && onlineCount == 0 }
+    struct Inventory: Equatable {
+        /// Active, awake displays visible to ScreenCaptureKit.
+        let usableShareableCount: Int
+        /// Active, awake online Quartz displays, or `nil` if CoreGraphics failed.
+        let usableOnlineCount: UInt32?
+        /// Total displays reported by ScreenCaptureKit (including asleep/inactive).
+        let totalShareableCount: Int
+        /// Total online Quartz displays (including asleep/inactive), or `nil` if query failed.
+        let totalOnlineCount: UInt32?
+
+        var isHeadless: Bool { usableShareableCount == 0 && usableOnlineCount == 0 }
+
+        init(
+            usableShareableCount: Int,
+            usableOnlineCount: UInt32?,
+            totalShareableCount: Int? = nil,
+            totalOnlineCount: UInt32? = nil
+        ) {
+            self.usableShareableCount = usableShareableCount
+            self.usableOnlineCount = usableOnlineCount
+            self.totalShareableCount = totalShareableCount ?? usableShareableCount
+            self.totalOnlineCount = totalOnlineCount ?? usableOnlineCount
+        }
     }
 
     private(set) var attempted = false
@@ -259,6 +279,14 @@ final class VirtualDisplayController {
         activeSpec = appliedSpec
         logger.info("🖥️ Virtual display created: ID \(id) (\(appliedSpec.pixelsWide)x\(appliedSpec.pixelsHigh)@\(Int(appliedSpec.refreshRate))Hz, hiDPI=\(appliedSpec.hiDPI))")
         return id
+    }
+
+    /// Re-arm headless virtual display creation after a display reconfiguration
+    /// or wake cycle when no virtual display is currently attached.
+    func resetHeadlessPolicy() {
+        lock.lock(); defer { lock.unlock() }
+        guard display == nil else { return }
+        policy = HeadlessDisplayPolicy()
     }
 
     /// Release the display; WindowServer tears it down when the last

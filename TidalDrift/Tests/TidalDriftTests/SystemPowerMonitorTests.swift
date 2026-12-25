@@ -56,4 +56,26 @@ final class SystemPowerMonitorTests: XCTestCase {
         XCTAssertTrue(detector.shouldRecover(at: sample(100, 80), notified: true))
         XCTAssertFalse(detector.shouldRecover(at: sample(105, 85)))
     }
+
+    func test_noteSleepRearmsRecoveryAcrossMultipleShortSleepCycles() {
+        var detector = SystemResumeDetector()
+        detector.resetBaseline(at: sample(100, 100))
+
+        detector.noteSleep(at: sample(110, 110))
+        XCTAssertTrue(detector.shouldRecover(at: sample(110.4, 110.1), notified: true))
+        XCTAssertFalse(detector.shouldRecover(at: sample(111, 110.7), notified: true))
+
+        detector.noteSleep(at: sample(120, 119.7))
+        XCTAssertTrue(detector.shouldRecover(at: sample(120.5, 120.0), notified: true))
+    }
+
+    func test_noteRecoveryFailedAllowsSubsequentFullWakeToRetry() {
+        var detector = SystemResumeDetector()
+        detector.resetBaseline(at: sample(100, 100))
+
+        XCTAssertTrue(detector.shouldRecover(at: sample(122, 105)))
+        detector.noteRecoveryFailed()
+        XCTAssertTrue(detector.shouldRecover(at: sample(124, 107), notified: true))
+        XCTAssertFalse(detector.shouldRecover(at: sample(125, 108), notified: true))
+    }
 }

@@ -43,9 +43,13 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     /// Software display for lid-closed / headless hosting. Created on demand
     /// by `startFullDisplayCapture` when no physical display is capturable;
-    /// torn down when the session stops or the viewer goes idle.
+    /// torn down when the session stops, the viewer goes idle, or a physical
+    /// display wakes.
     let virtualDisplay = VirtualDisplayController()
-    let allowHeadlessDisplay = UserDefaults.standard.bool(forKey: HeadlessDisplayPolicy.preferenceKey)
+    var headlessDisplayPreference: () -> Bool = {
+        UserDefaults.standard.bool(forKey: HeadlessDisplayPolicy.preferenceKey)
+    }
+    var allowHeadlessDisplay: Bool { headlessDisplayPreference() }
 
     private var storedConfiguration: LocalCastConfiguration
     var configuration: LocalCastConfiguration {
@@ -97,7 +101,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     private var videoFpsLimit = Int.max
     private var videoSize: (width: Int, height: Int)?
     private var codecFpsCap: Int { sessionStateLock.withLock { videoFpsLimit } }
-    private let refiner = SettledPictureRefiner()
+    let refiner = SettledPictureRefiner()
 
     func storeViewerDisplayProfileIfAuthenticated(_ profile: ViewerDisplayProfile) -> Bool {
         sessionStateLock.withLock {
@@ -332,9 +336,10 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     private var captureGeneration: UInt64 = 0
     private let captureStateLock = NSLock()
 
-    private var captureFailurePolicy = CaptureFailurePolicy() // guarded by captureStateLock
-    private var captureViewerEpoch: UInt64 = 0 // guarded by captureStateLock
+    var captureFailurePolicy = CaptureFailurePolicy() // guarded by captureStateLock
+    var captureViewerEpoch: UInt64 = 0 // guarded by captureStateLock
     var isCapturePaused: Bool { withCaptureState { captureFailurePolicy.isPaused } }
+    var isCaptureSystemInterrupted: Bool { withCaptureState { captureFailurePolicy.isSystemInterrupted } }
 
     /// Last time a frame was handed to the encoder. Only touched on the
     /// capture queue. Drives the idle media heartbeat (one frame per second on
@@ -376,68 +381,16 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     static let userActivityMinInterval: TimeInterval = 30
     static let userActivityRetryInterval: TimeInterval = 1
 
-    // MARK: - Display reconfiguration
+    // MARK: - Display reconfiguration & sleep/wake lifecycle
     //
-    // Apple Screen Sharing (and display sleep/wake, resolution changes, monitor
-    // plug/unplug) changes the display mode under a live SCStream. SCStream
-    // sometimes dies (handled reactively in didFailWithError), but it can also
-    // keep delivering frames scaled for the *old* mode: the viewer freezes or
-    // shows a stretched image, and normalized input coordinates map through a
-    // stale aspect ratio so the cursor lands off-target. Observing the screen
-    // parameter change lets the host proactively rebuild capture at the new
-    // resolution and refresh the input bounds instead of waiting for a failure
-    // that may never come.
-    private var displayChangeObserver: NSObjectProtocol?
-    private var displayChangeRestartWorkItem: DispatchWorkItem?
-    private let displayChangeQueue = DispatchQueue(label: "com.tidaldrift.localcast.displaychange")
-    private static let displayChangeDebounce: TimeInterval = 1.0
-
-    private func observeDisplayChanges() {
-        displayChangeObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.scheduleDisplayChangeRestart()
-        }
-    }
-
-    /// Debounced: Screen Sharing connect/disconnect fires several parameter
-    /// changes in quick succession (mode switch, color profile, safe-area), so
-    /// coalesce them into a single capture rebuild once the display settles.
-    private func scheduleDisplayChangeRestart() {
-        displayChangeQueue.async { [weak self] in
-            guard let self else { return }
-            self.displayChangeRestartWorkItem?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isRunning else { return }
-                guard self.hasActiveClient else { return }
-                // Attaching our own viewer-matched virtual display fires
-                // didChangeScreenParametersNotification; skip the redundant rebuild.
-                if ProcessInfo.processInfo.systemUptime - self.lastVirtualDisplayAttachUptime < 2.5 {
-                    return
-                }
-                if self.withCaptureState({ self.captureActive }) {
-                    self.logger.info("🖥️ Display parameters changed — rebuilding capture at the new mode")
-                    Task { [weak self] in
-                        guard let self else { return }
-                        await self.retarget(to: self.captureTarget)
-                    }
-                } else if self.authState == .authenticated {
-                    // A display just appeared while a viewer was waiting with
-                    // no capture (lid-closed host that reached full wake, or
-                    // an external/virtual display coming online). Start
-                    // capture now instead of waiting for the client's next
-                    // stall nudge.
-                    self.logger.info("🖥️ Display appeared with a waiting viewer — starting capture")
-                    self.beginCaptureForClient()
-                    self.encoder.forceKeyFrame()
-                }
-            }
-            self.displayChangeRestartWorkItem = work
-            self.displayChangeQueue.asyncAfter(deadline: .now() + Self.displayChangeDebounce, execute: work)
-        }
-    }
+    // Implementations live in HostSession+DisplayLifecycle.swift.
+    var displayChangeObserver: NSObjectProtocol?
+    var screensDidSleepObserver: NSObjectProtocol?
+    var screensDidWakeObserver: NSObjectProtocol?
+    var displayReconfigurationToken: UUID?
+    var displayChangeRestartWorkItem: DispatchWorkItem?
+    let displayChangeQueue = DispatchQueue(label: "com.tidaldrift.localcast.displaychange")
+    static let displayChangeDebounce: TimeInterval = 1.0
 
     // MARK: - Streamed window geometry
     //
@@ -698,9 +651,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     }
 
     deinit {
-        if let observer = displayChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        removeDisplayObservers()
         if let observer = thermalObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -722,6 +673,14 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         captureManager.captureCursor = configuration.captureCursor
         captureManager.regionAwareCapture = configuration.regionAware
         encoder.delegate = self
+        encoder.onFatalSessionError = { [weak self] status in
+            guard let self, self.isRunning, self.hasActiveClient,
+                  let stream = self.captureManager.currentOutputStream else { return }
+            self.recoverCapture(
+                after: LocalCastError.connectionFailed("Hardware video encoder session invalidated (\(status))."),
+                from: stream
+            )
+        }
         transport.delegate = self
         transport.onListenerFailed = { [weak self] in
             guard let self, self.isRunning else { return }
@@ -802,7 +761,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     /// Serialize expiry with incoming heartbeats and authentication. A stuck
     /// encoder, sleeping display or failed capture must not stall this check.
-    private var clientIdleTimer: DispatchSourceTimer?
+    var clientIdleTimer: DispatchSourceTimer?
 
     private func startClientIdleTimer() {
         clientIdleTimer?.cancel()
@@ -1066,7 +1025,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         sessionStateLock.unlock()
     }
 
-    func stop() async {
+    static let stopCaptureTeardownTimeout: TimeInterval = 4.0
+
+    func stop(captureTeardownTimeout: TimeInterval = HostSession.stopCaptureTeardownTimeout) async {
         guard isRunning else { return }
         isRunning = false
         cancelDimensionUpdate()
@@ -1085,11 +1046,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         // capture stop never leaves a dead session silently swallowing packets.
         await transport.stopListeningAndWait()
 
-        await captureTransitions.run { [weak self] in
+        let teardownCompleted = await captureTransitions.run(timeout: captureTeardownTimeout) { [weak self] in
             await self?.captureManager.stopCapture()
             self?.virtualDisplay.destroy()
         }
-        encoder.invalidate()
+        if teardownCompleted {
+            encoder.invalidate()
+        } else {
+            logger.warning("Timed out waiting for capture teardown during HostSession.stop() — proceeding without blocking")
+            virtualDisplay.destroy()
+            _ = await ScreenCaptureManager.runWithTimeout(1.0) { [encoder] in
+                encoder.invalidate()
+            }
+        }
         inputInjector.captureBounds = nil
         isRunning = false
         logger.info("Host session stopped")
@@ -1312,6 +1281,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         recoverCapture(after: error, from: stream, alreadyStopped: true)
     }
 
+    private func logCaptureRecovery(error: Error, systemInterrupted: Bool, unansweredRefresh: UInt64?) {
+        let failure = error as NSError
+        if unansweredRefresh != nil {
+            logger.warning("Restarting capture for unanswered refresh. \(self.pictureHealth.reason(), privacy: .public)")
+        } else if systemInterrupted {
+            logger.info("ScreenCaptureKit suspended capture for system/display event (code \(failure.code, privacy: .public)) — awaiting display wake")
+        } else if failure.domain == SCStreamError.errorDomain {
+            logger.error("ScreenCaptureKit stopped capture (code \(failure.code, privacy: .public))")
+        } else {
+            logger.error("Capture failed: \(error.localizedDescription)")
+        }
+    }
+
     /// Keep the failed capture's slot claimed until teardown has finished. A
     /// heartbeat can otherwise start a replacement while this callback waits
     /// to run, and the delayed stop then shuts down the working stream.
@@ -1320,12 +1302,14 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                         unansweredRefresh: UInt64? = nil) -> Task<Void, Never>? {
         guard isRunning, hasActiveClient else { return nil }
         let stopRequested = CaptureFailurePolicy.isStopRequest(error)
+        let systemInterrupted = CaptureFailurePolicy.isSystemInterruption(error)
+        let immediateStop = stopRequested || systemInterrupted
         guard let claim = withCaptureState({ () -> (generation: UInt64, viewer: UInt64)? in
             // While the old stop is queued its SCStream can still be current,
             // even though the next viewer has already claimed capture.
             guard captureActive, !captureFailurePolicy.isPaused,
                   sessionStateLock.withLock({ pendingCaptureStops == 0 }) else { return nil }
-            if stopRequested {
+            if immediateStop {
                 // Observe a live stream's stop immediately, before a queued
                 // display change can replace it. A retired stream has no say.
                 guard captureManager.isCurrentOutputStream(stream) else { return nil }
@@ -1336,27 +1320,21 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         return captureTransitions.enqueue { [weak self] in
             guard let self, self.isRunning, self.hasActiveClient,
                   self.withCaptureState({ self.captureViewerEpoch == claim.viewer
-                      && (stopRequested || (!self.captureFailurePolicy.isPaused && self.captureGeneration == claim.generation)) })
+                      && (immediateStop || (!self.captureFailurePolicy.isPaused && self.captureGeneration == claim.generation)) })
                   else { return }
             let current = self.captureManager.isCurrentOutputStream(stream)
-            guard stopRequested || current else { return }
+            guard immediateStop || current else { return }
             if let token = unansweredRefresh, !self.pictureHealth.stillOverdue(token) { return }
-            let failure = error as NSError
-            if unansweredRefresh != nil {
-                self.logger.warning("Restarting capture for unanswered refresh. \(self.pictureHealth.reason(), privacy: .public)")
-            } else if failure.domain == SCStreamError.errorDomain {
-                self.logger.error("ScreenCaptureKit stopped capture (code \(failure.code, privacy: .public))")
-            } else {
-                self.logger.error("Capture failed: \(error.localizedDescription)")
-            }
+            self.logCaptureRecovery(error: error, systemInterrupted: systemInterrupted, unansweredRefresh: unansweredRefresh)
             let silent = unansweredRefresh != nil && self.pictureHealth.silentAfterPicture
-            guard let paused = self.withCaptureState({ () -> Bool? in
+            guard let outcome = self.withCaptureState({ () -> (paused: Bool, interrupted: Bool)? in
                 guard self.captureViewerEpoch == claim.viewer,
-                      stopRequested || self.captureGeneration == claim.generation else { return nil }
+                      immediateStop || self.captureGeneration == claim.generation else { return nil }
                 if !silent { self.captureFailurePolicy.record(error) }
-                return self.captureFailurePolicy.isPaused
+                return (self.captureFailurePolicy.isPaused, self.captureFailurePolicy.isSystemInterrupted)
             }) else { return }
-            if !paused && !silent { _ = self.restorePreviousCaptureSettings(after: error) }
+            let shouldRetry = !outcome.paused && !outcome.interrupted
+            if shouldRetry && !silent { _ = self.restorePreviousCaptureSettings(after: error) }
             self.stopWindowTracking()
             if unansweredRefresh != nil { self.inputInjector.releaseHeldInput() }
             if alreadyStopped, current {
@@ -1364,22 +1342,24 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             } else {
                 await self.captureManager.stopCapture()
             }
-            if unansweredRefresh != nil {
+            if unansweredRefresh != nil || outcome.interrupted {
                 self.encoder.invalidate()
                 self.transport.resetMediaPacing()
             }
-            if !paused && !silent { try? await Task.sleep(nanoseconds: 800_000_000) }
+            if outcome.interrupted { self.endStreamActivity() }
+            if shouldRetry && !silent { try? await Task.sleep(nanoseconds: 800_000_000) }
             let released = self.withCaptureState {
                 guard self.captureViewerEpoch == claim.viewer,
-                      stopRequested || self.captureGeneration == claim.generation else { return false }
+                      immediateStop || self.captureGeneration == claim.generation else { return false }
                 self.captureActive = false
                 return true
             }
             guard released, self.isRunning, self.hasActiveClient else { return }
-            if paused {
+            if outcome.paused {
                 self.reportCapturePaused()
                 return
             }
+            if outcome.interrupted { return }
             self.beginCaptureForClient()
             self.encoder.forceKeyFrame()
         }

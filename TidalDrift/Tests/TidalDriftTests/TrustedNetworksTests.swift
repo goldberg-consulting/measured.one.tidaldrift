@@ -192,4 +192,103 @@ final class TrustedNetworksTests: XCTestCase {
         let route = try XCTUnwrap(state.select([home]))
         XCTAssertEqual(route.listenerSources, ["192.168.55.8"])
     }
+
+    @MainActor
+    func testTransientOfflineSuspendsAndRestoresWhenSameTrustedRouteReturns() throws {
+        let suite = "trust-offline-restore-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var changes: [TrustedNetworks.TrustChange] = []
+        let manager = TrustedNetworks(
+            defaults: defaults,
+            monitorChanges: false,
+            updateGlobalTrust: false,
+            onTrustChange: { changes.append($0) }
+        )
+        manager.save(home)
+
+        let homeInventory = NetworkInventory(home: [
+            MetalRoute(network: home, source: "192.168.1.20", interface: "en0")
+        ])
+        XCTAssertEqual(manager.apply(inventory: homeInventory), .unchanged)
+        XCTAssertNotNil(manager.active)
+        XCTAssertNil(manager.suspendedRoute)
+
+        // Lid close / early wake: no LAN gateway (even if a VPN utun exists).
+        let offline = NetworkInventory(home: [], tunnels: ["utun4": "100.64.0.1"])
+        XCTAssertTrue(offline.isOffline)
+        XCTAssertEqual(manager.apply(inventory: offline), .temporarilyOffline)
+        XCTAssertNil(manager.active)
+        XCTAssertEqual(manager.suspendedRoute?.network, home)
+
+        // Repeated offline polls stay quiet while Wi-Fi reassociates.
+        XCTAssertEqual(manager.apply(inventory: NetworkInventory()), .unchanged)
+
+        // Trusted LAN returns (even with a new DHCP IP on the same gateway MAC).
+        let restoredInventory = NetworkInventory(home: [
+            MetalRoute(network: home, source: "192.168.1.44", interface: "en0")
+        ])
+        XCTAssertEqual(manager.apply(inventory: restoredInventory), .trustedRestored)
+        XCTAssertEqual(manager.active?.source, "192.168.1.44")
+        XCTAssertNil(manager.suspendedRoute)
+        XCTAssertEqual(changes, [.temporarilyOffline, .trustedRestored])
+    }
+
+    @MainActor
+    func testUntrustedNetworkRevokesTrustImmediatelyAndAfterOffline() throws {
+        let suite = "trust-untrusted-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var changes: [TrustedNetworks.TrustChange] = []
+        let manager = TrustedNetworks(
+            defaults: defaults,
+            monitorChanges: false,
+            updateGlobalTrust: false,
+            onTrustChange: { changes.append($0) }
+        )
+        manager.save(home)
+
+        let hotel = TrustedNetwork(gateway: "192.168.1.1", mac: "02:aa:bb:cc:dd:ee", mask: "255.255.255.0")
+        let homeInventory = NetworkInventory(home: [MetalRoute(network: home, source: "192.168.1.20", interface: "en0")])
+        let hotelInventory = NetworkInventory(home: [MetalRoute(network: hotel, source: "192.168.1.88", interface: "en0")])
+
+        // Direct switch to an untrusted gateway revokes immediately.
+        manager.apply(inventory: homeInventory)
+        XCTAssertFalse(hotelInventory.isOffline)
+        XCTAssertEqual(manager.apply(inventory: hotelInventory), .trustRevoked)
+        XCTAssertNil(manager.active)
+        XCTAssertNil(manager.suspendedRoute)
+
+        // Sleep on home -> wake on untrusted hotel revokes pending restore.
+        manager.apply(inventory: homeInventory)
+        XCTAssertEqual(manager.apply(inventory: NetworkInventory()), .temporarilyOffline)
+        XCTAssertNotNil(manager.suspendedRoute)
+        XCTAssertEqual(manager.apply(inventory: hotelInventory), .trustRevoked)
+        XCTAssertNil(manager.suspendedRoute)
+        XCTAssertEqual(changes, [.trustRevoked, .temporarilyOffline, .trustRevoked])
+    }
+
+    @MainActor
+    func testExplicitForgetWhileOfflineRevokesPendingRestore() throws {
+        let suite = "trust-forget-offline-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var changes: [TrustedNetworks.TrustChange] = []
+        let manager = TrustedNetworks(
+            defaults: defaults,
+            monitorChanges: false,
+            updateGlobalTrust: false,
+            onTrustChange: { changes.append($0) }
+        )
+        manager.save(home)
+        manager.apply(inventory: NetworkInventory(home: [MetalRoute(network: home, source: "192.168.1.20", interface: "en0")]))
+        XCTAssertEqual(manager.apply(inventory: NetworkInventory()), .temporarilyOffline)
+
+        manager.save(home, remove: true)
+        XCTAssertNil(manager.suspendedRoute)
+        XCTAssertEqual(changes, [.temporarilyOffline, .trustRevoked])
+    }
 }

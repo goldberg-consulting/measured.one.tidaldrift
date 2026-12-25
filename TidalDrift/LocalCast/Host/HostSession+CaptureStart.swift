@@ -96,10 +96,58 @@ extension HostSession {
         }
     }
 
-    private static func displayInventory(_ content: SCShareableContent) -> HeadlessDisplayPolicy.Inventory {
+    static func displayInventory(_ content: SCShareableContent) -> HeadlessDisplayPolicy.Inventory {
+        let usableShareable = usableDisplays(in: content).count
         var count: UInt32 = 0
-        let status = CGGetOnlineDisplayList(0, nil, &count)
-        return .init(shareableCount: content.displays.count, onlineCount: status == .success ? count : nil)
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else {
+            return .init(
+                usableShareableCount: usableShareable,
+                usableOnlineCount: nil,
+                totalShareableCount: content.displays.count,
+                totalOnlineCount: nil
+            )
+        }
+        guard count > 0 else {
+            return .init(
+                usableShareableCount: usableShareable,
+                usableOnlineCount: 0,
+                totalShareableCount: content.displays.count,
+                totalOnlineCount: 0
+            )
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        var actual: UInt32 = 0
+        guard CGGetOnlineDisplayList(count, &displays, &actual) == .success else {
+            return .init(
+                usableShareableCount: usableShareable,
+                usableOnlineCount: nil,
+                totalShareableCount: content.displays.count,
+                totalOnlineCount: nil
+            )
+        }
+        let usableOnline = displays.prefix(Int(actual)).reduce(UInt32(0)) { total, id in
+            let usable = CGDisplayIsActive(id) != 0 && CGDisplayIsAsleep(id) == 0
+            return total + (usable ? 1 : 0)
+        }
+        return .init(
+            usableShareableCount: usableShareable,
+            usableOnlineCount: usableOnline,
+            totalShareableCount: content.displays.count,
+            totalOnlineCount: actual
+        )
+    }
+
+    /// True when at least one active, awake Quartz display other than
+    /// `virtualDisplayID` is currently online.
+    static func hasUsablePhysicalDisplay(excluding virtualDisplayID: CGDirectDisplayID?) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        var actual: UInt32 = 0
+        guard CGGetOnlineDisplayList(count, &displays, &actual) == .success else { return false }
+        return displays.prefix(Int(actual)).contains { id in
+            id != virtualDisplayID && CGDisplayIsActive(id) != 0 && CGDisplayIsAsleep(id) == 0
+        }
     }
 
     /// Update the input injector with the current capture bounds
@@ -124,7 +172,7 @@ extension HostSession {
         // displays" even when another display (external, or a virtual one)
         // was capturable. Prefer the main display when present, otherwise
         // capture the first usable one.
-        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        var content = try await ScreenCaptureManager.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: true)
         var usable = Self.usableDisplays(in: content)
         let viewerSpec = viewerDisplayProfile.map(VirtualDisplaySpec.init(profile:)) ?? .default
         var preferredDisplayID: CGDirectDisplayID?
@@ -139,18 +187,19 @@ extension HostSession {
                 if result.newlyCreated {
                     lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
                     try await Task.sleep(for: .milliseconds(700))
-                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    content = try await ScreenCaptureManager.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: true)
                     usable = Self.usableDisplays(in: content)
                 }
             }
         } else if !usable.isEmpty, let existingVirtual = virtualDisplay.displayID,
                   usable.contains(where: { $0.displayID != existingVirtual }) {
-            // Viewer-matching was turned off while a physical display is present;
-            // release the temporary virtual display and return to the physical one.
+            // A physical display is active and awake (or viewer-matching was
+            // turned off); release the temporary virtual display and return to
+            // the physical one.
             lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
             virtualDisplay.destroy()
             try await Task.sleep(for: .milliseconds(350))
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            content = try await ScreenCaptureManager.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: true)
             usable = Self.usableDisplays(in: content).filter { $0.displayID != existingVirtual }
         }
 
@@ -159,17 +208,18 @@ extension HostSession {
             if before.isHeadless {
                 // Let a wake or a Screen Sharing display-mode switch settle.
                 try await Task.sleep(for: .milliseconds(700))
-                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                content = try await ScreenCaptureManager.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: true)
                 guard isRunning, hasActiveClient, authState == .authenticated else { throw CancellationError() }
                 if let created = virtualDisplay.createIfHeadless(enabled: allowHeadlessDisplay, before: before,
                                                                  after: Self.displayInventory(content),
                                                                  spec: viewerSpec) {
                     preferredDisplayID = created
                     lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
-                    // Keep the display until this viewer leaves, even when
-                    // WindowServer registration takes longer than this probe.
+                    // Keep the display until this viewer leaves or a physical
+                    // display wakes, even when WindowServer registration takes
+                    // longer than this probe.
                     try await Task.sleep(for: .milliseconds(700))
-                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    content = try await ScreenCaptureManager.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: true)
                 }
                 usable = Self.usableDisplays(in: content)
             }

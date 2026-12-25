@@ -11,7 +11,7 @@ extension HostSession {
     /// on-screen window. Shared by the client-driven app list and the host-side
     /// share picker in the menu bar. Requires Screen Recording permission.
     static func enumerateShareableApps() async throws -> [RemoteAppInfo] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let content = try await ScreenCaptureManager.fetchShareableContent(excludingDesktopWindows: false, onScreenWindowsOnly: false)
 
         // System/background bundle ID prefixes to exclude
         let excludedBundlePrefixes = [

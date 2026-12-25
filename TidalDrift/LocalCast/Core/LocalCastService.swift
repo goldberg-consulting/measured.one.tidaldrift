@@ -55,6 +55,33 @@ struct LocalCastConnection: Identifiable {
     var clientName: String { device.name }
 }
 
+/// Bounded exponential backoff schedule for restarting LocalCast hosting after
+/// system wake or transient network loss while Wi-Fi, DHCP, and ARP settle.
+struct WakeRestartRetryPolicy: Equatable {
+    let initialDelay: TimeInterval
+    let maxDelay: TimeInterval
+    let maxElapsed: TimeInterval
+    let maxAttempts: Int
+
+    static let `default` = WakeRestartRetryPolicy(
+        initialDelay: 1.0,
+        maxDelay: 8.0,
+        maxElapsed: 30.0,
+        maxAttempts: 8
+    )
+
+    /// Returns the delay before the next attempt after a failed attempt
+    /// (1-indexed), or `nil` when the retry budget is exhausted.
+    func nextDelay(afterAttempt attempt: Int, elapsed: TimeInterval) -> TimeInterval? {
+        guard attempt >= 1, attempt < maxAttempts else { return nil }
+        let remaining = maxElapsed - elapsed
+        guard remaining > 0 else { return nil }
+        let exponential = initialDelay * pow(2.0, Double(attempt - 1))
+        let capped = min(exponential, maxDelay)
+        return min(capped, remaining)
+    }
+}
+
 @MainActor
 class LocalCastService: ObservableObject {
     static let shared = LocalCastService()
@@ -128,11 +155,22 @@ class LocalCastService: ObservableObject {
     /// mis-deliver datagrams).
     private var stopTask: Task<Void, Never>?
     
+    private struct PendingHostingRecovery {
+        let target: HostCaptureTarget
+        let shareTargetName: String
+    }
+
+    private var pendingRecovery: PendingHostingRecovery?
+    private var wakeRecoveryTask: Task<Void, Never>?
+    private var wakeRecoveryGeneration: UInt64 = 0
+    var isRecoveringHosting: Bool { pendingRecovery != nil || wakeRecoveryTask != nil }
+
     /// Strong references to active viewer window controllers so they (and their
     /// input-capture event monitors) survive for the lifetime of the window.
     private var activeViewerControllers: [LocalCastViewerWindowController] = []
     var hasMetalActivity: Bool {
-        isHosting || isStartingHosting || !activeViewerControllers.isEmpty || !openingViewers.isEmpty
+        isHosting || isStartingHosting || isRecoveringHosting
+            || !activeViewerControllers.isEmpty || !openingViewers.isEmpty
     }
 
     func trustChanged() {
@@ -142,11 +180,32 @@ class LocalCastService: ObservableObject {
         hostingError = "Metal stopped because the trusted network changed."
     }
 
+    /// Suspend active hosting while the Mac has no reachable LAN gateway
+    /// (typical during lid-close sleep/wake before Wi-Fi finishes DHCP/ARP),
+    /// preserving the intent to restore hosting once the trusted route returns.
+    func trustSuspendedOffline() {
+        guard isHosting || isStartingHosting || pendingRecovery != nil else { return }
+        if pendingRecovery == nil {
+            pendingRecovery = PendingHostingRecovery(target: currentHostTarget, shareTargetName: shareTargetName)
+        }
+        guard isHosting || hostSession != nil else { return }
+        logger.info("Trusted network temporarily offline — suspending LocalCast hosting until network returns")
+        tearDownHostingForRecovery(notifyDelegate: isHosting)
+    }
+
+    /// Automatically restore hosting that was suspended for sleep or transient
+    /// offline link loss once the trusted route returns.
+    func trustedNetworkRestored() {
+        guard pendingRecovery != nil, !isHosting else { return }
+        logger.info("Trusted network restored — resuming LocalCast hosting")
+        Task { await self.restartHostingAfterNetworkLoss() }
+    }
+
     /// Rebind listeners and refresh Bonjour when local interfaces change on the
     /// exact same trusted gateway (for example, Ethernet plugged/unplugged while
     /// Wi-Fi stays on the same trusted LAN).
     func trustedInterfacesChanged() {
-        guard isHosting else { return }
+        guard isHosting || pendingRecovery != nil else { return }
         logger.info("Trusted LAN interfaces changed — rebinding LocalCast listeners and advertisement")
         Task { await self.restartHostingAfterNetworkLoss() }
     }
@@ -197,12 +256,18 @@ class LocalCastService: ObservableObject {
     private var wakeGraceAssertion = IOPMAssertionID(0)
     private static let wakeGraceSeconds = 180.0
 
-    /// Restart hosting after full wake. The watchdog handles resumptions where
-    /// this notification is absent, including network-triggered DarkWake.
+    /// Handle pre-sleep teardown and post-wake recovery. The watchdog handles
+    /// resumptions where the full-wake notification is absent, including
+    /// network-triggered DarkWake.
     private func observeWake() {
+        powerMonitor.onSleep = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleSystemWillSleep()
+            }
+        }
         powerMonitor.onWake = { [weak self] in
             Task { @MainActor in
-                guard let self, self.isHosting,
+                guard let self, self.isHosting || self.pendingRecovery != nil,
                       self.resumeDetector.shouldRecover(notified: true) else { return }
                 self.logger.info("⏰ System fully awake — restarting LocalCast hosting and advertisement")
                 self.holdWakeGraceAssertion()
@@ -210,6 +275,26 @@ class LocalCastService: ObservableObject {
             }
         }
         powerMonitor.start()
+    }
+
+    private func handleSystemWillSleep() {
+        resumeDetector.noteSleep()
+        guard isHosting || isStartingHosting || isRecoveringHosting else { return }
+        if pendingRecovery == nil {
+            pendingRecovery = PendingHostingRecovery(target: currentHostTarget, shareTargetName: shareTargetName)
+        }
+        wakeRecoveryGeneration &+= 1
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+        releaseWakeGraceAssertion()
+        logger.info("🌙 System will sleep — tearing down LocalCast session cleanly before suspension")
+        let wasHosting = isHosting
+        hostSession?.prepareForSystemSleep()
+        tearDownHostingForRecovery(notifyDelegate: wasHosting)
+        // Keep the clock-delta watchdog armed across sleep so network-triggered
+        // DarkWake (which may omit kIOMessageSystemHasPoweredOn and keep
+        // Ethernet up) still detects elapsed suspension and restores hosting.
+        startAdvertisementMonitor()
     }
 
     private func releaseWakeGraceAssertion() {
@@ -296,8 +381,14 @@ class LocalCastService: ObservableObject {
         }
     }
 
-    private func startHosting(target: HostCaptureTarget) async throws {
+    private func startHosting(target: HostCaptureTarget, fromRecovery: Bool = false) async throws {
         guard !isHosting, !isStartingHosting else { return }
+        if !fromRecovery {
+            pendingRecovery = nil
+            wakeRecoveryGeneration &+= 1
+            wakeRecoveryTask?.cancel()
+            wakeRecoveryTask = nil
+        }
         isStartingHosting = true
         hostingGeneration &+= 1
         let generation = hostingGeneration
@@ -480,21 +571,7 @@ class LocalCastService: ObservableObject {
         scheduleStreamingSettingsApply()
     }
 
-    /// A dead listener needs a complete restart; ordinary settings edits do not.
-    private func restartHostingAfterNetworkLoss() async {
-        guard isHosting else { return }
-        // A listener-failure callback can beat the watchdog after sleep.
-        // Preserve the same bounded grace before resetting its clock baseline.
-        if resumeDetector.shouldRecover() { holdWakeGraceAssertion() }
-        let target = currentHostTarget
-        let name = shareTargetName
-        streamingTuning.saveToDefaults()
-
-        // Stop synchronously before re-binding the UDP listener. The public
-        // stopHosting() is intentionally fire-and-forget for UI responsiveness,
-        // but a settings restart immediately starts a new listener on the same
-        // port (5904). If the old listener is still closing, clients see a
-        // transient "host can't be reached".
+    private func tearDownHostingForRecovery(notifyDelegate: Bool) {
         let oldSession = hostSession
         let previousStop = stopTask
         pendingSettingsApply?.cancel()
@@ -507,24 +584,94 @@ class LocalCastService: ObservableObject {
         stopAdvertisement()
         hostSession = nil
         hostingGeneration &+= 1
-        let generation = hostingGeneration
         stopTask = Task {
             await previousStop?.value
             await oldSession?.stop()
         }
-        await stopTask?.value
-        guard generation == hostingGeneration else { return }
-        delegate?.localCastDidStopHosting()
-
-        do {
-            try await startHosting(target: target)
-            shareTargetName = name
-        } catch {
-            guard hostSession == nil else { return }
-            releaseWakeGraceAssertion()
-            hostingError = error.localizedDescription
-            logger.error("Failed to restart hosting: \(error.localizedDescription)")
+        if notifyDelegate {
+            delegate?.localCastDidStopHosting()
         }
+    }
+
+    /// A dead listener or sleep/offline interruption needs a complete restart
+    /// with bounded retries while Wi-Fi, DHCP, and ARP settle.
+    private func restartHostingAfterNetworkLoss(retryPolicy: WakeRestartRetryPolicy = .default) async {
+        guard isHosting || pendingRecovery != nil else { return }
+        // A listener-failure callback can beat the watchdog after sleep.
+        // Preserve the same bounded grace before resetting its clock baseline.
+        if resumeDetector.shouldRecover() { holdWakeGraceAssertion() }
+
+        let recovery = pendingRecovery ?? PendingHostingRecovery(
+            target: currentHostTarget,
+            shareTargetName: shareTargetName
+        )
+        pendingRecovery = recovery
+        streamingTuning.saveToDefaults()
+
+        wakeRecoveryGeneration &+= 1
+        let recoveryGeneration = wakeRecoveryGeneration
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+
+        if isHosting || hostSession != nil {
+            tearDownHostingForRecovery(notifyDelegate: isHosting)
+        }
+        await stopTask?.value
+        guard recoveryGeneration == wakeRecoveryGeneration, pendingRecovery != nil else { return }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runWakeRestartLoop(
+                recovery: recovery,
+                generation: recoveryGeneration,
+                policy: retryPolicy
+            )
+        }
+        wakeRecoveryTask = task
+        await task.value
+    }
+
+    private func runWakeRestartLoop(
+        recovery: PendingHostingRecovery,
+        generation: UInt64,
+        policy: WakeRestartRetryPolicy
+    ) async {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var attempt = 0
+
+        while !Task.isCancelled, generation == wakeRecoveryGeneration, pendingRecovery != nil {
+            attempt += 1
+            do {
+                try await startHosting(target: recovery.target, fromRecovery: true)
+                shareTargetName = recovery.shareTargetName
+                pendingRecovery = nil
+                hostingError = nil
+                if generation == wakeRecoveryGeneration { wakeRecoveryTask = nil }
+                return
+            } catch is CancellationError {
+                if generation == wakeRecoveryGeneration { wakeRecoveryTask = nil }
+                return
+            } catch {
+                guard !Task.isCancelled, generation == wakeRecoveryGeneration, pendingRecovery != nil else {
+                    if generation == wakeRecoveryGeneration { wakeRecoveryTask = nil }
+                    return
+                }
+                let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+                if let delay = policy.nextDelay(afterAttempt: attempt, elapsed: elapsed) {
+                    logger.warning("Hosting restart attempt \(attempt) failed (\(error.localizedDescription)); retrying in \(String(format: "%.1f", delay))s")
+                    try? await Task.sleep(for: .seconds(delay))
+                } else {
+                    if generation == wakeRecoveryGeneration { wakeRecoveryTask = nil }
+                    guard hostSession == nil else { return }
+                    resumeDetector.noteRecoveryFailed()
+                    releaseWakeGraceAssertion()
+                    hostingError = error.localizedDescription
+                    logger.error("Failed to restart hosting after \(attempt) attempts: \(error.localizedDescription)")
+                    return
+                }
+            }
+        }
+        if generation == wakeRecoveryGeneration { wakeRecoveryTask = nil }
     }
 
     func restartAfterPasswordChange() async throws {
@@ -540,12 +687,21 @@ class LocalCastService: ObservableObject {
     }
 
     func stopHosting() {
+        let hadRecovery = pendingRecovery != nil || wakeRecoveryTask != nil
+        pendingRecovery = nil
+        wakeRecoveryGeneration &+= 1
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
         hostingGeneration &+= 1
         pendingSettingsApply?.cancel()
         pendingSettingsApply = nil
         settingsApplyGeneration &+= 1
         isApplyingSettings = false
         releaseWakeGraceAssertion()
+        if hadRecovery, !isHosting, !isStartingHosting {
+            stopAdvertisement()
+            return
+        }
         guard isHosting || isStartingHosting else { return }
         self.isHosting = false
         self.viewerState = .waiting
@@ -723,17 +879,20 @@ class LocalCastService: ObservableObject {
     }
 
     private func checkAdvertisementHealth() {
-        guard isHosting else { return }
+        guard isHosting || pendingRecovery != nil else { return }
 
         // A network wake can resume this timer without an IOKit full-wake
-        // notification, and the old listener may still report "ready". Detect
-        // actual system suspension from the clocks before trusting that state.
+        // notification, and the old listener may still report "ready" (or was
+        // torn down cleanly on pre-sleep). Detect actual system suspension
+        // from the clocks before trusting that state.
         if resumeDetector.shouldRecover() {
             logger.info("⏰ Hosting resumed after system sleep — restoring listener and advertisement")
             holdWakeGraceAssertion()
             Task { await self.restartHostingAfterNetworkLoss() }
             return
         }
+
+        guard isHosting else { return }
 
         // Also repair failures unrelated to sleep. The timer resumes when
         // macOS schedules the process; it does not wake the system itself.
