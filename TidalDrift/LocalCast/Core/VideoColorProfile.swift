@@ -59,6 +59,7 @@ enum VideoColorProfile: String, Codable, Equatable, CaseIterable, Sendable {
         }
     }
 
+    #if os(macOS)
     /// Negotiate the effective color profile from codec, host preference, host
     /// hardware encode support, and authenticated viewer decode support.
     static func negotiate(
@@ -84,6 +85,7 @@ enum VideoColorProfile: String, Codable, Equatable, CaseIterable, Sendable {
             return .sdr8Bit420
         }
     }
+    #endif
 
     /// Inspect an HEVC `CMVideoFormatDescription` rebuilt from parameter sets
     /// to determine its bit depth, chroma subsampling, and full-range flag.
@@ -145,6 +147,7 @@ enum VideoColorProfile: String, Codable, Equatable, CaseIterable, Sendable {
     }
 }
 
+#if os(macOS)
 /// Runtime-probed VideoToolbox hardware capabilities for 10-bit and 4:2:2 HEVC,
 /// evaluated once per process.
 struct VideoColorCapabilities: Equatable, Sendable {
@@ -280,3 +283,4 @@ struct VideoColorCapabilities: Equatable, Sendable {
         Data([0x44, 0x01, 0xc0, 0x72, 0xf0, 0x53, 0x24])
     ]
 }
+#endif
