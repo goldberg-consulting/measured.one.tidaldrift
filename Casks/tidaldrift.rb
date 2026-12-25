@@ -1,6 +1,6 @@
 cask "tidaldrift" do
-  version "1.12.1"
-  sha256 "468281828b71847af15b11cac0f96752131057574587aa3e6660e3c0c8e01061"
+  version "1.12.2"
+  sha256 "a8439a96b4819292f9a5faf43fb996d46f2a24ea28a28444c6ccfddaf8343501"
 
   url "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/download/v#{version}/TidalDrift-#{version}.dmg"
   name "TidalDrift"
