@@ -3,6 +3,14 @@ import MetalKit
 import Combine
 import VideoToolbox
 
+/// Non-interactive render-surface fallback so AppKit `hitTest(_:)` never
+/// swallows clicks intended for SwiftUI overlay controls layered above it.
+final class LocalCastPassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
 private final class LocalCastDropView<Content: View>: NSHostingView<Content> {
     var acceptsDrop: ((NSDraggingInfo) -> Bool)?
     var receiveDrop: ((NSDraggingInfo) -> Bool)?
@@ -107,7 +115,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         // Set up direct CAMetalLayer view driven off the main thread
         let metalDevice = MTLCreateSystemDefaultDevice()
         let metalView = metalDevice.map { LocalCastMetalView(device: $0, pixelFormat: .bgr10a2Unorm) }
-        let fallbackView = NSView()
+        let fallbackView = LocalCastPassThroughView()
         let renderSurface: NSView = metalView ?? fallbackView
         
         var openPanel: (() -> Void)?
@@ -220,25 +228,19 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 )
                 let newFrame = NSRect(origin: window.frame.origin, size: targetSize)
                 window.setFrame(newFrame, display: true, animate: true)
+                self.overlayFrameStore.refreshAnchors()
             }
         }
     }
     
     /// Frames of the viewer's own overlay controls, in content-view
-    /// coordinates, reported by SwiftUI via preference so the mouse monitor
-    /// can pass clicks through to them instead of forwarding to the host.
-    private let overlayFrameStore = ViewerOverlayFrames()
+    /// coordinates, tracked by live AppKit frame anchors so the mouse monitor
+    /// always passes clicks through to them instead of forwarding to the host.
+    let overlayFrameStore = ViewerOverlayFrames()
 
-    /// Mouse and drop input both use the visible Metal surface, excluding the
-    /// title bar, letterbox and controls in hosting-view coordinates.
     private func videoPoint(for windowPoint: CGPoint) -> ClipboardDropPoint? {
-        guard let window, window.contentLayoutRect.contains(windowPoint),
-              let contentView = window.contentView, let renderer = clientSession.renderer else { return nil }
-        let contentPoint = contentView.convert(windowPoint, from: nil)
-        guard !overlayFrameStore.contains(contentPoint) else { return nil }
-        return LocalCastDropCoordinates.normalized(
-            renderer.viewPoint(fromWindowPoint: windowPoint),
-            videoRect: renderer.videoRect, flipped: renderer.isViewFlipped)
+        guard let window, let renderer = clientSession.renderer else { return nil }
+        return Self.videoPoint(for: windowPoint, in: window, overlayFrames: overlayFrameStore, renderer: renderer)
     }
     
     private func setupInputCapture() {
@@ -525,17 +527,36 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
 // MARK: - NSWindowDelegate (resize sync)
 
 extension LocalCastViewerWindowController: NSWindowDelegate {
+    /// Mouse and drop input both use the visible Metal surface, excluding the
+    /// title bar, letterbox and controls in hosting-view coordinates.
+    static func videoPoint(
+        for windowPoint: CGPoint,
+        in window: NSWindow,
+        overlayFrames: ViewerOverlayFrames,
+        renderer: MetalRenderer
+    ) -> ClipboardDropPoint? {
+        guard window.contentLayoutRect.contains(windowPoint),
+              let contentView = window.contentView else { return nil }
+        let contentPoint = contentView.convert(windowPoint, from: nil)
+        guard !overlayFrames.contains(contentPoint) else { return nil }
+        return LocalCastDropCoordinates.normalized(
+            renderer.viewPoint(fromWindowPoint: windowPoint),
+            videoRect: renderer.videoRect, flipped: renderer.isViewFlipped)
+    }
+
     func windowWillClose(_ notification: Notification) {
         cleanup()
     }
 
     /// Fires at the end of a drag-to-resize.
     func windowDidEndLiveResize(_ notification: Notification) {
+        overlayFrameStore.refreshAnchors()
         sendViewerSize()
     }
     
     /// Fires for non-drag resizes (double-click title bar, Stage Manager tile, etc.).
     func windowDidResize(_ notification: Notification) {
+        overlayFrameStore.refreshAnchors()
         guard let window = self.window, !window.inLiveResize else { return }
         sendViewerSize()
     }
@@ -579,12 +600,14 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
     /// delta against whatever the drawable held.
     func windowDidEnterFullScreen(_ notification: Notification) {
         overlayFrameStore.fullScreen = true
+        overlayFrameStore.refreshAnchors()
         syncRenderPause()
         clientSession.requestKeyFrame()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
         overlayFrameStore.fullScreen = false
+        overlayFrameStore.refreshAnchors()
         syncRenderPause()
         clientSession.requestKeyFrame()
     }
@@ -617,35 +640,220 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
     }
 }
 
-/// Main-thread mailbox for overlay control frames. SwiftUI writes it from
-/// `onPreferenceChange`; the window controller's mouse monitor reads it.
+/// Main-thread mailbox for overlay control frames in `window.contentView`
+/// coordinates. Live AppKit frame anchors register here so the mouse monitor
+/// always reads up-to-date rects across window animations, resizes, fullscreen
+/// transitions, and panel toggles.
 final class ViewerOverlayFrames: ObservableObject {
+    private final class WeakAnchor {
+        weak var view: OverlayFrameAnchorView?
+        init(_ view: OverlayFrameAnchorView) { self.view = view }
+    }
+
     @Published var fullScreen = false
     var frames: [CGRect] = []
+    private var anchors: [UUID: WeakAnchor] = [:]
+    private var anchoredFrames: [UUID: CGRect] = [:]
+
+    var resolvedFrames: [CGRect] {
+        refreshAnchors()
+        return frames + anchoredFrames.values
+    }
+
+    func registerAnchor(_ view: OverlayFrameAnchorView, id: UUID) {
+        anchors[id] = WeakAnchor(view)
+        updateAnchor(view, id: id)
+    }
+
+    func unregisterAnchor(id: UUID) {
+        anchors.removeValue(forKey: id)
+        anchoredFrames.removeValue(forKey: id)
+    }
+
+    func updateAnchor(_ view: OverlayFrameAnchorView, id: UUID) {
+        if anchors[id]?.view !== view {
+            anchors[id] = WeakAnchor(view)
+        }
+        if let rect = view.contentViewRect() {
+            anchoredFrames[id] = rect
+        } else {
+            anchoredFrames.removeValue(forKey: id)
+        }
+    }
+
+    func refreshAnchors() {
+        guard !anchors.isEmpty else { return }
+        var staleIDs: [UUID] = []
+        for (id, weakAnchor) in anchors {
+            guard let view = weakAnchor.view else {
+                staleIDs.append(id)
+                continue
+            }
+            if let rect = view.contentViewRect() {
+                anchoredFrames[id] = rect
+            } else {
+                anchoredFrames.removeValue(forKey: id)
+            }
+        }
+        for id in staleIDs {
+            anchors.removeValue(forKey: id)
+            anchoredFrames.removeValue(forKey: id)
+        }
+    }
 
     func contains(_ point: CGPoint) -> Bool {
-        frames.contains { $0.insetBy(dx: -4, dy: -4).contains(point) }
+        refreshAnchors()
+        if frames.contains(where: { $0.insetBy(dx: -4, dy: -4).contains(point) }) {
+            return true
+        }
+        return anchoredFrames.values.contains { $0.insetBy(dx: -4, dy: -4).contains(point) }
     }
 }
 
-private struct OverlayFramePreferenceKey: PreferenceKey {
-    static var defaultValue: [CGRect] = []
-    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
-        value.append(contentsOf: nextValue())
+/// Pass-through `NSView` placed behind SwiftUI overlay controls to report their
+/// live `contentView`-space bounds directly from AppKit layout and window events.
+final class OverlayFrameAnchorView: NSView {
+    let regionID = UUID()
+    weak var store: ViewerOverlayFrames?
+    private weak var observedWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
+
+    deinit {
+        removeWindowObservers()
+        store?.unregisterAnchor(id: regionID)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        reportFrame()
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        reportFrame()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        reportFrame()
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        reportFrame()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            removeWindowObservers()
+            store?.unregisterAnchor(id: regionID)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        observeWindow(window)
+        if window != nil {
+            store?.registerAnchor(self, id: regionID)
+        } else {
+            store?.unregisterAnchor(id: regionID)
+        }
+    }
+
+    func reportFrame() {
+        guard window != nil else { return }
+        store?.updateAnchor(self, id: regionID)
+    }
+
+    func detach() {
+        removeWindowObservers()
+        store?.unregisterAnchor(id: regionID)
+        store = nil
+    }
+
+    func contentViewRect() -> CGRect? {
+        guard !isHiddenOrHasHiddenAncestor,
+              superview != nil,
+              let contentView = window?.contentView,
+              bounds.width > 0, bounds.height > 0 else {
+            return nil
+        }
+        let rect = convert(bounds, to: contentView)
+        guard rect.width > 0, rect.height > 0,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite else {
+            return nil
+        }
+        return rect
+    }
+
+    private func observeWindow(_ newWindow: NSWindow?) {
+        guard observedWindow !== newWindow else { return }
+        removeWindowObservers()
+        observedWindow = newWindow
+        guard let newWindow else { return }
+        let center = NotificationCenter.default
+        let names: [NSNotification.Name] = [
+            NSWindow.didResizeNotification,
+            NSWindow.didEndLiveResizeNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.didExitFullScreenNotification
+        ]
+        windowObservers = names.map { name in
+            center.addObserver(forName: name, object: newWindow, queue: .main) { [weak self] _ in
+                self?.reportFrame()
+            }
+        }
+    }
+
+    private func removeWindowObservers() {
+        let center = NotificationCenter.default
+        for token in windowObservers {
+            center.removeObserver(token)
+        }
+        windowObservers.removeAll()
+        observedWindow = nil
+    }
+}
+
+private struct OverlayFrameAnchor: NSViewRepresentable {
+    let store: ViewerOverlayFrames
+
+    func makeNSView(context: Context) -> OverlayFrameAnchorView {
+        let view = OverlayFrameAnchorView()
+        view.store = store
+        return view
+    }
+
+    func updateNSView(_ nsView: OverlayFrameAnchorView, context: Context) {
+        if nsView.store !== store {
+            nsView.store?.unregisterAnchor(id: nsView.regionID)
+            nsView.store = store
+            if nsView.window != nil {
+                store.registerAnchor(nsView, id: nsView.regionID)
+            }
+        } else {
+            nsView.reportFrame()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: OverlayFrameAnchorView, coordinator: ()) {
+        nsView.detach()
     }
 }
 
 private extension View {
-    /// Reports this view's frame (hosting-view coordinates) as a pass-through
-    /// region for the viewer's mouse monitor.
-    func reportOverlayFrame() -> some View {
+    /// Reports this view's live frame (in `window.contentView` coordinates)
+    /// as a pass-through region for the viewer's mouse monitor.
+    func reportOverlayFrame(to store: ViewerOverlayFrames) -> some View {
         background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: OverlayFramePreferenceKey.self,
-                    value: [proxy.frame(in: .global)]
-                )
-            }
+            OverlayFrameAnchor(store: store)
+                .allowsHitTesting(false)
         )
     }
 }
@@ -675,7 +883,7 @@ struct LocalCastContentView: View {
                     .frame(maxWidth: 380)
             } else if !session.isConnected {
                 connectionStatusOverlay
-                    .reportOverlayFrame()
+                    .reportOverlayFrame(to: overlayFrames)
             }
             
             // Top edge: the pill opens the tabbed Stream Controls popup
@@ -709,7 +917,7 @@ struct LocalCastContentView: View {
                 .onHover { hovering in
                     withAnimation(.easeInOut(duration: 0.15)) { isHoveringHandle = hovering }
                 }
-                .reportOverlayFrame()
+                .reportOverlayFrame(to: overlayFrames)
                 .padding(.top, 4)
                 .padding(.bottom, 4)
                 .help("Stream controls (quality, apps, info)")
@@ -750,9 +958,6 @@ struct LocalCastContentView: View {
                 }
                 bottomStatusBar
             }
-        }
-        .onPreferenceChange(OverlayFramePreferenceKey.self) { frames in
-            overlayFrames.frames = frames
         }
         .onChange(of: session.isConnected) { connected in
             // Do not leave Stream Controls covering Retry Video after a stall.
@@ -854,17 +1059,16 @@ struct LocalCastContentView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Return to a window and keep streaming")
-                .reportOverlayFrame()
             } else {
                 Text("⌘⇧I")
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.35))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.35))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(.black.opacity(0.55), in: Capsule())
-        .reportOverlayFrame()
+        .reportOverlayFrame(to: overlayFrames)
         .padding(.bottom, 8)
     }
 }
