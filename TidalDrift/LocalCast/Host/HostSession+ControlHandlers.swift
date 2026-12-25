@@ -90,6 +90,7 @@ extension HostSession {
 
         beginCaptureForClient()
         startClipboardSyncIfEligible()
+        drivePathMTUProbeIfNeeded()
     }
 
     // MARK: - Auth brute-force throttle

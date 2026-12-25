@@ -111,6 +111,9 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Negotiated color profile driving ScreenCaptureKit pixel format selection.
     var colorProfile: VideoColorProfile = .sdr8Bit420
 
+    /// Active capture color gamut / dynamic range (sRGB, Display P3, or HDR10 PQ).
+    var colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
+
     /// Current capture mode
     private(set) var captureMode: CaptureMode?
     
@@ -379,14 +382,18 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let delegate else { throw CancellationError() }
         let format = try delegate.prepareVideo(width: width, height: height, frameRate: frameRate)
         let preferredFormat = colorProfile.preferredCapturePixelFormat(regionAware: regionAwareCapture)
-        let formats: [OSType] = preferredFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-            ? [preferredFormat, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
-            : [preferredFormat]
+        let attempts = Self.captureAttempts(
+            preferredFormat: preferredFormat,
+            colorSpaceMode: colorSpaceMode
+        )
 
         var lastError: Error?
-        for (index, pixelFormat) in formats.enumerated() {
-            let config = makeStreamConfiguration(width: format.width, height: format.height,
-                                                 fps: format.fps, pixelFormat: pixelFormat)
+        for (index, attempt) in attempts.enumerated() {
+            let config = makeStreamConfiguration(
+                width: format.width, height: format.height,
+                fps: format.fps, pixelFormat: attempt.pixelFormat,
+                colorSpaceMode: attempt.colorSpaceMode
+            )
             let nextStream = SCStream(filter: filter, configuration: config, delegate: self)
             stream = nextStream
             setOutputStream(nextStream)
@@ -394,7 +401,7 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             do {
                 try nextStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
                 try await nextStream.startCapture()
-                logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps (profile=\(self.colorProfile.rawValue))")
+                logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps (profile=\(self.colorProfile.rawValue), space=\(attempt.colorSpaceMode.rawValue))")
                 return
             } catch {
                 lastError = error
@@ -404,8 +411,8 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
                     activeConfig = nil
                 }
                 try? nextStream.removeStreamOutput(self, type: .screen)
-                if index + 1 < formats.count {
-                    logger.warning("10-bit capture format rejected (\(error.localizedDescription)); retrying with 8-bit NV12")
+                if index + 1 < attempts.count {
+                    logger.warning("Capture format \(attempt.colorSpaceMode.rawValue) rejected (\(error.localizedDescription)); retrying fallback")
                     continue
                 }
             }
@@ -418,7 +425,41 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func makeStreamConfiguration(width: Int, height: Int, fps: Int, pixelFormat: OSType) -> SCStreamConfiguration {
+    static func captureAttempts(
+        preferredFormat: OSType,
+        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode
+    ) -> [(pixelFormat: OSType, colorSpaceMode: LocalCastConfiguration.ColorSpaceMode)] {
+        var list: [(OSType, LocalCastConfiguration.ColorSpaceMode)] = []
+        func appendUnique(_ pixelFormat: OSType, _ mode: LocalCastConfiguration.ColorSpaceMode) {
+            if !list.contains(where: { $0.0 == pixelFormat && $0.1 == mode }) {
+                list.append((pixelFormat, mode))
+            }
+        }
+        switch colorSpaceMode {
+        case .hdr10:
+            if #available(macOS 15.0, *) {
+                appendUnique(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, .hdr10)
+            }
+            appendUnique(preferredFormat, .displayP3)
+            appendUnique(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, .srgb)
+        case .displayP3:
+            appendUnique(preferredFormat, .displayP3)
+            if preferredFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
+                appendUnique(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, .displayP3)
+            }
+        case .srgb:
+            appendUnique(preferredFormat, .srgb)
+            if preferredFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
+                appendUnique(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, .srgb)
+            }
+        }
+        return list
+    }
+
+    private func makeStreamConfiguration(
+        width: Int, height: Int, fps: Int, pixelFormat: OSType,
+        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode
+    ) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -428,14 +469,43 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             config.captureResolution = .best
         }
         config.pixelFormat = pixelFormat
-        config.colorSpaceName = CGColorSpace.sRGB
-        if pixelFormat != kCVPixelFormatType_32BGRA {
-            config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        }
+        Self.configureColorSpace(config, mode: colorSpaceMode, pixelFormat: pixelFormat)
         config.showsCursor = captureCursor
         config.capturesAudio = false
         config.excludesCurrentProcessAudio = true
         return config
+    }
+
+    static func configureColorSpace(
+        _ config: SCStreamConfiguration,
+        mode: LocalCastConfiguration.ColorSpaceMode,
+        pixelFormat: OSType
+    ) {
+        switch mode {
+        case .srgb:
+            config.colorSpaceName = CGColorSpace.sRGB
+            if pixelFormat != kCVPixelFormatType_32BGRA {
+                config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            }
+        case .displayP3:
+            config.colorSpaceName = CGColorSpace.displayP3
+            if pixelFormat != kCVPixelFormatType_32BGRA {
+                config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            }
+        case .hdr10:
+            if #available(macOS 15.0, *) {
+                config.captureDynamicRange = .hdrCanonicalDisplay
+                config.colorSpaceName = CGColorSpace.itur_2100_PQ
+                if pixelFormat != kCVPixelFormatType_32BGRA {
+                    config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+                }
+            } else {
+                config.colorSpaceName = CGColorSpace.displayP3
+                if pixelFormat != kCVPixelFormatType_32BGRA {
+                    config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+                }
+            }
+        }
     }
 
     /// Slightly below 1/fps so WindowServer's delivery clock does not beat
@@ -454,6 +524,9 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         copy.queueDepth = source.queueDepth
         if #available(macOS 14.0, *) {
             copy.captureResolution = source.captureResolution
+        }
+        if #available(macOS 15.0, *) {
+            copy.captureDynamicRange = source.captureDynamicRange
         }
         copy.pixelFormat = source.pixelFormat
         copy.colorSpaceName = source.colorSpaceName

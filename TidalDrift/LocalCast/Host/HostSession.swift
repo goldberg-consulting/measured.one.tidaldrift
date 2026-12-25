@@ -519,6 +519,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         let previous = configuration
         let rebuild = previous.codec != newConfig.codec
             || previous.colorMode != newConfig.colorMode
+            || previous.colorSpaceMode != newConfig.colorSpaceMode
             || previous.maxDimensionOverride != newConfig.maxDimensionOverride
             || previous.qualityPreset != newConfig.qualityPreset
             || previous.regionAware != newConfig.regionAware
@@ -567,10 +568,12 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     // the jumbo payload size / bitrate / window to the transport and encoder,
     // are serialized under `profileLock`. This keeps a manual switch racing a
     // telemetry tick from leaving the payload size and bitrate mismatched.
-    private var _fastLANActive = false     // guarded by profileLock
+    // Transport profile state shared with HostSession+ThroughputP2.swift.
+    var _fastLANActive = false             // guarded by profileLock
     private var autoGoodTicks = 0          // guarded by profileLock
     private var autoBadTicks = 0           // guarded by profileLock
-    private let profileLock = NSLock()
+    var mtuProber = PathMTUProber()        // guarded by profileLock
+    let profileLock = NSLock()
     private static let autoFastRTTms = 1.5
     private static let autoRevertRTTms = 3.0
     private static let autoGoodTicksNeeded = 3
@@ -584,15 +587,15 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     }
 
     /// Push the current `_fastLANActive` decision to the transport and encoder.
-    /// Must be called with `profileLock` held. Jumbo is restricted to explicit
-    /// Fast LAN: an auto-selected fast link keeps the 1400-byte payload because
-    /// the path MTU has not been confirmed. The keyframe ceiling is read from
-    /// the transport after the payload size is set so it reflects the active
-    /// jumbo state.
-    private func applyTransportProfileLocked() {
+    /// Must be called with `profileLock` held. Jumbo payloads activate for
+    /// either explicit Fast LAN or Auto-promoted Fast LAN only after
+    /// `PathMTUProber` validates end-to-end 9000 B delivery.
+    func applyTransportProfileLocked() {
         let active = _fastLANActive
-        let jumbo = active && configuration.transportProfile == .fastLAN
-        transport.setFastLAN(active, jumbo: jumbo)
+        if !active { mtuProber.reset() }
+        let validatedMTU = active ? mtuProber.validatedPathMTU : nil
+        let jumbo = active && mtuProber.hasValidatedJumbo
+        transport.setFastLAN(active, jumbo: jumbo, validatedPathMTU: validatedMTU)
         // Auto-selected Fast LAN has proven a clean, sub-1.5ms wired link, so
         // bypass FEC overhead there while keeping it active on Wi-Fi/Resilient.
         let autoFastLAN = active && configuration.transportProfile == .auto
@@ -661,33 +664,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     // Keep all bitrate decisions, including the startup grace period, on the
     // same queue as live tuning and thermal throttling.
-    private let adaptiveQueue = DispatchQueue(label: "com.tidaldrift.localcast.adaptive")
-    private var bitratePolicy = StreamingBitratePolicy()
+    let adaptiveQueue = DispatchQueue(label: "com.tidaldrift.localcast.adaptive")
+    var bitratePolicy = StreamingBitratePolicy()
     private var adaptiveScale: Double { bitratePolicy.scale }
 
-    // MARK: - Transport capacity reduction (deterministic, runs even when adaptiveQuality is off)
-    //
-    // When the transport reports a droppable frame that exceeds the receiver's
-    // fragment cap, the host steps encode load down until keyframes fit: first
-    // the bitrate (a couple of multiplicative cuts via the adaptive machinery),
-    // then the capture resolution (5K -> 3840 -> 2560 -> 1920 -> 1280). This is a
-    // correctness path: without it a 4K ultra keyframe over a non-jumbo link is
-    // dropped at reassembly and the client shows "no video". It therefore
-    // engages regardless of configuration.adaptiveQuality. It only steps down
-    // and never auto-restores resolution, so it cannot flap. `capacityBitrateCuts`
-    // is mutated on adaptiveQueue; `_capacityDimensionCap` and
-    // `_capacityRestartInFlight` are guarded by capacityLock because they are
-    // also touched off adaptiveQueue (the capture-setup path and the restart Task
-    // respectively).
-    private var capacityBitrateCuts = 0          // adaptiveQueue
-    private var _capacityRestartInFlight = false // guarded by capacityLock
-    private var _capacityDimensionCap = 0        // 0 = no host-imposed cap; guarded by capacityLock
-    private let capacityLock = NSLock()
-    private var capacityDimensionCap: Int {
-        get { capacityLock.lock(); defer { capacityLock.unlock() }; return _capacityDimensionCap }
-        set { capacityLock.lock(); _capacityDimensionCap = newValue; capacityLock.unlock() }
+    // MARK: - Transport capacity reduction (recoverable resolution ladder)
+    var capacityBitrateCuts = 0                  // adaptiveQueue
+    var _capacityRestartInFlight = false         // guarded by capacityLock
+    var _capacityLadder = CapacityLadderPolicy() // guarded by capacityLock
+    let capacityLock = NSLock()
+    var capacityDimensionCap: Int {
+        capacityLock.withLock { _capacityLadder.currentCap ?? 0 }
     }
-    private var capacityRestartInFlight: Bool {
+    var capacityRestartInFlight: Bool {
         get { capacityLock.lock(); defer { capacityLock.unlock() }; return _capacityRestartInFlight }
         set { capacityLock.lock(); _capacityRestartInFlight = newValue; capacityLock.unlock() }
     }
@@ -695,6 +684,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
     private func noteClientTelemetry(_ telemetry: LocalCastClientTelemetry) {
         updateAutoTransportProfile(telemetry)
+        drivePathMTUProbeIfNeeded()
         transport.notePacingTelemetry(droppedPerSec: telemetry.droppedPerSec)
         let now = ProcessInfo.processInfo.systemUptime
         adaptiveQueue.async { [weak self] in
@@ -702,9 +692,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             let previous = self.adaptiveScale
             self.bitratePolicy.observe(droppedFrames: telemetry.droppedPerSec, at: now,
                                        enabled: self.configuration.adaptiveQuality)
-            guard previous != self.adaptiveScale else { return }
-            self.applyAdaptiveBitrate()
-            self.logger.info("Adaptive bitrate: dropped=\(telemetry.droppedPerSec), recovered=\(telemetry.fecRecoveredPerSec), scale=\(String(format: "%.2f", self.adaptiveScale))")
+            if previous != self.adaptiveScale {
+                self.applyAdaptiveBitrate()
+                self.logger.info("Adaptive bitrate: dropped=\(telemetry.droppedPerSec), recovered=\(telemetry.fecRecoveredPerSec), scale=\(String(format: "%.2f", self.adaptiveScale))")
+            }
+            self.observeCapacityLadderTelemetry(droppedFrames: telemetry.droppedPerSec, at: now)
         }
     }
 
@@ -1073,6 +1065,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         var restored = configuration
         restored.codec = previous.configuration.codec
         restored.colorMode = previous.configuration.colorMode
+        restored.colorSpaceMode = previous.configuration.colorSpaceMode
         restored.maxDimensionOverride = previous.configuration.maxDimensionOverride
         restored.qualityPreset = previous.configuration.qualityPreset
         restored.regionAware = previous.configuration.regionAware
@@ -1505,6 +1498,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
         transport.pacingBypassed = loopback
         if isNewClient {
+            resetPathMTUProbe()
             onViewerStateChanged?()
             transport.resetMediaPacing()
             resetAdaptiveBitrate(graceUntil: ProcessInfo.processInfo.systemUptime + 4)
@@ -1551,6 +1545,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         sessionStateLock.lock()
         forgetViewerLocked()
         sessionStateLock.unlock()
+        resetPathMTUProbe()
         releaseViewerResources()
     }
 
@@ -1585,6 +1580,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             return true
         }) else { return false }
         if now != nil { logger.info("Viewer heartbeats expired. Releasing capture.") }
+        resetPathMTUProbe()
         releaseViewerResources()
         suspendCaptureForIdleClient()
         resetAuthForNewClient()
@@ -1595,7 +1591,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     // MARK: - Adaptive bitrate control
 
     /// Must be called on `adaptiveQueue`.
-    private func applyAdaptiveBitrate() {
+    func applyAdaptiveBitrate() {
         let target = effectiveBitrateMbps
         let scaled = Int(Double(target) * adaptiveScale)
         // Thermal pressure caps the result after loss adaptation so a hot host
@@ -1605,19 +1601,12 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     }
 
     private func resetAdaptiveBitrate(graceUntil: TimeInterval = 0) {
+        capacityLock.withLock { _capacityLadder = CapacityLadderPolicy() }
         adaptiveQueue.async { [weak self] in
             guard let self else { return }
             self.bitratePolicy = StreamingBitratePolicy(graceUntil: graceUntil)
-            // Re-arm the full capacity ladder. This runs only on a genuinely new
-            // client (the isNewClient path) or on stop, never mid-session for the
-            // same client, so clearing the resolution cap here lets a fresh client
-            // on a capable/jumbo link re-probe at full resolution without
-            // penalizing it for a prior client's weak link. The ladder re-engages
-            // only if this client's link still cannot carry it. It stays
-            // non-flapping within a single client session because nothing resets
-            // these mid-stream. This is capture-only state; no keys are touched.
             self.capacityBitrateCuts = 0
-            self.capacityDimensionCap = 0
+            self.capacityLock.withLock { self._capacityLadder = CapacityLadderPolicy() }
         }
     }
 
@@ -1671,17 +1660,13 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         if capacityRestartInFlight { return }
 
         let current = effectiveMaxCaptureDimension
-        guard let next = StreamingBitratePolicy.nextDimension(below: current) else {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let next = capacityLock.withLock({ _capacityLadder.stepDown(from: current, at: now) }) else {
             logger.warning("⚠️ Transport over capacity but capture is already at the minimum ladder dimension (\(current)); leaving as-is")
             return
         }
 
-        capacityDimensionCap = next
         capacityRestartInFlight = true
-        // A fresh, smaller resolution gets a fresh bitrate budget: re-allow
-        // bitrate cuts so, if it still does not fit, step 1 runs again before
-        // dropping resolution further. The ceiling stays where the prior cuts
-        // left it, so the link does not bounce back to full bitrate.
         capacityBitrateCuts = 0
         logger.warning("📐 Transport over capacity: reducing capture dimension \(current) -> \(next) to shrink keyframes")
 
@@ -1917,6 +1902,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             guard packet.payload.count <= 1024,
                   let profile = try? JSONDecoder().decode(ViewerDisplayProfile.self, from: packet.payload) else { return }
             receiveDisplayProfile(profile)
+
+        case .mtuProbe:
+            handleMTUProbeAck(payload: packet.payload)
 
         case .stats:
             if let telemetry = try? JSONDecoder().decode(LocalCastClientTelemetry.self, from: packet.payload) {

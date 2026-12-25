@@ -3,6 +3,7 @@ import SwiftUI
 struct LocalCastSettingsView: View {
     @AppStorage("localCastCodec") var codec: LocalCastConfiguration.Codec = .hevc
     @AppStorage("localCastColorMode") var colorMode: LocalCastConfiguration.ColorMode = .auto
+    @AppStorage("localCastColorSpaceMode") var colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
     @AppStorage("localCastAdaptive") var adaptiveQuality = true
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
@@ -31,6 +32,7 @@ struct LocalCastSettingsView: View {
         var configuration = service.configuration
         configuration.codec = codec
         configuration.colorMode = colorMode
+        configuration.colorSpaceMode = colorSpaceMode
         configuration.maxDimensionOverride = maxDimension
         return configuration
     }
@@ -176,6 +178,16 @@ struct LocalCastSettingsView: View {
                         + "when both Macs support it in hardware; falls back to 8-bit 4:2:0 for H.264 or older hardware."
                     )
 
+                    Picker("Color Space", selection: $colorSpaceMode) {
+                        ForEach(LocalCastConfiguration.ColorSpaceMode.allCases, id: \.self) { space in
+                            Text(space.displayName).tag(space)
+                        }
+                    }
+                    .help(
+                        "sRGB preserves standard color mapping. Display P3 captures and presents wide-gamut colors "
+                        + "accurately. HDR10 (BT.2020 PQ, macOS 15+) captures extended dynamic range with HEVC Main10."
+                    )
+
                     Picker("Streaming resolution", selection: $maxDimension) {
                         ForEach(LocalCastConfiguration.captureDimensionOptions, id: \.value) { option in
                             Text(option.label).tag(option.value)
@@ -287,6 +299,7 @@ struct LocalCastSettingsView: View {
         .onChange(of: matchViewerDisplay) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: codec) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: colorMode) { _ in service.scheduleStreamingSettingsApply() }
+        .onChange(of: colorSpaceMode) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: maxDimension) { _ in
             service.streamingTuning.maxDimensionOverride = nil
             service.scheduleStreamingSettingsApply()

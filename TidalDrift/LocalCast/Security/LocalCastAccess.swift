@@ -44,7 +44,7 @@ enum HostAccess {
             case .inputEvent, .heartbeat, .keyframeRequest, .appListRequest, .streamAppRequest,
                  .windowResize, .focusAppRequest, .isolateAppRequest, .restoreAppsRequest,
                  .qualityUpdate, .clipboardUpdate, .stats, .disconnect, .requestH264, .mediaFeedback,
-                 .displayProfile:
+                 .displayProfile, .mtuProbe:
                 return true
             default:
                 return false

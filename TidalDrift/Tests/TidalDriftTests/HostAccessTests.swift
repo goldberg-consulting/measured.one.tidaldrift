@@ -7,7 +7,8 @@ final class HostAccessTests: XCTestCase {
     private let otherEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: 5905)
     private let controls: [LocalCastPacket.PacketType] = [
         .inputEvent, .appListRequest, .streamAppRequest, .windowResize, .focusAppRequest,
-        .isolateAppRequest, .restoreAppsRequest, .qualityUpdate, .clipboardUpdate, .stats, .requestH264, .mediaFeedback
+        .isolateAppRequest, .restoreAppsRequest, .qualityUpdate, .clipboardUpdate, .stats,
+        .requestH264, .mediaFeedback, .displayProfile, .mtuProbe
     ]
 
     func testCommandsRequireBothAnActiveSessionAndAuthenticatedTransport() {

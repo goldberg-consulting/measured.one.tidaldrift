@@ -450,6 +450,7 @@ class UDPTransport {
         set { fragmentLock.lock(); _fecEnabled = newValue; fragmentLock.unlock() }
     }
     private static let fecBlockSize = 16
+    static let fecInterleaveDepth = 4
     // The wire format uses the same 16 coefficients for every block. These
     // 4 KiB of products replace eight bitwise iterations per encoded byte.
     private static let fecProducts: [[UInt8]] = (1...fecBlockSize).map { coefficient in
@@ -738,11 +739,12 @@ class UDPTransport {
         case .refinement: media = .refinement
         default: media = nil
         }
-        if data.count + FragmentHeader.size > maxPayloadSize {
+        if packet.type != .mtuProbe, data.count + FragmentHeader.size > maxPayloadSize {
             sendFragmented(data: data, on: connection, droppable: packet.type == .videoFrame,
                            media: media)
         } else {
-            // Small packet, send directly with a "no fragment" header
+            // Small packet or unfragmented Path-MTU probe, sent directly with a "no fragment" header
+            guard data.count <= Self.jumboPayloadSize - FragmentHeader.size else { return }
             let noFragmentData = FragmentHeader.unfragmented(data)
             
             if let media, let scheduler = scheduler() {
@@ -820,67 +822,126 @@ class UDPTransport {
         let blockCount = (totalFragmentCount + Self.fecBlockSize - 1) / Self.fecBlockSize
         var sendList: [Data] = []
         sendList.reserveCapacity(totalFragmentCount + (useParity ? blockCount * 2 : 0))
-        for i in 0..<totalFragmentCount {
-            let start = i * payloadSize
-            let end = min(start + payloadSize, data.count)
-            let fragmentPayload = data[start..<end]
-            
-            let header = FragmentHeader(
-                frameId: frameId,
-                fragmentIndex: UInt16(i),
-                totalFragments: totalFragments,
-                payloadLength: UInt16(fragmentPayload.count)
+        if useParity && blockCount >= 2 {
+            appendInterleavedFECDatagrams(
+                into: &sendList, data: data, frameId: frameId,
+                totalFragments: totalFragments, blockCount: blockCount, payloadSize: payloadSize
             )
-            
-            var fragmentData = Data(capacity: FragmentHeader.size + fragmentPayload.count)
-            header.append(into: &fragmentData)
-            fragmentData.append(fragmentPayload)
-            sendList.append(fragmentData)
-
-            // Interleave P and Q directly, including the final partial block.
-            if useParity && ((i + 1).isMultiple(of: Self.fecBlockSize) || i + 1 == totalFragmentCount) {
-                let blockIndex = UInt16(i / Self.fecBlockSize)
-                let blockStart = Int(blockIndex) * Self.fecBlockSize
-                let parity = fecParity(of: data, fragmentRange: blockStart..<(i + 1), payloadSize: payloadSize)
-                let pHeader = FragmentHeader(
-                    frameId: frameId,
-                    fragmentIndex: Self.fecParityFlag | blockIndex,
-                    totalFragments: totalFragments,
-                    payloadLength: UInt16(parity.p.count)
+        } else {
+            for i in 0..<totalFragmentCount {
+                sendList.append(makeDataDatagram(
+                    data: data, frameId: frameId, fragmentIndex: i,
+                    totalFragments: totalFragments, payloadSize: payloadSize
+                ))
+            }
+            if useParity {
+                let parity = makeParityDatagrams(
+                    data: data, frameId: frameId, blockIndex: 0,
+                    totalFragments: totalFragments, payloadSize: payloadSize
                 )
-                var pData = Data(capacity: FragmentHeader.size + parity.p.count)
-                pHeader.append(into: &pData)
-                pData.append(parity.p)
-                sendList.append(pData)
-
-                let isFinalBlock = (i + 1) == totalFragmentCount
-                var qPayload = parity.q
-                // Carry the final short fragment's exact byte length as a 2-byte
-                // big-endian trailer on the final block's Q parity. Older peers
-                // derive payloadSize from P and read only 0..<payloadSize of Q,
-                // staying wire-compatible while updated peers can recover the
-                // final fragment too.
-                if isFinalBlock, payloadSize + 2 <= Self.jumboPayloadSize - FragmentHeader.size {
-                    let lastLength = data.count - (totalFragmentCount - 1) * payloadSize
-                    qPayload.append(UInt8(truncatingIfNeeded: lastLength >> 8))
-                    qPayload.append(UInt8(truncatingIfNeeded: lastLength))
-                }
-                let qHeader = FragmentHeader(
-                    frameId: frameId,
-                    fragmentIndex: Self.fecParityFlag | Self.fecQParityFlag | blockIndex,
-                    totalFragments: totalFragments,
-                    payloadLength: UInt16(qPayload.count)
-                )
-                var qData = Data(capacity: FragmentHeader.size + qPayload.count)
-                qHeader.append(into: &qData)
-                qData.append(qPayload)
-                sendList.append(qData)
+                sendList.append(parity.p)
+                sendList.append(parity.q)
             }
         }
 
         let pacing = profilePacing(dataCount: totalFragmentCount, sendCount: sendList.count,
                                    payloadSize: currentMaxPayload)
         return FragmentedPacket(frameId: frameId, datagrams: sendList, pacing: pacing)
+    }
+
+    private func appendInterleavedFECDatagrams(
+        into sendList: inout [Data], data: Data, frameId: UInt32,
+        totalFragments: UInt16, blockCount: Int, payloadSize: Int
+    ) {
+        let totalCount = Int(totalFragments)
+        var groupStart = 0
+        while groupStart < blockCount {
+            let groupEnd = min(groupStart + Self.fecInterleaveDepth, blockCount)
+            for slot in 0..<Self.fecBlockSize {
+                for block in groupStart..<groupEnd {
+                    let index = block * Self.fecBlockSize + slot
+                    guard index < totalCount else { continue }
+                    sendList.append(makeDataDatagram(
+                        data: data, frameId: frameId, fragmentIndex: index,
+                        totalFragments: totalFragments, payloadSize: payloadSize
+                    ))
+                }
+            }
+            var qBatch: [Data] = []
+            qBatch.reserveCapacity(groupEnd - groupStart)
+            for block in groupStart..<groupEnd {
+                let parity = makeParityDatagrams(
+                    data: data, frameId: frameId, blockIndex: block,
+                    totalFragments: totalFragments, payloadSize: payloadSize
+                )
+                sendList.append(parity.p)
+                qBatch.append(parity.q)
+            }
+            sendList.append(contentsOf: qBatch)
+            groupStart = groupEnd
+        }
+    }
+
+    private func makeDataDatagram(
+        data: Data, frameId: UInt32, fragmentIndex: Int,
+        totalFragments: UInt16, payloadSize: Int
+    ) -> Data {
+        let start = fragmentIndex * payloadSize
+        let end = min(start + payloadSize, data.count)
+        let fragmentPayload = data[start..<end]
+        let header = FragmentHeader(
+            frameId: frameId,
+            fragmentIndex: UInt16(fragmentIndex),
+            totalFragments: totalFragments,
+            payloadLength: UInt16(fragmentPayload.count)
+        )
+        var fragmentData = Data(capacity: FragmentHeader.size + fragmentPayload.count)
+        header.append(into: &fragmentData)
+        fragmentData.append(fragmentPayload)
+        return fragmentData
+    }
+
+    private func makeParityDatagrams(
+        data: Data, frameId: UInt32, blockIndex: Int,
+        totalFragments: UInt16, payloadSize: Int
+    ) -> (p: Data, q: Data) {
+        let totalCount = Int(totalFragments)
+        let blockStart = blockIndex * Self.fecBlockSize
+        let blockEnd = min(blockStart + Self.fecBlockSize, totalCount)
+        let blockTag = UInt16(blockIndex)
+        let parity = fecParity(of: data, fragmentRange: blockStart..<blockEnd, payloadSize: payloadSize)
+
+        let pHeader = FragmentHeader(
+            frameId: frameId,
+            fragmentIndex: Self.fecParityFlag | blockTag,
+            totalFragments: totalFragments,
+            payloadLength: UInt16(parity.p.count)
+        )
+        var pData = Data(capacity: FragmentHeader.size + parity.p.count)
+        pHeader.append(into: &pData)
+        pData.append(parity.p)
+
+        var qPayload = parity.q
+        // Carry the final short fragment's exact byte length as a 2-byte
+        // big-endian trailer on the final block's Q parity. Older peers
+        // derive payloadSize from P and read only 0..<payloadSize of Q,
+        // staying wire-compatible while updated peers can recover the
+        // final fragment too.
+        if blockEnd == totalCount, payloadSize + 2 <= Self.jumboPayloadSize - FragmentHeader.size {
+            let lastLength = data.count - (totalCount - 1) * payloadSize
+            qPayload.append(UInt8(truncatingIfNeeded: lastLength >> 8))
+            qPayload.append(UInt8(truncatingIfNeeded: lastLength))
+        }
+        let qHeader = FragmentHeader(
+            frameId: frameId,
+            fragmentIndex: Self.fecParityFlag | Self.fecQParityFlag | blockTag,
+            totalFragments: totalFragments,
+            payloadLength: UInt16(qPayload.count)
+        )
+        var qData = Data(capacity: FragmentHeader.size + qPayload.count)
+        qHeader.append(into: &qData)
+        qData.append(qPayload)
+        return (pData, qData)
     }
 
     private func profilePacing(dataCount: Int, sendCount: Int, payloadSize: Int) -> MediaSendScheduler.ProfilePacing {
@@ -1389,28 +1450,30 @@ class UDPTransport {
     /// fragment is recoverable whenever the final block's Q parity carries its
     /// 2-byte trailing length.
     private func recoverBlock(_ frameId: UInt32, blockIndex: UInt16, totalFragments: Int) {
-        guard totalFragments > 0,
-              let pParity = parityBuffers[frameId]?[blockIndex],
-              var frags = fragmentBuffers[frameId] else { return }
+        guard totalFragments > 0, var frags = fragmentBuffers[frameId] else { return }
+        let pParity = parityBuffers[frameId]?[blockIndex]
+        let qParity = qParityBuffers[frameId]?[blockIndex]
+        guard pParity != nil || qParity != nil else { return }
 
         let blockStart = Int(blockIndex) * Self.fecBlockSize
         guard blockStart < totalFragments else { return }
         let blockEnd = min(blockStart + Self.fecBlockSize, totalFragments)
         let lastFrameIndex = totalFragments - 1
 
-        // The P parity is always padded to the sender's payload size, so its
-        // length is the exact reference even when host and client run different
-        // MTUs (e.g. a jumbo host and a default-payload client).
-        let payloadSize = pParity.count
+        // Derive the sender's payload size from P parity (always padded to
+        // payloadSize), or from Q parity / an earlier full data fragment when
+        // P itself was lost in a burst.
+        guard let payloadSize = inferPayloadSize(
+            pParity: pParity, qParity: qParity, frags: frags,
+            blockEnd: blockEnd, totalFragments: totalFragments
+        ) else { return }
 
         var missing: [Int] = []
         for i in blockStart..<blockEnd where frags[UInt16(i)] == nil {
             missing.append(i)
         }
-        guard !missing.isEmpty else { return }
-        guard missing.count <= 2 else { return }
+        guard !missing.isEmpty, missing.count <= 2 else { return }
 
-        let qParity = qParityBuffers[frameId]?[blockIndex]
         let lastFragmentLength: Int? = {
             guard blockEnd == totalFragments,
                   let qParity,
@@ -1430,23 +1493,32 @@ class UDPTransport {
         }
 
         if missing.count == 1 {
-            var recovered = [UInt8](repeating: 0, count: payloadSize)
-            pParity.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-                for k in 0..<min(b.count, payloadSize) { recovered[k] ^= b[k] }
+            let missingIndex = missing[0]
+            let recovered: [UInt8]
+            if let pParity {
+                guard let bytes = recoverSingleFromP(
+                    pParity: pParity, frags: frags, blockRange: blockStart..<blockEnd,
+                    missingIndex: missingIndex, payloadSize: payloadSize
+                ) else { return }
+                recovered = bytes
+            } else if let qParity {
+                guard let bytes = recoverSingleFromQ(
+                    qParity: qParity, frags: frags, blockRange: blockStart..<blockEnd,
+                    missingIndex: missingIndex, payloadSize: payloadSize
+                ) else { return }
+                recovered = bytes
+            } else {
+                return
             }
-            for i in blockStart..<blockEnd where i != missing[0] {
-                guard let frag = frags[UInt16(i)] else { return }
-                xorInto(&recovered, fragment: frag, payloadSize: payloadSize)
-            }
-            let data = trim(recovered, for: missing[0])
-            frags[UInt16(missing[0])] = data
+            let data = trim(recovered, for: missingIndex)
+            frags[UInt16(missingIndex)] = data
             fragmentBuffers[frameId] = frags
             bufferedFragmentBytes += data.count
             _fecRecovered += 1
             return
         }
 
-        guard let qParity else { return }
+        guard let pParity, let qParity else { return }
         let missingA = missing[0]
         let missingB = missing[1]
         let coeffA = UInt8((missingA - blockStart) + 1)
@@ -1492,6 +1564,62 @@ class UDPTransport {
         fragmentBuffers[frameId] = frags
         bufferedFragmentBytes += dataA.count + dataB.count
         _fecRecovered += 2
+    }
+
+    private func inferPayloadSize(
+        pParity: Data?, qParity: Data?, frags: [UInt16: Data],
+        blockEnd: Int, totalFragments: Int
+    ) -> Int? {
+        if let pParity { return pParity.count }
+        guard let qParity else { return nil }
+        if blockEnd < totalFragments { return qParity.count }
+        let lastFrameIndex = UInt16(totalFragments - 1)
+        if let nonLast = frags.first(where: { $0.key < lastFrameIndex })?.value.count,
+           qParity.count == nonLast || qParity.count == nonLast + 2 {
+            return nonLast
+        }
+        return nil
+    }
+
+    private func recoverSingleFromP(
+        pParity: Data, frags: [UInt16: Data], blockRange: Range<Int>,
+        missingIndex: Int, payloadSize: Int
+    ) -> [UInt8]? {
+        var recovered = [UInt8](repeating: 0, count: payloadSize)
+        pParity.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            for k in 0..<min(b.count, payloadSize) { recovered[k] ^= b[k] }
+        }
+        for i in blockRange where i != missingIndex {
+            guard let frag = frags[UInt16(i)] else { return nil }
+            xorInto(&recovered, fragment: frag, payloadSize: payloadSize)
+        }
+        return recovered
+    }
+
+    private func recoverSingleFromQ(
+        qParity: Data, frags: [UInt16: Data], blockRange: Range<Int>,
+        missingIndex: Int, payloadSize: Int
+    ) -> [UInt8]? {
+        let blockStart = blockRange.lowerBound
+        let coeff = UInt8((missingIndex - blockStart) + 1)
+        let invCoeff = Self.gfInv(coeff)
+        var qSyndrome = [UInt8](repeating: 0, count: payloadSize)
+        qParity.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            for k in 0..<min(b.count, payloadSize) { qSyndrome[k] ^= b[k] }
+        }
+        for i in blockRange where i != missingIndex {
+            guard let frag = frags[UInt16(i)] else { return nil }
+            let products = Self.fecProducts[i - blockStart]
+            frag.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+                let n = min(b.count, payloadSize)
+                for k in 0..<n { qSyndrome[k] ^= products[Int(b[k])] }
+            }
+        }
+        var recovered = [UInt8](repeating: 0, count: payloadSize)
+        for k in 0..<payloadSize {
+            recovered[k] = Self.gfMul(qSyndrome[k], invCoeff)
+        }
+        return recovered
     }
 
     private func xorInto(_ target: inout [UInt8], fragment: Data, payloadSize: Int) {

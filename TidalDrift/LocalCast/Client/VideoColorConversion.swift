@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreVideo
 import simd
 
@@ -79,5 +80,45 @@ struct VideoColorConversion {
     func rgb(y: Float, cb: Float, cr: Float) -> SIMD3<Float> {
         let sample = SIMD4(y, cb, cr, 1)
         return SIMD3(simd_dot(red, sample), simd_dot(green, sample), simd_dot(blue, sample))
+    }
+}
+
+/// Target `CAMetalLayer` color space and EDR flag derived from a decoded
+/// `CVImageBuffer`'s color primaries and transfer function attachments.
+struct MetalColorSpaceSelection: Equatable, Sendable {
+    let colorSpaceName: String
+    let wantsExtendedDynamicRange: Bool
+
+    static let srgb = MetalColorSpaceSelection(
+        colorSpaceName: CGColorSpace.sRGB as String,
+        wantsExtendedDynamicRange: false
+    )
+    static let displayP3 = MetalColorSpaceSelection(
+        colorSpaceName: CGColorSpace.displayP3 as String,
+        wantsExtendedDynamicRange: false
+    )
+    static let hdr10PQ = MetalColorSpaceSelection(
+        colorSpaceName: CGColorSpace.itur_2100_PQ as String,
+        wantsExtendedDynamicRange: true
+    )
+
+    var cgColorSpace: CGColorSpace? {
+        CGColorSpace(name: colorSpaceName as CFString)
+    }
+
+    static func resolve(primaries: CFString?, transferFunction: CFString?) -> MetalColorSpaceSelection {
+        if transferFunction == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
+            return .hdr10PQ
+        }
+        if primaries == kCVImageBufferColorPrimaries_P3_D65 {
+            return .displayP3
+        }
+        return .srgb
+    }
+
+    static func resolve(imageBuffer: CVImageBuffer) -> MetalColorSpaceSelection {
+        let primaries = CVBufferCopyAttachment(imageBuffer, kCVImageBufferColorPrimariesKey, nil) as? String
+        let transfer = CVBufferCopyAttachment(imageBuffer, kCVImageBufferTransferFunctionKey, nil) as? String
+        return resolve(primaries: primaries as CFString?, transferFunction: transfer as CFString?)
     }
 }
