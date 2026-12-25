@@ -109,20 +109,44 @@ struct DeviceCardView: View {
     
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         let targetDevice = device
-        
-        for provider in providers {
-            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { (item, error) in
-                if let error = error {
+        return Self.collectDroppedFileURLs(from: providers) { urls in
+            TidalTransferWindow.shared.send(urls, to: [.peer(targetDevice)])
+        }
+    }
+
+    /// Collect all dropped file URLs from `providers` in drop order and invoke
+    /// `completion` once on the main queue so a multi-file drop enqueues one batch.
+    static func collectDroppedFileURLs(
+        from providers: [NSItemProvider],
+        completion: @escaping ([URL]) -> Void
+    ) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier("public.file-url") }
+        guard !fileProviders.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var resolved = [URL?](repeating: nil, count: fileProviders.count)
+
+        for (index, provider) in fileProviders.enumerated() {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, error in
+                defer { group.leave() }
+                if let error {
                     print("TidalDrop: Drop load error: \(error.localizedDescription)")
                     return
                 }
-                
                 let url: URL? = item as? URL ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
                 guard let fileURL = url, fileURL.isFileURL else { return }
-                DispatchQueue.main.async {
-                    TidalTransferWindow.shared.send([fileURL], to: [.peer(targetDevice)])
-                }
+                lock.lock()
+                resolved[index] = fileURL
+                lock.unlock()
             }
+        }
+
+        group.notify(queue: .main) {
+            let urls = resolved.compactMap { $0 }
+            guard !urls.isEmpty else { return }
+            completion(urls)
         }
         return true
     }

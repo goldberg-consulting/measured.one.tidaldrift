@@ -101,7 +101,7 @@ extension HostSession {
                 return { [weak self] urls in
                     guard let self, self.isRunning, self.sessionKey == key, self.hasActiveClient else { throw LocalCastError.hostNotReady }
                     return try await Task.detached(priority: .userInitiated) {
-                        try RemoteFileDrop.deliver(urls, to: destination)
+                        try RemoteFileDrop.deliver(urls, to: destination, allowDirectories: true)
                     }.value
                 }
             }
@@ -158,9 +158,30 @@ extension HostSession {
                     completion(.failure(ClipboardBulkError.cancelled))
                     return
                 }
-                let cacheDir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("TidalDriftClipboard", isDirectory: true)
-                self.clipboardBulkHost.expectPush(token: offer.token, kind: .files, offer: offer, cacheDir: cacheDir) { result in
+                self.clipboardBulkHost.expectPush(
+                    token: offer.token, kind: .files, offer: offer,
+                    cacheDir: ClipboardStagingCleanup.defaultRoot, isDrop: false
+                ) { result in
+                    switch result {
+                    case .success(.files(let urls)):
+                        completion(.success(urls))
+                    case .success(.data):
+                        completion(.failure(ClipboardBulkError.manifestMismatch))
+                    case .failure(let error):
+                        completion(.failure(error))
+                    }
+                }
+                self.sendClipboardPacket(type: .clipboardFetchRequest, payload: offer.token, copies: 3)
+            }
+            engine.fetchFilesForDrop = { [weak self] offer, completion in
+                guard let self else {
+                    completion(.failure(ClipboardBulkError.cancelled))
+                    return
+                }
+                self.clipboardBulkHost.expectPush(
+                    token: offer.token, kind: .files, offer: offer,
+                    cacheDir: ClipboardStagingCleanup.defaultRoot, isDrop: true
+                ) { result in
                     switch result {
                     case .success(.files(let urls)):
                         completion(.success(urls))

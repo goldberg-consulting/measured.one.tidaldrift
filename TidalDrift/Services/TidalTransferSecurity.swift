@@ -60,15 +60,22 @@ struct TidalTransferCipher {
 
     private mutating func nextNonce() throws -> AES.GCM.Nonce {
         guard sequence < UInt64.max else { throw TidalTransferChannel.Failure("Transfer record limit reached.") }
-        defer { sequence += 1 }
-        let bytes = Data(repeating: 0, count: 4) + withUnsafeBytes(of: sequence.bigEndian) { Data($0) }
+        let current = sequence
+        sequence += 1
+        var bytes = [UInt8](repeating: 0, count: 12)
+        withUnsafeBytes(of: current.bigEndian) { seqBytes in
+            for index in 0..<8 { bytes[4 + index] = seqBytes[index] }
+        }
         return try AES.GCM.Nonce(data: bytes)
     }
 
     mutating func seal(_ data: Data, as kind: Kind) throws -> Data {
         let nonce = try nextNonce()
         let box = try AES.GCM.seal(data, using: key, nonce: nonce, authenticating: Data([kind.rawValue]))
-        return box.ciphertext + box.tag
+        var record = Data(capacity: box.ciphertext.count + Self.tagBytes)
+        record.append(box.ciphertext)
+        record.append(box.tag)
+        return record
     }
 
     mutating func open(_ record: Data, as kind: Kind) throws -> Data {
@@ -99,6 +106,15 @@ actor TidalTransferSecureStream {
 
     func write(_ bytes: Data, as kind: Kind) async throws {
         try await channel.write(outbound.seal(bytes, as: kind))
+    }
+
+    func writePipelined(_ bytes: Data, as kind: Kind) async throws {
+        let sealed = try outbound.seal(bytes, as: kind)
+        try await channel.writePipelined(sealed)
+    }
+
+    func flush() async throws {
+        try await channel.flush()
     }
 
     func read(_ count: Int, as kind: Kind, seconds: Int = 60) async throws -> Data {

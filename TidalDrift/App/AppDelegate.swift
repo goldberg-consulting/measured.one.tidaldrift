@@ -108,6 +108,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Load initial data
         AppState.shared.loadTrustedDevices()
         AppState.shared.loadConnectionHistory()
+        DispatchQueue.global(qos: .utility).async {
+            ClipboardStagingCleanup.sweepStaleDirectories()
+        }
 
         // Start network services right away. We intentionally do NOT reset TCC
         // permissions or run shell commands on launch — those used to block

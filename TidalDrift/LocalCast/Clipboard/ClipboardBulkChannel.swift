@@ -1,89 +1,110 @@
+import Darwin
 import Foundation
 import Network
 import CryptoKit
 import OSLog
-import os
 
 /// One framed, sealed TCP stream of the clipboard bulk protocol.
-/// Wraps an NWConnection with async frame reads and writes, enforcing the
-/// frame-length cap and the seal rules (keyed sessions reject plaintext).
+/// Wraps `PipelinedTCPConnection` with async frame reads and pipelined writes,
+/// enforcing the frame-length cap and the seal rules (keyed sessions reject plaintext).
 final class ClipboardBulkStream: @unchecked Sendable {
-    private let connection: NWConnection
+    private let transport: PipelinedTCPConnection
     private let key: SymmetricKey?
-    private let queue: DispatchQueue
 
     init(connection: NWConnection, key: SymmetricKey?, queue: DispatchQueue) {
-        self.connection = connection
+        self.transport = PipelinedTCPConnection(connection: connection, queue: queue, maxInFlight: 4)
         self.key = key
-        self.queue = queue
     }
 
     func cancel() {
-        connection.cancel()
+        transport.cancel()
     }
 
     /// Wait until the connection is ready, or throw.
     func awaitReady(timeout: TimeInterval) async throws {
-        try await withDeadline(timeout) {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                // The handler can fire again after resolution (.cancelled
-                // following .ready); the lock guards the one-shot resume and
-                // satisfies strict concurrency for the captured state.
-                let finished = OSAllocatedUnfairLock(initialState: false)
-                self.connection.stateUpdateHandler = { state in
-                    let isTerminal: Bool
-                    switch state {
-                    // .waiting means no viable path right now (host gone, port
-                    // closed). For a LAN peer with a live session this will
-                    // not self-heal within our window; fail fast.
-                    case .ready, .failed, .cancelled, .waiting:
-                        isTerminal = true
-                    default:
-                        isTerminal = false
-                    }
-                    guard isTerminal else { return }
-                    let shouldResume = finished.withLock { alreadyFinished in
-                        if alreadyFinished { return false }
-                        alreadyFinished = true
-                        return true
-                    }
-                    guard shouldResume else { return }
-                    if case .ready = state {
-                        cont.resume()
-                    } else {
-                        cont.resume(throwing: ClipboardBulkError.connectionFailed)
-                    }
-                }
-                self.connection.start(queue: self.queue)
-            }
-        }
+        try await transport.awaitReady(
+            timeout: timeout,
+            timeoutError: ClipboardBulkError.timedOut,
+            failureError: ClipboardBulkError.connectionFailed
+        )
     }
 
-    func writeFrame(type: ClipboardBulkFrameType, body: Data, timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout) async throws {
+    func writeFrame(
+        type: ClipboardBulkFrameType,
+        body: Data,
+        timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout
+    ) async throws {
         guard let frame = ClipboardBulkFraming.encodeFrame(type: type, body: body, key: key) else {
             throw ClipboardBulkError.sealRejected
         }
-        try await withDeadline(timeout) {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                self.connection.send(content: frame, completion: .contentProcessed { error in
-                    if error != nil {
-                        cont.resume(throwing: ClipboardBulkError.connectionFailed)
-                    } else {
-                        cont.resume()
-                    }
-                })
-            }
+        try await transport.write(
+            frame,
+            timeout: timeout,
+            timeoutError: ClipboardBulkError.timedOut,
+            mapError: { _ in ClipboardBulkError.connectionFailed }
+        )
+    }
+
+    func writeChunkPipelined(
+        sequence: UInt32,
+        content: Data,
+        timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout
+    ) async throws {
+        guard let frame = ClipboardBulkFraming.encodeChunkFrame(sequence: sequence, content: content, key: key) else {
+            throw ClipboardBulkError.sealRejected
         }
+        try await transport.writePipelined(
+            frame,
+            timeout: timeout,
+            timeoutError: ClipboardBulkError.timedOut,
+            mapError: { _ in ClipboardBulkError.connectionFailed }
+        )
+    }
+
+    func writePrefixedPlaintextPipelined(
+        _ plaintext: Data,
+        timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout
+    ) async throws {
+        guard let frame = ClipboardBulkFraming.sealPrefixedFrame(plaintext, key: key) else {
+            throw ClipboardBulkError.sealRejected
+        }
+        try await transport.writePipelined(
+            frame,
+            timeout: timeout,
+            timeoutError: ClipboardBulkError.timedOut,
+            mapError: { _ in ClipboardBulkError.connectionFailed }
+        )
+    }
+
+    func flush() async throws {
+        try await transport.flush()
     }
 
     /// Read one frame. Returns nil on orderly remote close before any bytes.
-    func readFrame(timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout) async throws -> (type: ClipboardBulkFrameType, body: Data)? {
-        guard let header = try await receiveExactly(4, timeout: timeout, eofAllowed: true) else { return nil }
+    func readFrame(
+        timeout: TimeInterval = LocalCastConfiguration.clipboardIdleTimeout
+    ) async throws -> (type: ClipboardBulkFrameType, body: Data)? {
+        guard let header = try await transport.readExactly(
+            4,
+            timeout: timeout,
+            eofAllowed: true,
+            timeoutError: ClipboardBulkError.timedOut,
+            eofError: ClipboardBulkError.badFrame,
+            mapError: { _ in ClipboardBulkError.connectionFailed }
+        ) else { return nil }
+
         let length = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
         guard length > 0, Int(length) <= ClipboardBulkFraming.maxFrameLength else {
             throw ClipboardBulkError.frameTooLarge
         }
-        guard let sealed = try await receiveExactly(Int(length), timeout: timeout, eofAllowed: false) else {
+        guard let sealed = try await transport.readExactly(
+            Int(length),
+            timeout: timeout,
+            eofAllowed: false,
+            timeoutError: ClipboardBulkError.timedOut,
+            eofError: ClipboardBulkError.badFrame,
+            mapError: { _ in ClipboardBulkError.connectionFailed }
+        ) else {
             throw ClipboardBulkError.badFrame
         }
         guard let plaintext = ClipboardBulkFraming.unseal(sealed, key: key) else {
@@ -94,119 +115,129 @@ final class ClipboardBulkStream: @unchecked Sendable {
         }
         return frame
     }
-
-    /// Read exactly `count` bytes. `eofAllowed` permits a clean close before
-    /// the first byte (returns nil); a close mid-read always throws.
-    private func receiveExactly(_ count: Int, timeout: TimeInterval, eofAllowed: Bool) async throws -> Data? {
-        var buffer = Data()
-        var consecutiveEmptyReads = 0
-        while buffer.count < count {
-            let remaining = count - buffer.count
-            let piece = try await withDeadline(timeout) {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-                    self.connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, isComplete, error in
-                        if let data, !data.isEmpty {
-                            cont.resume(returning: data)
-                        } else if isComplete {
-                            cont.resume(returning: nil)
-                        } else if error != nil {
-                            cont.resume(throwing: ClipboardBulkError.connectionFailed)
-                        } else {
-                            cont.resume(returning: Data())
-                        }
-                    }
-                }
-            }
-            guard let piece else {
-                if buffer.isEmpty && eofAllowed { return nil }
-                throw ClipboardBulkError.badFrame
-            }
-            // An empty non-terminal read should not occur with a minimum
-            // length of 1; bound it so a misbehaving stack cannot spin us.
-            if piece.isEmpty {
-                consecutiveEmptyReads += 1
-                guard consecutiveEmptyReads <= 32 else { throw ClipboardBulkError.badFrame }
-                continue
-            }
-            consecutiveEmptyReads = 0
-            buffer.append(piece)
-        }
-        return buffer
-    }
-
-    /// Race an operation against a wall-clock deadline. The NWConnection
-    /// callbacks never observe Swift task cancellation on their own, so the
-    /// cancellation handler tears the connection down; that errors the pending
-    /// callback, resumes the continuation, and lets the child unwind. Without
-    /// it, a silent peer parks the operation child forever and the group never
-    /// returns, wedging the single-flight channel.
-    private func withDeadline<T: Sendable>(_ seconds: TimeInterval, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await withTaskCancellationHandler {
-                    try Task.checkCancellation()
-                    return try await operation()
-                } onCancel: {
-                    self.connection.cancel()
-                }
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw ClipboardBulkError.timedOut
-            }
-            guard let result = try await group.next() else { throw ClipboardBulkError.timedOut }
-            group.cancelAll()
-            return result
-        }
-    }
 }
 
 // MARK: - Content streaming
 
 enum ClipboardBulkTransfer {
+    private static let chunkHeaderBytes = 5 // 1-byte type tag + 4-byte BE sequence
+
     /// Stream `content` as chunk frames followed by a trailer. Chunks never
     /// span file boundaries, so the receiver can attribute every byte to the
     /// current manifest entry.
-    static func send(_ content: ClipboardBulkContent, over stream: ClipboardBulkStream) async throws {
+    static func send(
+        _ content: ClipboardBulkContent,
+        over stream: ClipboardBulkStream,
+        chunkSize: Int = ClipboardBulkFraming.chunkSize,
+        progress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async throws {
+        let effectiveChunk = max(1, min(chunkSize, ClipboardBulkFraming.chunkSize))
+        let totalBytes = content.totalBytes
         var hasher = SHA256()
-        var sequence: UInt32 = 0
+        var sentBytes: Int64 = 0
+        var lastReport = -Double.infinity
 
-        func sendSlice(_ slice: Data) async throws {
-            try Task.checkCancellation()
-            hasher.update(data: slice)
-            let body = ClipboardBulkFraming.encodeChunkBody(sequence: sequence, content: slice)
-            sequence &+= 1
-            try await stream.writeFrame(type: .chunk, body: body)
+        func reportProgress(force: Bool = false) {
+            guard let progress else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if force || now - lastReport >= 0.1 {
+                lastReport = now
+                progress(sentBytes, totalBytes)
+            }
         }
 
         switch content {
         case .data(_, let data):
+            var sequence: UInt32 = 0
             var offset = 0
             while offset < data.count {
-                let end = min(offset + ClipboardBulkFraming.chunkSize, data.count)
-                try await sendSlice(data.subdata(in: offset..<end))
+                try Task.checkCancellation()
+                let end = min(offset + effectiveChunk, data.count)
+                let slice = data[offset..<end]
+                hasher.update(data: slice)
+                try await stream.writeChunkPipelined(sequence: sequence, content: slice)
+                sequence &+= 1
+                sentBytes += Int64(slice.count)
+                reportProgress()
                 offset = end
             }
         case .files(let urls):
-            for url in urls {
-                guard let handle = try? FileHandle(forReadingFrom: url) else {
-                    throw ClipboardBulkError.fileUnreadable
-                }
-                defer { try? handle.close() }
-                while let slice = try handle.read(upToCount: ClipboardBulkFraming.chunkSize), !slice.isEmpty {
-                    try await sendSlice(slice)
-                }
+            let channel = DiskProducerAsyncConsumer(capacity: 4)
+            let ioQueue = DispatchQueue(label: "com.tidaldrift.clipboard.disk.read", qos: .userInitiated)
+            ioQueue.async {
+                produceFileFrames(urls: urls, chunkSize: effectiveChunk, into: channel)
+            }
+            defer { channel.cancel() }
+
+            while let plaintext = try await channel.next() {
+                try Task.checkCancellation()
+                let payload = plaintext.dropFirst(chunkHeaderBytes)
+                hasher.update(data: payload)
+                try await stream.writePrefixedPlaintextPipelined(plaintext)
+                sentBytes += Int64(payload.count)
+                reportProgress()
             }
         }
+
+        try await stream.flush()
+        reportProgress(force: true)
 
         let trailer = ClipboardBulkTrailer(sha256: Data(hasher.finalize()))
         try await stream.writeFrame(type: .trailer, body: try JSONEncoder().encode(trailer))
     }
 
+    private static func produceFileFrames(urls: [URL], chunkSize: Int, into channel: DiskProducerAsyncConsumer) {
+        var sequence: UInt32 = 0
+        do {
+            for url in urls {
+                let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                guard fd >= 0 else { throw ClipboardBulkError.fileUnreadable }
+                defer { close(fd) }
+                _ = fcntl(fd, F_RDAHEAD, 1)
+
+                while true {
+                    var plaintext = Data(count: chunkHeaderBytes + chunkSize)
+                    let bytesRead = readChunk(from: fd, into: &plaintext, maxBytes: chunkSize)
+                    if bytesRead < 0 {
+                        throw ClipboardBulkError.fileUnreadable
+                    }
+                    if bytesRead == 0 { break }
+
+                    plaintext.count = chunkHeaderBytes + bytesRead
+                    plaintext[0] = ClipboardBulkFrameType.chunk.rawValue
+                    var seqBE = sequence.bigEndian
+                    withUnsafeBytes(of: &seqBE) { seqBytes in
+                        for index in 0..<4 { plaintext[1 + index] = seqBytes[index] }
+                    }
+                    sequence &+= 1
+                    guard channel.push(plaintext) else { return }
+                }
+            }
+            channel.finish()
+        } catch {
+            channel.finish(error: error)
+        }
+    }
+
+    private static func readChunk(from fd: Int32, into buffer: inout Data, maxBytes: Int) -> Int {
+        var total = 0
+        while total < maxBytes {
+            let count = buffer.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: chunkHeaderBytes + total), maxBytes - total)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return -1
+            }
+            if count == 0 { break }
+            total += count
+        }
+        return total
+    }
+
     /// Receive chunk frames per `manifest` until the trailer, verifying the
-    /// monotonic sequence, byte accounting, and content digest. Files stream
-    /// to temporary siblings and move into `cacheDirectory` atomically only
-    /// after the digest verifies; a failed transfer leaves nothing behind.
+    /// monotonic sequence, byte accounting, and content digest.
     static func receive(
         manifest: ClipboardBulkManifest,
         over stream: ClipboardBulkStream,
@@ -232,6 +263,7 @@ enum ClipboardBulkTransfer {
         var expectedSequence: UInt32 = 0
         var receivedBytes: Int64 = 0
         var data = Data()
+        data.reserveCapacity(Int(manifest.totalBytes))
         while receivedBytes < manifest.totalBytes {
             try Task.checkCancellation()
             guard let frame = try await stream.readFrame(), frame.type == .chunk,
@@ -251,14 +283,12 @@ enum ClipboardBulkTransfer {
     }
 
     /// Sum of the per-file sizes a peer declared, or nil if any size is
-    /// negative, over the transfer cap, or the sum overflows. Each size is
-    /// range-checked before it is added: the sizes are peer-controlled Int64s,
-    /// and summing first with a trapping `+` let two stubs (Int64.max, 1)
-    /// crash the receiver.
+    /// negative, over the transfer cap, or the sum overflows.
     static func declaredTotal(of stubs: [ClipboardFileStub]) -> Int64? {
         var total: Int64 = 0
         for stub in stubs {
             guard stub.size >= 0, stub.size <= LocalCastConfiguration.clipboardMaxTransferBytes else { return nil }
+            if stub.isDirectory == true, stub.size != 0 { return nil }
             let (sum, overflow) = total.addingReportingOverflow(stub.size)
             guard !overflow, sum <= LocalCastConfiguration.clipboardMaxTransferBytes else { return nil }
             total = sum
@@ -266,11 +296,46 @@ enum ClipboardBulkTransfer {
         return total
     }
 
-    /// Files branch of `receive`. Per-file sizes come from the peer's
-    /// manifest, so they are validated against the declared total, which was
-    /// itself validated against the transfer cap; without this a manifest
-    /// declaring a tiny total with huge per-file sizes streams unbounded
-    /// bytes to disk.
+    private struct ValidatedEntry: Sendable {
+        let components: [String]
+        let isDirectory: Bool
+        let size: Int64
+    }
+
+    private static func validateTreeStubs(_ stubs: [ClipboardFileStub]) throws -> [ValidatedEntry] {
+        var seenCanonical: Set<String> = []
+        var createdDirs: Set<String> = []
+        var validated: [ValidatedEntry] = []
+        validated.reserveCapacity(stubs.count)
+
+        for stub in stubs {
+            let rawPath = stub.relativePath ?? stub.name
+            guard let parts = ClipboardDropScanner.sanitizeRelativePath(rawPath) else {
+                throw ClipboardBulkError.manifestMismatch
+            }
+            let joined = parts.joined(separator: "/")
+            let canonical = joined
+                .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                .precomposedStringWithCanonicalMapping
+            guard seenCanonical.insert(canonical).inserted else {
+                throw ClipboardBulkError.manifestMismatch
+            }
+            if parts.count > 1 {
+                let parent = parts.dropLast().joined(separator: "/")
+                guard createdDirs.contains(parent) else {
+                    throw ClipboardBulkError.manifestMismatch
+                }
+            }
+            let isDir = stub.isDirectory == true
+            if isDir {
+                guard stub.size == 0 else { throw ClipboardBulkError.manifestMismatch }
+                createdDirs.insert(joined)
+            }
+            validated.append(ValidatedEntry(components: parts, isDirectory: isDir, size: stub.size))
+        }
+        return validated
+    }
+
     private static func receiveFiles(
         stubs: [ClipboardFileStub],
         manifest: ClipboardBulkManifest,
@@ -283,54 +348,190 @@ enum ClipboardBulkTransfer {
             throw ClipboardBulkError.limitExceeded
         }
 
-        var hasher = SHA256()
-        var expectedSequence: UInt32 = 0
+        let isTree = stubs.contains { $0.relativePath != nil || $0.isDirectory == true }
+        let validatedEntries: [ValidatedEntry]?
+        if isTree {
+            validatedEntries = try validateTreeStubs(stubs)
+        } else {
+            for stub in stubs where ClipboardBulkFraming.sanitizeFileName(stub.name) == nil {
+                throw ClipboardBulkError.manifestMismatch
+            }
+            validatedEntries = nil
+        }
 
         let staging = cacheDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        var finished: [(name: String, temp: URL)] = []
         var failed = true
         defer { if failed { try? FileManager.default.removeItem(at: staging) } }
 
-        for stub in stubs {
-            guard let safeName = ClipboardBulkFraming.sanitizeFileName(stub.name) else {
-                throw ClipboardBulkError.manifestMismatch
-            }
-            let temp = staging.appendingPathComponent(UUID().uuidString)
-            FileManager.default.createFile(atPath: temp.path, contents: nil)
-            guard let handle = try? FileHandle(forWritingTo: temp) else {
-                throw ClipboardBulkError.fileUnreadable
-            }
-            defer { try? handle.close() }
-            var remaining = stub.size
-            while remaining > 0 {
-                try Task.checkCancellation()
-                guard let frame = try await stream.readFrame(), frame.type == .chunk,
-                      let chunk = ClipboardBulkFraming.decodeChunkBody(frame.body),
-                      chunk.sequence == expectedSequence,
-                      Int64(chunk.content.count) <= remaining else {
-                    try? handle.close()
-                    throw ClipboardBulkError.badFrame
+        let channel = AsyncProducerDiskConsumer(capacity: 4)
+        let ioQueue = DispatchQueue(label: "com.tidaldrift.clipboard.disk.write", qos: .userInitiated)
+        let writerTask = Task<Result<[URL], Error>, Never> {
+            await withCheckedContinuation { cont in
+                ioQueue.async {
+                    let outcome: Result<[URL], Error>
+                    if let validatedEntries {
+                        outcome = writeStagedTree(entries: validatedEntries, into: staging, channel: channel)
+                    } else {
+                        outcome = writeStagedFlatFiles(stubs: stubs, into: staging, channel: channel)
+                    }
+                    cont.resume(returning: outcome)
                 }
-                expectedSequence &+= 1
-                hasher.update(data: chunk.content)
-                try handle.write(contentsOf: chunk.content)
-                remaining -= Int64(chunk.content.count)
             }
-            try handle.close()
-            finished.append((safeName, temp))
         }
+
+        let (hasher, readError) = await streamChunks(for: stubs, over: stream, into: channel)
+
+        let writeResult = await writerTask.value
+        if let readError { throw readError }
+        let urls = try writeResult.get()
 
         try await verifyTrailer(stream: stream, hasher: hasher)
-
-        var urls: [URL] = []
-        for entry in finished {
-            let destination = ClipboardBulkFraming.collisionFreeURL(for: entry.name, in: staging)
-            try FileManager.default.moveItem(at: entry.temp, to: destination)
-            urls.append(destination)
-        }
         failed = false
         return .files(urls)
+    }
+
+    private static func streamChunks(
+        for stubs: [ClipboardFileStub],
+        over stream: ClipboardBulkStream,
+        into channel: AsyncProducerDiskConsumer
+    ) async -> (SHA256, Error?) {
+        var hasher = SHA256()
+        var expectedSequence: UInt32 = 0
+        do {
+            for stub in stubs where stub.isDirectory != true {
+                var remaining = stub.size
+                while remaining > 0 {
+                    try Task.checkCancellation()
+                    guard let frame = try await stream.readFrame(), frame.type == .chunk,
+                          let chunk = ClipboardBulkFraming.decodeChunkBody(frame.body),
+                          chunk.sequence == expectedSequence,
+                          Int64(chunk.content.count) <= remaining else {
+                        throw ClipboardBulkError.badFrame
+                    }
+                    expectedSequence &+= 1
+                    hasher.update(data: chunk.content)
+                    try await channel.push(chunk.content)
+                    remaining -= Int64(chunk.content.count)
+                }
+            }
+            channel.finish()
+            return (hasher, nil)
+        } catch {
+            channel.finish(error: error)
+            return (hasher, error)
+        }
+    }
+
+    private static func writeStagedFlatFiles(
+        stubs: [ClipboardFileStub],
+        into staging: URL,
+        channel: AsyncProducerDiskConsumer
+    ) -> Result<[URL], Error> {
+        var urls: [URL] = []
+        urls.reserveCapacity(stubs.count)
+        do {
+            for stub in stubs {
+                guard let safeName = ClipboardBulkFraming.sanitizeFileName(stub.name) else {
+                    throw ClipboardBulkError.manifestMismatch
+                }
+                let destination = ClipboardBulkFraming.collisionFreeURL(for: safeName, in: staging)
+                let fd = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                guard fd >= 0 else { throw ClipboardBulkError.fileUnreadable }
+                var needsClose = true
+                defer { if needsClose { close(fd) } }
+                try drainFileBytes(size: stub.size, into: fd, from: channel)
+                needsClose = false
+                guard close(fd) == 0 else { throw ClipboardBulkError.fileUnreadable }
+                urls.append(destination)
+            }
+            return .success(urls)
+        } catch {
+            channel.fail(error)
+            return .failure(error)
+        }
+    }
+
+    private static func writeStagedTree(
+        entries: [ValidatedEntry],
+        into staging: URL,
+        channel: AsyncProducerDiskConsumer
+    ) -> Result<[URL], Error> {
+        let rootFD = open(staging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            channel.fail(ClipboardBulkError.fileUnreadable)
+            return .failure(ClipboardBulkError.fileUnreadable)
+        }
+        defer { close(rootFD) }
+
+        var topLevelURLs: [URL] = []
+        do {
+            for entry in entries {
+                let relative = entry.components.joined(separator: "/")
+                if entry.isDirectory {
+                    let parentFD = entry.components.count == 1 ? dup(rootFD) :
+                        openat(
+                            rootFD,
+                            entry.components.dropLast().joined(separator: "/"),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
+                        )
+                    guard parentFD >= 0 else { throw ClipboardBulkError.fileUnreadable }
+                    defer { close(parentFD) }
+                    guard let leaf = entry.components.last,
+                          mkdirat(parentFD, leaf, 0o700) == 0 else {
+                        throw ClipboardBulkError.fileUnreadable
+                    }
+                } else {
+                    let fd = openat(rootFD, relative, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
+                    guard fd >= 0 else { throw ClipboardBulkError.fileUnreadable }
+                    var needsClose = true
+                    defer { if needsClose { close(fd) } }
+                    try drainFileBytes(size: entry.size, into: fd, from: channel)
+                    needsClose = false
+                    guard close(fd) == 0 else { throw ClipboardBulkError.fileUnreadable }
+                }
+
+                if entry.components.count == 1 {
+                    topLevelURLs.append(staging.appendingPathComponent(entry.components[0], isDirectory: entry.isDirectory))
+                }
+            }
+            return .success(topLevelURLs)
+        } catch {
+            channel.fail(error)
+            return .failure(error)
+        }
+    }
+
+    private static func drainFileBytes(size: Int64, into fd: Int32, from channel: AsyncProducerDiskConsumer) throws {
+        var remaining = size
+        while remaining > 0 {
+            switch channel.pop() {
+            case .success(let chunk?):
+                guard Int64(chunk.count) <= remaining else { throw ClipboardBulkError.badFrame }
+                try writeAll(chunk, to: fd)
+                remaining -= Int64(chunk.count)
+            case .success(nil):
+                throw ClipboardBulkError.badFrame
+            case .failure(let error):
+                throw error
+            }
+        }
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw ClipboardBulkError.fileUnreadable
+                }
+                guard written > 0 else { throw ClipboardBulkError.fileUnreadable }
+                offset += written
+            }
+        }
     }
 
     private static func verifyTrailer(stream: ClipboardBulkStream, hasher: SHA256) async throws {

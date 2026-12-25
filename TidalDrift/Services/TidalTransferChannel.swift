@@ -6,13 +6,21 @@ protocol TidalTransferLink: Sendable {
     func connect() async throws
     func cancel()
     func write(_ data: Data) async throws
+    func writePipelined(_ data: Data) async throws
+    func flush() async throws
     func read(_ count: Int, seconds: Int) async throws -> Data
+}
+
+extension TidalTransferLink {
+    func writePipelined(_ data: Data) async throws { try await write(data) }
+    func flush() async throws {}
 }
 
 /// One bounded TCP stream. The magic is outside v1 TidalDrop's legal header
 /// lengths, so an older receiver closes before any names or payload are sent.
 final class TidalTransferChannel: Sendable {
     static let magic = Data("TTB2".utf8)
+    static func tcpParameters() -> NWParameters { TransferTCPParameters.make() }
     enum Reply: UInt8 { case ready = 1, accepted, saved, unavailable, declined, failed }
     struct Failure: LocalizedError {
         let text: String
@@ -30,6 +38,8 @@ final class TidalTransferChannel: Sendable {
     func connect() async throws { try await link.connect() }
     func cancel() { link.cancel() }
     func write(_ data: Data) async throws { try await link.write(data) }
+    func writePipelined(_ data: Data) async throws { try await link.writePipelined(data) }
+    func flush() async throws { try await link.flush() }
     func read(_ count: Int, seconds: Int = 60) async throws -> Data {
         try await link.read(count, seconds: seconds)
     }
@@ -100,7 +110,7 @@ final class TidalTransferChannel: Sendable {
         var lastUpdate = -Double.infinity
         try await TidalTransferBatch.send(plan, write: { chunk in
             digest.update(data: chunk)
-            try await stream.write(chunk, as: .content)
+            try await stream.writePipelined(chunk, as: .content)
             sent += Int64(chunk.count)
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastUpdate >= 0.12 {
@@ -108,6 +118,7 @@ final class TidalTransferChannel: Sendable {
                 await status("Sending…", Double(sent) / Double(max(1, plan.total)))
             }
         }, progress: { _ in })
+        try await stream.flush()
         try Task.checkCancellation()
         await status("Waiting for the saved copy…", nil)
         try Task.checkCancellation()
@@ -170,80 +181,59 @@ final class TidalTransferChannel: Sendable {
 
 private final class TidalTransferTCP: TidalTransferLink {
     typealias Failure = TidalTransferChannel.Failure
-    let connection: NWConnection
-    init(_ connection: NWConnection) { self.connection = connection }
-    func cancel() { connection.cancel() }
+    private let transport: PipelinedTCPConnection
 
-    private func bounded<T: Sendable>(_ seconds: Int, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await withTaskCancellationHandler {
-                    try Task.checkCancellation()
-                    return try await body()
-                } onCancel: { self.cancel() }
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(seconds))
-                throw Failure("The other Mac didn’t respond in time.")
-            }
-            defer { group.cancelAll() }
-            guard let value = try await group.next() else { throw CancellationError() }
-            return value
-        }
+    init(_ connection: NWConnection) {
+        let queue = DispatchQueue(label: "com.tidaldrift.transfer.peer", qos: .userInitiated)
+        self.transport = PipelinedTCPConnection(connection: connection, queue: queue, maxInFlight: 4)
     }
 
+    func cancel() { transport.cancel() }
+
     func connect() async throws {
-        try await bounded(6) {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let once = AtomicFlag()
-                self.connection.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        if once.compareAndSwap(expected: false, desired: true) { cont.resume() }
-                    case .failed, .waiting, .cancelled:
-                        if once.compareAndSwap(expected: false, desired: true) {
-                            cont.resume(throwing: Failure("Couldn’t reach Tidal Transfer on that Mac."))
-                        }
-                    default: break
-                    }
-                }
-                self.connection.start(queue: DispatchQueue(label: "com.tidaldrift.transfer.peer", qos: .userInitiated))
-            }
-        }
+        try await transport.awaitReady(
+            timeout: 6,
+            timeoutError: Failure("The other Mac didn’t respond in time."),
+            failureError: Failure("Couldn’t reach Tidal Transfer on that Mac.")
+        )
     }
 
     func write(_ data: Data) async throws {
-        try await bounded(60) {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                self.connection.send(content: data, completion: .contentProcessed { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                })
-            }
-        }
+        try await transport.write(
+            data,
+            timeout: 60,
+            timeoutError: Failure("The other Mac didn’t respond in time."),
+            mapError: { $0 }
+        )
+    }
+
+    func writePipelined(_ data: Data) async throws {
+        try await transport.writePipelined(
+            data,
+            timeout: 60,
+            timeoutError: Failure("The other Mac didn’t respond in time."),
+            mapError: { $0 }
+        )
+    }
+
+    func flush() async throws {
+        try await transport.flush()
     }
 
     func read(_ count: Int, seconds: Int = 60) async throws -> Data {
-        guard count > 0, count <= TidalTransferBatch.maxManifestBytes + TidalTransferCipher.tagBytes else { throw Failure("Invalid batch length.") }
-        // A single deadline covers even a peer that only sends one byte at a time.
-        return try await bounded(seconds) {
-            var buffer = Data()
-            while buffer.count < count {
-                let needed = count - buffer.count
-                let part: Data = try await withCheckedThrowingContinuation { cont in
-                    self.connection.receive(minimumIncompleteLength: needed, maximumLength: needed) { data, _, _, error in
-                        if let error {
-                            cont.resume(throwing: error)
-                        } else if let data, !data.isEmpty {
-                            cont.resume(returning: data)
-                        } else {
-                            cont.resume(throwing: Failure("The other Mac closed the connection."))
-                        }
-                    }
-                }
-                if part.count == count { return part }
-                buffer.append(part)
-            }
-            return buffer
+        guard count > 0, count <= TidalTransferBatch.maxManifestBytes + TidalTransferCipher.tagBytes else {
+            throw Failure("Invalid batch length.")
         }
+        guard let data = try await transport.readExactly(
+            count,
+            timeout: TimeInterval(seconds),
+            eofAllowed: false,
+            timeoutError: Failure("The other Mac didn’t respond in time."),
+            eofError: Failure("The other Mac closed the connection."),
+            mapError: { $0 }
+        ) else {
+            throw Failure("The other Mac closed the connection.")
+        }
+        return data
     }
 }

@@ -1,12 +1,18 @@
 import AppKit
 import OSLog
 
+/// Status category for clipboard paste and file-drop banners in the viewer.
+enum ClipboardActionStatusKind: Equatable {
+    case inProgress
+    case success
+    case error
+}
+
 /// Role-agnostic clipboard sync core, owned by both `HostSession` and
 /// `ClientSession`. Watches the local pasteboard while a session is active,
 /// decides inline versus bulk, applies remote updates, and suppresses echoes.
-/// The owning session supplies the transport hooks. Main actor: NSPasteboard
-/// is not safe from arbitrary queues, and the poll interval (0.5 s, the rate
-/// the legacy service used) is negligible next to 60 fps video.
+/// Targeted file drops (`dropPoint != nil`) run in an isolated lane so host or
+/// client clipboard changes never abort an in-flight drop transfer.
 @MainActor
 final class ClipboardSyncEngine {
     struct OutboundBulk {
@@ -18,41 +24,31 @@ final class ClipboardSyncEngine {
 
     // MARK: - Hooks supplied by the owning session
 
-    /// Send one clipboardUpdate packet to the peer. The engine calls this
-    /// three times per update (input-event precedent); the receiver dedups.
     var sendUpdate: ((ClipboardUpdatePayload) -> Void)?
-    /// Install outbound bulk content so the peer can fetch it (host: listener
-    /// offer slot; client: registry answered on clipboardFetchRequest).
     var publishOutbound: ((OutboundBulk) -> Void)?
-    /// Invalidate the previous outbound offer and any transfer in flight.
     var cancelOutbound: (() -> Void)?
-    /// Resolve an eager image or large-text offer.
+    var publishDropOutbound: ((OutboundBulk) -> Void)?
+    var cancelDropOutbound: (() -> Void)?
     var fetchEager: ((ClipboardBulkOffer, ClipboardContentKind, @escaping (Result<ClipboardBulkReceived, Error>) -> Void) -> Void)?
-    /// Resolve a file offer at paste time, delivering staged URLs in offer order.
     var fetchFilesForPaste: ((ClipboardBulkOffer, @escaping (Result<[URL], Error>) -> Void) -> Void)?
-    /// Whether the bulk (TCP) channel may be used. Bulk needs a keyed session:
-    /// on a keyless one the offer token rides in a sniffable UDP packet and
-    /// the listener has no cryptographic gate, so any LAN host could fetch the
-    /// offered content or push into an armed slot. Keyless sessions sync
-    /// inline (small text and images) only.
+    var fetchFilesForDrop: ((ClipboardBulkOffer, @escaping (Result<[URL], Error>) -> Void) -> Void)?
     var isBulkSyncAllowed: (() -> Bool)?
-    /// Execute Paste on the host after the clipboard has been applied.
+    var allowFolderDrops: (() -> Bool)?
     var performPaste: ((UInt64) throws -> Void)?
-    /// Capture the intended host focus when an offer arrives. The returned
-    /// validator rejects a delayed paste if its app/window/control changed.
     var preparePasteTarget: (() throws -> (() throws -> Void))?
     typealias FileDropDelivery = ([URL]) async throws -> [URL]
-    /// Resolve the drop destination before a potentially slow download starts.
     var prepareFileDrop: ((ClipboardDropPoint) throws -> FileDropDelivery)?
     var sendActionResult: ((ClipboardActionResult) -> Void)?
-    var actionStatusChanged: ((String) -> Void)?
+    var actionStatusChanged: ((String, ClipboardActionStatusKind) -> Void)?
 
     private let logger = Logger(subsystem: "com.tidaldrift", category: "ClipboardSyncEngine")
     private let pasteboard: ClipboardBoard
     private let isSyncEnabled: @MainActor () -> Bool
     private var pendingRemoteUpdateID: UUID?
     private var pendingRemoteAction: ClipboardUpdatePayload?
+    private var pendingRemoteDrop: ClipboardUpdatePayload?
     private var outgoingActionID: UUID?
+    private var outgoingDropID: UUID?
     private var completedActions: [UUID: ClipboardActionResult] = [:]
     private var runID = UUID()
     private var outboundRevision: UInt64 = 0
@@ -60,30 +56,24 @@ final class ClipboardSyncEngine {
     private var remoteRevision: UInt64 = 0
     private var retiredRemoteSenders: Set<UUID> = []
     private var updateSendTask: Task<Void, Never>?
+    private var dropSendTask: Task<Void, Never>?
     private var wasSyncEnabled = false
     private var timer: Timer?
     private var lastChangeCount = 0
     private var lastAppliedDigest: Data?
-    /// When the last remote apply happened. The outbound digest gate only
-    /// suppresses within a short window after an apply: its sole job is the
-    /// app-rewrite echo (an app observing our write and re-writing the same
-    /// content with a new change count), which happens promptly. An unbounded
-    /// gate would swallow the user deliberately re-copying that content for
-    /// the rest of the session.
     private var lastAppliedAt: Date = .distantPast
     private static let appliedEchoWindow: TimeInterval = 2.0
+    private static let inlineOfferFileLimit = 64
+    private static let inlineOfferByteLimit = 12 * 1024
     private var recentUpdateIds: [UUID] = []
     private var promiseDelegate: ClipboardFilePromiseDelegate?
+    private var eagerStagedDirectories: [URL] = []
     private(set) var isRunning = false
 
-    /// File offers received from the host are promises rather than local URLs.
-    /// Pasting them back into that host can use its existing clipboard directly.
     var isCurrentClipboardFromPeer: Bool {
         lastAppliedDigest != nil && pasteboard.changeCount == lastChangeCount
     }
 
-    // AppKit can return nil despite its non-optional declaration when the
-    // pasteboard server is inaccessible. Check before protocol dispatch.
     convenience init?(systemPasteboard: NSPasteboard? = NSPasteboard.general) {
         guard let systemPasteboard else { return nil }
         self.init(pasteboard: systemPasteboard)
@@ -100,7 +90,6 @@ final class ClipboardSyncEngine {
         runID = UUID()
         outboundRevision = 0
         wasSyncEnabled = isSyncEnabled()
-        // Whatever was copied before the session started stays private.
         lastChangeCount = pasteboard.changeCount
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.checkPasteboard() }
@@ -113,18 +102,24 @@ final class ClipboardSyncEngine {
         isRunning = false
         pendingRemoteUpdateID = nil
         pendingRemoteAction = nil
+        pendingRemoteDrop = nil
         outgoingActionID = nil
+        outgoingDropID = nil
         completedActions.removeAll()
         remoteSenderID = nil
         remoteRevision = 0
         retiredRemoteSenders.removeAll()
         updateSendTask?.cancel()
         updateSendTask = nil
+        dropSendTask?.cancel()
+        dropSendTask = nil
         timer?.invalidate()
         timer = nil
         promiseDelegate?.invalidate()
         promiseDelegate = nil
         cancelOutbound?()
+        cancelDropOutbound?()
+        cleanEagerStaging()
         lastAppliedDigest = nil
         recentUpdateIds.removeAll()
         logger.info("📋 Clipboard sync engine stopped")
@@ -136,10 +131,10 @@ final class ClipboardSyncEngine {
         guard isRunning else { return }
         let enabled = isSyncEnabled()
         if !enabled || !wasSyncEnabled {
-            // Copies made with sync disabled remain private after re-enabling.
             lastChangeCount = pasteboard.changeCount
             if wasSyncEnabled != enabled {
                 supersedePendingContent()
+                if !enabled { supersedePendingDrop() }
                 lastAppliedDigest = nil
             }
             wasSyncEnabled = enabled
@@ -150,13 +145,10 @@ final class ClipboardSyncEngine {
         lastChangeCount = count
 
         guard let snapshot = ClipboardPasteboard.capture(from: pasteboard) else {
-            // Concealed or unsupported content still invalidates an older offer.
             supersedePendingContent()
             lastAppliedDigest = nil
             return
         }
-        // Echo gate: the content we just applied from the peer, rewritten by
-        // an app that bumps the change count. Time-boxed; see lastAppliedAt.
         if snapshot.digest == lastAppliedDigest,
            Date().timeIntervalSince(lastAppliedAt) < Self.appliedEchoWindow {
             return
@@ -166,26 +158,36 @@ final class ClipboardSyncEngine {
 
     /// Explicit user gesture; does not replace or expose the sender's clipboard.
     func receiveDrop(from source: ClipboardBoard, at point: ClipboardDropPoint? = nil) -> Bool {
-        // Reject a mixed file/folder drop as a whole rather than silently
-        // transferring only some items (or sending a folder's name as text).
-        let urls = source.clipboardFileURLs
-        if !urls.isEmpty,
-           !urls.allSatisfy({ (try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map {
-               $0.isRegularFile == true && $0.isSymbolicLink != true
-           } == true }) { return false }
-        guard isRunning, isSyncEnabled(), isBulkSyncAllowed?() == true,
-              let snapshot = ClipboardPasteboard.capture(from: source),
-              snapshot.totalContentBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else { return false }
+        guard isRunning, isSyncEnabled(), isBulkSyncAllowed?() == true else { return false }
         if let point, !point.isValid { return false }
-        if snapshot.kind == .files,
-           makeOutbound(updateId: UUID(), snapshot: snapshot) == nil { return false }
+
+        let snapshot: ClipboardSnapshot?
+        if point != nil {
+            snapshot = ClipboardPasteboard.captureTargetedDrop(
+                from: source,
+                allowDirectories: allowFolderDrops?() ?? true
+            )
+        } else {
+            let urls = source.clipboardFileURLs
+            if !urls.isEmpty,
+               !urls.allSatisfy({ (try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map {
+                   $0.isRegularFile == true && $0.isSymbolicLink != true
+               } == true }) { return false }
+            snapshot = ClipboardPasteboard.capture(from: source)
+        }
+
+        guard let snapshot,
+              snapshot.totalContentBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else { return false }
+
+        if snapshot.kind == .files, let point {
+            return broadcastTargetedDrop(snapshot, dropPoint: point)
+        }
+        if snapshot.kind == .files, makeOutbound(updateId: UUID(), snapshot: snapshot) == nil { return false }
         lastChangeCount = pasteboard.changeCount
-        return broadcast(snapshot, eagerFiles: snapshot.kind == .files,
-                         dropPoint: snapshot.kind == .files ? point : nil)
+        return broadcast(snapshot, eagerFiles: snapshot.kind == .files, dropPoint: nil)
     }
 
-    /// User-requested Paste may share content copied before connection. The
-    /// polling path deliberately never does that automatically.
+    /// User-requested Paste may share content copied before connection.
     func sendPaste(modifiers: UInt64) -> Bool {
         guard isRunning, isSyncEnabled(),
               let snapshot = ClipboardPasteboard.capture(from: pasteboard) else { return false }
@@ -193,13 +195,35 @@ final class ClipboardSyncEngine {
         return broadcast(snapshot, eagerFiles: snapshot.kind == .files, pasteModifiers: modifiers)
     }
 
+    private func broadcastTargetedDrop(_ snapshot: ClipboardSnapshot, dropPoint: ClipboardDropPoint) -> Bool {
+        guard isBulkSyncAllowed?() == true else { return false }
+        let updateId = UUID()
+        guard let outbound = makeOutbound(updateId: updateId, snapshot: snapshot) else { return false }
+        supersedePendingDrop()
+        outboundRevision += 1
+
+        if let publishDropOutbound {
+            publishDropOutbound(outbound)
+        } else {
+            publishOutbound?(outbound)
+        }
+
+        let offer = makeBulkOffer(for: outbound, allowCompactManifest: true)
+        let payload = ClipboardUpdatePayload(
+            updateId: updateId, kind: .files,
+            text: nil, rtf: nil, png: nil,
+            bulk: offer, digest: snapshot.digest, eagerFiles: true,
+            pasteModifiers: nil, dropPoint: dropPoint,
+            senderID: runID, revision: outboundRevision
+        )
+        sendDrop(payload)
+        return true
+    }
+
     @discardableResult
     private func broadcast(_ snapshot: ClipboardSnapshot, eagerFiles: Bool = false,
                            pasteModifiers: UInt64? = nil, dropPoint: ClipboardDropPoint? = nil) -> Bool {
-        // A newer copy supersedes whatever was offered or in flight.
         supersedePendingContent()
-        // The local pasteboard has moved on, so the receive-side duplicate
-        // gate must not keep suppressing the content it once applied.
         lastAppliedDigest = nil
 
         let updateId = UUID()
@@ -226,11 +250,7 @@ final class ClipboardSyncEngine {
 
         guard let outbound = makeOutbound(updateId: updateId, snapshot: snapshot) else { return false }
         publishOutbound?(outbound)
-        let offer = ClipboardBulkOffer(
-            token: outbound.token,
-            totalBytes: outbound.manifest.totalBytes,
-            files: outbound.manifest.files
-        )
+        let offer = makeBulkOffer(for: outbound, allowCompactManifest: false)
         send(ClipboardUpdatePayload(
             updateId: updateId, kind: snapshot.kind,
             text: nil, rtf: nil, png: nil,
@@ -241,15 +261,37 @@ final class ClipboardSyncEngine {
         return true
     }
 
+    private func makeBulkOffer(for outbound: OutboundBulk, allowCompactManifest: Bool) -> ClipboardBulkOffer {
+        if allowCompactManifest, let files = outbound.manifest.files {
+            let hasFolders = files.contains { $0.isDirectory == true || $0.relativePath != nil }
+            let encodedSize = (try? JSONEncoder().encode(files))?.count ?? Int.max
+            if hasFolders || files.count > Self.inlineOfferFileLimit || encodedSize > Self.inlineOfferByteLimit {
+                return ClipboardBulkOffer(
+                    token: outbound.token,
+                    totalBytes: outbound.manifest.totalBytes,
+                    files: nil,
+                    manifestDigest: ClipboardBulkManifest.filesDigest(files),
+                    entryCount: files.count
+                )
+            }
+        }
+        return ClipboardBulkOffer(
+            token: outbound.token,
+            totalBytes: outbound.manifest.totalBytes,
+            files: outbound.manifest.files
+        )
+    }
+
     private func makeOutbound(updateId: UUID, snapshot: ClipboardSnapshot) -> OutboundBulk? {
         let content: ClipboardBulkContent
+        let stubs = snapshot.fileStubs
         switch snapshot.kind {
         case .files:
-            guard snapshot.fileURLs.count <= LocalCastConfiguration.clipboardMaxFiles else {
-                logger.info("📋 Copy skipped: \(snapshot.fileURLs.count) files exceeds the \(LocalCastConfiguration.clipboardMaxFiles)-file limit")
+            guard !stubs.isEmpty, stubs.count <= LocalCastConfiguration.clipboardMaxFiles else {
+                logger.info("📋 Copy skipped: \(stubs.count) items exceeds the \(LocalCastConfiguration.clipboardMaxFiles)-entry limit")
                 return nil
             }
-            content = .files(snapshot.fileURLs)
+            content = .files(snapshot.regularFileURLs)
         case .image:
             guard let png = snapshot.png else { return nil }
             content = .data(kind: .image, data: png)
@@ -259,8 +301,8 @@ final class ClipboardSyncEngine {
             content = .data(kind: .text, data: encoded)
         }
 
-        let totalBytes = content.totalBytes
-        guard (totalBytes > 0 || snapshot.kind == .files),
+        let totalBytes = snapshot.kind == .files ? snapshot.totalContentBytes : content.totalBytes
+        guard totalBytes > 0 || snapshot.kind == .files,
               totalBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else {
             logger.info("📋 Copy skipped: \(totalBytes) bytes exceeds the transfer limit")
             return nil
@@ -270,56 +312,89 @@ final class ClipboardSyncEngine {
             updateId: updateId,
             kind: snapshot.kind,
             totalBytes: totalBytes,
-            files: snapshot.kind == .files ? snapshot.fileStubs : nil
+            files: snapshot.kind == .files ? stubs : nil
         )
         return OutboundBulk(updateId: updateId, token: SessionCrypto.generateNonce(), manifest: manifest, content: content)
+    }
+
+    private static let actionRetryDelays: [UInt64] = [
+        80_000_000, 160_000_000, 500_000_000, 1_000_000_000, 2_000_000_000,
+        4_000_000_000, 8_000_000_000, 16_000_000_000, 30_000_000_000,
+        30_000_000_000, 30_000_000_000, 30_000_000_000, 30_000_000_000
+    ]
+
+    private func sendDrop(_ payload: ClipboardUpdatePayload) {
+        outgoingDropID = payload.updateId
+        actionStatusChanged?("Transferring files to the drop destination…", .inProgress)
+        sendUpdate?(payload)
+        dropSendTask?.cancel()
+        dropSendTask = Task { @MainActor [weak self] in
+            for delay in Self.actionRetryDelays {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                guard let self, self.isRunning, self.isSyncEnabled(),
+                      self.outgoingDropID == payload.updateId else { return }
+                self.sendUpdate?(payload)
+            }
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            guard let self, self.outgoingDropID == payload.updateId else { return }
+            self.outgoingDropID = nil
+            self.actionStatusChanged?(
+                "The host has not confirmed completion. Check the remote window before trying again.",
+                .error
+            )
+        }
     }
 
     private func send(_ payload: ClipboardUpdatePayload) {
         if payload.isAction {
             outgoingActionID = payload.updateId
-            actionStatusChanged?(payload.dropPoint == nil ? "Preparing remote paste…" : "Transferring files to the drop destination…")
+            actionStatusChanged?("Preparing remote paste…", .inProgress)
         }
         sendUpdate?(payload)
         updateSendTask?.cancel()
         updateSendTask = Task { @MainActor [weak self] in
-            // Space retries across separate network bursts. Back-to-back copies
-            // are commonly all lost in the same Wi-Fi queue overflow.
-            let delays = payload.isAction
-                ? [80_000_000, 160_000_000, 500_000_000, 1_000_000_000, 2_000_000_000,
-                   4_000_000_000, 8_000_000_000, 16_000_000_000, 30_000_000_000,
-                   30_000_000_000, 30_000_000_000, 30_000_000_000, 30_000_000_000]
-                : [80_000_000, 160_000_000]
+            let delays: [UInt64] = payload.isAction ? Self.actionRetryDelays : [80_000_000, 160_000_000]
             for delay in delays {
-                do { try await Task.sleep(nanoseconds: UInt64(delay)) }
-                catch { return }
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
                 guard let self, self.isRunning, self.isSyncEnabled() else { return }
                 guard !payload.isAction || self.outgoingActionID == payload.updateId else { return }
                 self.sendUpdate?(payload)
             }
             guard payload.isAction else { return }
-            do { try await Task.sleep(nanoseconds: 5_000_000_000) }
-            catch { return }
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
             guard let self, self.outgoingActionID == payload.updateId else { return }
             self.outgoingActionID = nil
-            self.actionStatusChanged?("The host has not confirmed completion. Check the remote window before trying again.")
+            self.actionStatusChanged?(
+                "The host has not confirmed completion. Check the remote window before trying again.",
+                .error
+            )
         }
     }
 
     func handleActionResult(_ result: ClipboardActionResult) {
-        guard isRunning, outgoingActionID == result.updateId else { return }
+        guard isRunning else { return }
+        if outgoingDropID == result.updateId {
+            outgoingDropID = nil
+            dropSendTask?.cancel()
+            dropSendTask = nil
+            actionStatusChanged?(result.message, result.success ? .success : .error)
+            return
+        }
+        guard outgoingActionID == result.updateId else { return }
         outgoingActionID = nil
         updateSendTask?.cancel()
         updateSendTask = nil
-        actionStatusChanged?(result.message)
+        actionStatusChanged?(result.message, result.success ? .success : .error)
     }
 
+    /// Supersede regular clipboard / paste sync state without disrupting an
+    /// active targeted file drop.
     private func supersedePendingContent() {
         if let action = pendingRemoteAction {
             finishAction(action, success: false, message: "The transfer was cancelled by newer clipboard content.")
         }
         if outgoingActionID != nil {
-            actionStatusChanged?("The transfer was cancelled by newer clipboard content.")
+            actionStatusChanged?("The transfer was cancelled by newer clipboard content.", .error)
             outgoingActionID = nil
         }
         pendingRemoteUpdateID = nil
@@ -330,10 +405,35 @@ final class ClipboardSyncEngine {
         promiseDelegate = nil
     }
 
+    private func supersedePendingDrop() {
+        if let drop = pendingRemoteDrop {
+            finishAction(drop, success: false, message: "The drop was superseded by a newer file drop.")
+        }
+        if outgoingDropID != nil {
+            outgoingDropID = nil
+        }
+        dropSendTask?.cancel()
+        dropSendTask = nil
+        cancelDropOutbound?()
+    }
+
+    private func cleanEagerStaging() {
+        for dir in eagerStagedDirectories {
+            ClipboardStagingCleanup.removeStagingDirectory(dir)
+        }
+        eagerStagedDirectories.removeAll()
+    }
+
     // MARK: - Peer to local pasteboard
 
     func handleRemoteUpdate(_ payload: ClipboardUpdatePayload) {
         guard admitRemoteUpdate(payload) else { return }
+
+        if let point = payload.dropPoint {
+            handleRemoteTargetedDrop(payload, at: point)
+            return
+        }
+
         supersedePendingContent()
         pendingRemoteUpdateID = payload.updateId
         pendingRemoteAction = payload.isAction ? payload : nil
@@ -361,95 +461,157 @@ final class ClipboardSyncEngine {
             finishAction(payload, success: false, message: "Files and large copies require a password-protected LocalCast session.")
             return
         }
-        switch payload.kind {
-        case .files:
-            if payload.eagerFiles == true || payload.isAction {
-                let deliver: FileDropDelivery?
-                if let point = payload.dropPoint {
-                    do {
-                        guard let prepareFileDrop else {
-                            finishAction(payload, success: false, message: "The host does not support dropping files at this location.")
-                            return
-                        }
-                        deliver = try prepareFileDrop(point)
-                    } catch {
-                        finishAction(payload, success: false, message: error.localizedDescription)
-                        return
+        handleRemoteBulkClipboard(payload, bulk: bulk, expectedChangeCount: expectedChangeCount, validateTarget: validatePasteTarget)
+    }
+
+    private func handleRemoteTargetedDrop(_ payload: ClipboardUpdatePayload, at point: ClipboardDropPoint) {
+        supersedePendingDrop()
+        pendingRemoteDrop = payload
+        guard isBulkSyncAllowed?() == true, let bulk = payload.bulk else {
+            finishAction(payload, success: false, message: "Files and large copies require a password-protected LocalCast session.")
+            return
+        }
+        let deliver: FileDropDelivery
+        do {
+            guard let prepareFileDrop else {
+                finishAction(payload, success: false, message: "The host does not support dropping files at this location.")
+                return
+            }
+            deliver = try prepareFileDrop(point)
+        } catch {
+            finishAction(payload, success: false, message: error.localizedDescription)
+            return
+        }
+        guard let fetch = fetchFilesForDrop ?? fetchFilesForPaste else {
+            finishAction(payload, success: false, message: "The file transfer channel is unavailable.")
+            return
+        }
+        fetch(bulk) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.canCompleteDrop(payload) else {
+                    if case .success(let urls) = result {
+                        ClipboardStagingCleanup.removeStagingDirectory(for: urls)
                     }
-                } else {
-                    deliver = nil
-                }
-                guard let fetchFilesForPaste else {
-                    finishAction(payload, success: false, message: "The file transfer channel is unavailable.")
                     return
                 }
-                fetchFilesForPaste(bulk) { [weak self] result in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.canComplete(payload, expectedChangeCount: expectedChangeCount,
-                                                         validateTarget: validatePasteTarget) else { return }
-                        switch result {
-                        case .success(let urls):
-                            if let deliver {
-                                // Once delivery starts, the resolved destination
-                                // owns the operation; clipboard writes cannot move it.
-                                self.pendingRemoteAction = nil
-                                let runID = self.runID
-                                do {
-                                    let delivered = try await deliver(urls)
-                                    guard self.isRunning, self.runID == runID else { return }
-                                    self.finishAction(payload, success: true,
-                                                      message: "Delivered \(delivered.count) file\(delivered.count == 1 ? "" : "s") to the drop destination.")
-                                } catch {
-                                    guard self.isRunning, self.runID == runID else { return }
-                                    self.finishAction(payload, success: false, message: error.localizedDescription)
-                                }
-                                return
-                            }
-                            self.pasteboard.clearContents()
-                            self.pasteboard.writeObjects(urls as [NSURL])
-                            self.recordApplied(changeCount: self.pasteboard.changeCount, digest: payload.digest)
-                            self.completePaste(payload, validateTarget: validatePasteTarget)
-                        case .failure(let error):
-                            self.logger.error("LocalCast drop failed: \(error.localizedDescription)")
-                            self.finishAction(payload, success: false, message: error.localizedDescription)
+                switch result {
+                case .success(let urls):
+                    defer { ClipboardStagingCleanup.removeStagingDirectory(for: urls) }
+                    self.pendingRemoteDrop = nil
+                    let runID = self.runID
+                    do {
+                        let delivered = try await deliver(urls)
+                        guard self.isRunning, self.runID == runID else { return }
+                        let hasDirs = urls.contains {
+                            (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
                         }
-                    }
-                }
-                return
-            }
-            applyFileOffer(bulk, digest: payload.digest)
-        case .text, .image:
-            guard bulk.totalBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else { return }
-            guard let fetchEager else {
-                finishAction(payload, success: false, message: "The clipboard transfer channel is unavailable.")
-                return
-            }
-            fetchEager(bulk, payload.kind) { [weak self] result in
-                Task { @MainActor [weak self] in
-                    guard let self, self.canComplete(payload, expectedChangeCount: expectedChangeCount,
-                                                     validateTarget: validatePasteTarget) else { return }
-                    switch result {
-                    case .success(.data(let kind, let data)):
-                        guard kind == payload.kind,
-                              self.applyFetched(kind: kind, data: data, digest: payload.digest) else {
-                            self.finishAction(payload, success: false, message: "The received clipboard content failed verification.")
-                            return
-                        }
-                        self.completePaste(payload, validateTarget: validatePasteTarget)
-                    case .success(.files):
-                        self.logger.error("📋 Eager fetch unexpectedly returned files")
-                        self.finishAction(payload, success: false, message: "The received clipboard content has the wrong format.")
-                    case .failure(let error):
-                        self.logger.warning("📋 Eager clipboard fetch failed: \(error.localizedDescription)")
+                        let noun = hasDirs ? "item" : "file"
+                        self.finishAction(
+                            payload,
+                            success: true,
+                            message: "Delivered \(delivered.count) \(noun)\(delivered.count == 1 ? "" : "s") to the drop destination."
+                        )
+                    } catch {
+                        guard self.isRunning, self.runID == runID else { return }
                         self.finishAction(payload, success: false, message: error.localizedDescription)
                     }
+                case .failure(let error):
+                    self.logger.error("LocalCast drop failed: \(error.localizedDescription)")
+                    self.finishAction(payload, success: false, message: error.localizedDescription)
                 }
             }
         }
     }
 
-    /// Validate and deduplicate an announcement before replacing pending work.
-    /// Completed actions replay their receipts without repeating the action.
+    private func handleRemoteBulkClipboard(
+        _ payload: ClipboardUpdatePayload,
+        bulk: ClipboardBulkOffer,
+        expectedChangeCount: Int,
+        validateTarget: (() throws -> Void)?
+    ) {
+        switch payload.kind {
+        case .files:
+            handleRemoteBulkFiles(payload, bulk: bulk, expectedChangeCount: expectedChangeCount, validateTarget: validateTarget)
+        case .text, .image:
+            handleRemoteBulkData(payload, bulk: bulk, expectedChangeCount: expectedChangeCount, validateTarget: validateTarget)
+        }
+    }
+
+    private func handleRemoteBulkFiles(
+        _ payload: ClipboardUpdatePayload,
+        bulk: ClipboardBulkOffer,
+        expectedChangeCount: Int,
+        validateTarget: (() throws -> Void)?
+    ) {
+        guard payload.eagerFiles == true || payload.isAction else {
+            applyFileOffer(bulk, digest: payload.digest)
+            return
+        }
+        guard let fetchFilesForPaste else {
+            finishAction(payload, success: false, message: "The file transfer channel is unavailable.")
+            return
+        }
+        fetchFilesForPaste(bulk) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.canComplete(payload, expectedChangeCount: expectedChangeCount,
+                                                 validateTarget: validateTarget) else {
+                    if case .success(let urls) = result {
+                        ClipboardStagingCleanup.removeStagingDirectory(for: urls)
+                    }
+                    return
+                }
+                switch result {
+                case .success(let urls):
+                    self.cleanEagerStaging()
+                    if let first = urls.first {
+                        self.eagerStagedDirectories.append(first.deletingLastPathComponent())
+                    }
+                    self.pasteboard.clearContents()
+                    self.pasteboard.writeObjects(urls as [NSURL])
+                    self.recordApplied(changeCount: self.pasteboard.changeCount, digest: payload.digest)
+                    self.completePaste(payload, validateTarget: validateTarget)
+                case .failure(let error):
+                    self.logger.error("LocalCast drop failed: \(error.localizedDescription)")
+                    self.finishAction(payload, success: false, message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func handleRemoteBulkData(
+        _ payload: ClipboardUpdatePayload,
+        bulk: ClipboardBulkOffer,
+        expectedChangeCount: Int,
+        validateTarget: (() throws -> Void)?
+    ) {
+        guard bulk.totalBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else { return }
+        guard let fetchEager else {
+            finishAction(payload, success: false, message: "The clipboard transfer channel is unavailable.")
+            return
+        }
+        fetchEager(bulk, payload.kind) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.canComplete(payload, expectedChangeCount: expectedChangeCount,
+                                                 validateTarget: validateTarget) else { return }
+                switch result {
+                case .success(.data(let kind, let data)):
+                    guard kind == payload.kind,
+                          self.applyFetched(kind: kind, data: data, digest: payload.digest) else {
+                        self.finishAction(payload, success: false, message: "The received clipboard content failed verification.")
+                        return
+                    }
+                    self.completePaste(payload, validateTarget: validateTarget)
+                case .success(.files):
+                    self.logger.error("📋 Eager fetch unexpectedly returned files")
+                    self.finishAction(payload, success: false, message: "The received clipboard content has the wrong format.")
+                case .failure(let error):
+                    self.logger.warning("📋 Eager clipboard fetch failed: \(error.localizedDescription)")
+                    self.finishAction(payload, success: false, message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
     private func admitRemoteUpdate(_ payload: ClipboardUpdatePayload) -> Bool {
         guard isRunning, Self.isValid(payload) else { return false }
         if let result = completedActions[payload.updateId] {
@@ -473,9 +635,6 @@ final class ClipboardSyncEngine {
         return payload.isAction || payload.eagerFiles == true || payload.digest != lastAppliedDigest
     }
 
-    /// One active peer epoch plus a bounded retired set prevents delayed
-    /// packets from an earlier session from reviving obsolete clipboard data.
-    /// More than 64 restarts without disconnecting requires a fresh session.
     private func acceptsRevision(of payload: ClipboardUpdatePayload) -> Bool {
         guard let sender = payload.senderID, let revision = payload.revision else {
             return remoteSenderID == nil
@@ -488,6 +647,15 @@ final class ClipboardSyncEngine {
         }
         guard revision > remoteRevision else { return false }
         remoteRevision = revision
+        return true
+    }
+
+    private func canCompleteDrop(_ payload: ClipboardUpdatePayload) -> Bool {
+        guard isRunning, pendingRemoteDrop?.updateId == payload.updateId else { return false }
+        guard isSyncEnabled() else {
+            finishAction(payload, success: false, message: "File drop was cancelled because Clipboard Sync was disabled.")
+            return false
+        }
         return true
     }
 
@@ -529,9 +697,9 @@ final class ClipboardSyncEngine {
     private func finishAction(_ payload: ClipboardUpdatePayload, success: Bool, message: String) {
         guard payload.isAction else { return }
         if pendingRemoteAction?.updateId == payload.updateId { pendingRemoteAction = nil }
+        if pendingRemoteDrop?.updateId == payload.updateId { pendingRemoteDrop = nil }
         let result = ClipboardActionResult(updateId: payload.updateId, success: success, message: message)
         completedActions[payload.updateId] = result
-        // Disabled-sync rejections do not enter recentUpdateIds; keep that path bounded too.
         if completedActions.count > 64, let oldest = completedActions.keys.first(where: { $0 != payload.updateId }) {
             completedActions.removeValue(forKey: oldest)
         }
@@ -574,22 +742,14 @@ final class ClipboardSyncEngine {
                   payload.eagerFiles == true else { return false }
         }
         if let bulk = payload.bulk {
-            guard payload.text == nil, payload.rtf == nil, payload.html == nil, payload.png == nil,
-                  bulk.token.count == 32, bulk.totalBytes >= 0,
-                  bulk.totalBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else { return false }
-            if payload.kind == .files {
-                guard let files = bulk.files, !files.isEmpty,
-                      files.count <= LocalCastConfiguration.clipboardMaxFiles,
-                      files.allSatisfy({ ClipboardBulkFraming.sanitizeFileName($0.name) != nil }),
-                      ClipboardBulkTransfer.declaredTotal(of: files) == bulk.totalBytes else { return false }
-                return true
-            }
-            return bulk.files == nil && bulk.totalBytes > 0
+            return isValidBulk(bulk, for: payload)
         }
         guard let encoded = try? JSONEncoder().encode(payload),
               encoded.count <= LocalCastConfiguration.clipboardInlineLimit,
-              ClipboardPasteboard.isValidInline(kind: payload.kind, text: payload.text, rtf: payload.rtf,
-                                                 html: payload.html, png: payload.png) else { return false }
+              ClipboardPasteboard.isValidInline(
+                kind: payload.kind, text: payload.text, rtf: payload.rtf,
+                html: payload.html, png: payload.png
+              ) else { return false }
         switch payload.kind {
         case .text:
             return ClipboardPasteboard.textDigest(text: payload.text ?? "", rtf: payload.rtf, html: payload.html) == payload.digest
@@ -598,6 +758,28 @@ final class ClipboardSyncEngine {
         case .files:
             return false
         }
+    }
+
+    private static func isValidBulk(_ bulk: ClipboardBulkOffer, for payload: ClipboardUpdatePayload) -> Bool {
+        guard payload.text == nil, payload.rtf == nil, payload.html == nil, payload.png == nil,
+              bulk.token.count == 32, bulk.totalBytes >= 0,
+              bulk.totalBytes <= LocalCastConfiguration.clipboardMaxTransferBytes else { return false }
+        if payload.kind == .files {
+            if let files = bulk.files {
+                guard !files.isEmpty,
+                      files.count <= LocalCastConfiguration.clipboardMaxFiles,
+                      files.allSatisfy({ ClipboardBulkFraming.sanitizeFileName($0.name) != nil }),
+                      ClipboardBulkTransfer.declaredTotal(of: files) == bulk.totalBytes else { return false }
+                return true
+            }
+            guard payload.dropPoint != nil,
+                  let manifestDigest = bulk.manifestDigest, manifestDigest.count == 32,
+                  let count = bulk.entryCount, (1...LocalCastConfiguration.clipboardMaxFiles).contains(count) else {
+                return false
+            }
+            return true
+        }
+        return bulk.files == nil && bulk.manifestDigest == nil && bulk.totalBytes > 0
     }
 
     private func applyFileOffer(_ offer: ClipboardBulkOffer, digest: Data) {

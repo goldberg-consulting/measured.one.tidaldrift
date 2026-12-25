@@ -57,11 +57,17 @@ struct ClipboardBulkOffer: Codable {
     let token: Data
     let totalBytes: Int64
     let files: [ClipboardFileStub]?
+    /// Present when the full file/folder manifest travels over TCP rather than
+    /// inline in the UDP offer (e.g. folders or >64 entries).
+    var manifestDigest: Data?
+    var entryCount: Int?
 }
 
-struct ClipboardFileStub: Codable, Equatable {
+struct ClipboardFileStub: Codable, Equatable, Sendable {
     let name: String
     let size: Int64
+    var relativePath: String?
+    var isDirectory: Bool?
 }
 
 /// An immutable capture of the local pasteboard, taken on the main thread.
@@ -69,15 +75,19 @@ struct ClipboardSnapshot {
     let kind: ClipboardContentKind
     let text: String?
     let rtf: Data?
-    var html: Data? = nil
+    var html: Data?
     let png: Data?
     let fileURLs: [URL]
+    var dropEntries: [ClipboardDropEntry]?
     let digest: Data
 
     /// Total bytes the bulk channel would move for this snapshot.
     var totalContentBytes: Int64 {
         switch kind {
         case .files:
+            if let dropEntries {
+                return dropEntries.reduce(Int64(0)) { $0 + $1.stub.size }
+            }
             return fileURLs.reduce(Int64(0)) { $0 + (fileSize($1) ?? 0) }
         case .image:
             return Int64(png?.count ?? 0)
@@ -87,7 +97,17 @@ struct ClipboardSnapshot {
     }
 
     var fileStubs: [ClipboardFileStub] {
-        fileURLs.map { ClipboardFileStub(name: $0.lastPathComponent, size: fileSize($0) ?? 0) }
+        if let dropEntries {
+            return dropEntries.map(\.stub)
+        }
+        return fileURLs.map { ClipboardFileStub(name: $0.lastPathComponent, size: fileSize($0) ?? 0) }
+    }
+
+    var regularFileURLs: [URL] {
+        if let dropEntries {
+            return dropEntries.filter { $0.stub.isDirectory != true }.map(\.url)
+        }
+        return fileURLs
     }
 
     private func fileSize(_ url: URL) -> Int64? {
@@ -167,6 +187,41 @@ enum ClipboardPasteboard {
         }
 
         return nil
+    }
+
+    /// Capture a targeted LocalCast file/folder drop (with `dropPoint != nil`).
+    /// Falls back to standard capture for text/image drops; for file URLs,
+    /// optionally scans non-symlink directories up to LAN limits.
+    static func captureTargetedDrop(from source: ClipboardBoard, allowDirectories: Bool) -> ClipboardSnapshot? {
+        let types = source.types ?? []
+        guard !types.contains(where: excludedTypes.contains) else { return nil }
+
+        let urls = source.clipboardFileURLs
+        guard !urls.isEmpty else {
+            return capture(from: source)
+        }
+
+        let hasDirectory = urls.contains { url in
+            (try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])).map {
+                $0.isDirectory == true && $0.isSymbolicLink != true
+            } == true
+        }
+        if !hasDirectory {
+            return capture(from: source)
+        }
+        guard allowDirectories, let entries = ClipboardDropScanner.scan(urls, allowDirectories: true) else {
+            return nil
+        }
+        let manifestDigest = ClipboardBulkManifest.filesDigest(entries.map(\.stub))
+        return ClipboardSnapshot(
+            kind: .files,
+            text: nil,
+            rtf: nil,
+            png: nil,
+            fileURLs: urls,
+            dropEntries: entries,
+            digest: manifestDigest
+        )
     }
 
     /// Write remote text or image content to the pasteboard. Returns the
