@@ -1,95 +1,119 @@
-<img src="TidalDrift/PressKit/Screenshots/TidalDrift-Icon-256.png" alt="TidalDrift app icon" width="96">
+<div align="center">
+
+<img src="TidalDrift/PressKit/Screenshots/TidalDrift-Icon-256.png" alt="TidalDrift logo" width="128">
 
 # TidalDrift
 
-**Screen sharing, app streaming, and file transfer from your Mac’s menu bar.**
+**Ultra-low-latency Metal screen streaming, instant menu bar discovery, and encrypted LAN file transfer for macOS, iOS, and Linux.**
 
-TidalDrift brings the computers on your local network into one place. Find a nearby Mac, open its desktop, work in a remote app, send a file, or start an SSH session—all from the menu bar.
+[![Release](https://img.shields.io/github/v/release/goldberg-consulting/measured.one.tidaldrift?label=release&style=flat-square)](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest)
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-0A84FF?style=flat-square)](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest)
+[![Apple Silicon & Intel](https://img.shields.io/badge/arch-Apple%20Silicon%20%26%20Intel-1D1D1F?style=flat-square)](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest)
+[![Zero SwiftPM Dependencies](https://img.shields.io/badge/SwiftPM%20deps-0-34C759?style=flat-square)](TidalDrift/Package.swift)
+[![MIT License](https://img.shields.io/badge/license-MIT-5856D6?style=flat-square)](LICENSE)
 
-[Download](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest) · [Getting started](docs/GETTING_STARTED.md) · [Documentation](docs/README.md) · [Report an issue](https://github.com/goldberg-consulting/measured.one.tidaldrift/issues)
+[Download](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest) · [Getting Started](docs/GETTING_STARTED.md) · [Documentation](docs/README.md) · [iOS & iPadOS](Mobile/README.md) · [Report an Issue](https://github.com/goldberg-consulting/measured.one.tidaldrift/issues)
 
-## What you can do
+</div>
 
-- **Work on another Mac.** Use LocalCast for desktop and app/window streaming, with remote mouse and keyboard control. You’ll see it called **Metal Streaming** in the app.
-- **Use familiar connections.** Open macOS Screen Sharing for VNC, Finder for shared folders, or Terminal for SSH.
-- **Copy here, paste there.** Sync text, rich text, images, and files during LocalCast sessions. Clipboard sharing requires a password-authenticated session.
-- **Copy batches with Tidal Transfer.** Open **Tidal Transfer…** from the menu bar, select a nearby Mac or mounted folder, then drop files and folders into the window. [How to transfer](docs/FILE_TRANSFER.md#tidal-transfer)
-- **Send files with TidalDrop.** Keep TidalDrift in the Dock, drop files onto its icon, choose one or more devices, and send. Compare the eight-digit code on both Macs for each direct batch. To copy to a NAS, choose the mounted folder in the picker.
-- **Find your devices.** Search by name, IP address or service, then click the pin beside a device to keep it at the top. **Settings → Network → Rescan Nearby Devices** also scans the local subnet. Saved credentials live in Keychain, and Wake-on-LAN can help bring a sleeping device back.
-- **Connect to a Raspberry Pi.** The Linux companion sets up a VNC desktop and SSH discovery. See the [Raspberry Pi guide](docs/RASPBERRY_PI.md).
+---
 
-Built with Swift, SwiftUI, and Apple frameworks. No third-party Swift package dependencies.
-
-## LocalCast: responsive streaming between Macs
-
-LocalCast is TidalDrift’s native streaming engine, labeled **Metal Streaming** in the app. It connects directly over your local network and puts another Mac’s desktop, app, or window in a native viewer.
-
-- **Share a desktop, app, or window.** Switch what you’re viewing from the host or the viewer’s app picker.
-- **Work in the remote session.** Use mouse and keyboard control, forward shortcuts, and switch to view-only mode when needed.
-- **Bring your clipboard along.** Copy text, rich text, images, and regular files in either direction. Drop files onto the viewer to make them available on the host’s clipboard.
-- **Adjust the picture as you work.** Tune frame rate, bitrate, quality, resolution, and codec during a session. Choose transport settings for Wi-Fi or a fast wired LAN.
-
-**Check the picture.** Open Stream Controls → Info for received updates, decoded pictures and displayed frames. The viewer waits for the first displayed picture before enabling control. If video stalls, it can refresh the picture, rebuild the decoder or Metal resources, and request H.264 for the current authenticated session.
-
-**Built for speed.** ScreenCaptureKit captures the host, VideoToolbox uses hardware H.264/HEVC encoding and decoding, and Metal renders the viewer. Direct UDP transport, adaptive bitrate, and optional forward error correction help balance responsiveness, image quality, and uneven network conditions. Actual frame rate and latency depend on the Macs, resolution, content, and network.
-
-**Metal Streaming requires a password.** Set it in **Settings → Security** and choose **Remember in Keychain** on the viewer. Media and control use AES-256-GCM. On both Macs, choose **Trust** next to your network while home. For UniFi VPN access, save the VPN client subnet on each Mac. See [Trusted Networks](docs/LOCALCAST.md#trusted-networks).
-
-**Still improving.** LocalCast is under active development and can still be unstable at times. If a stream stalls or needs reconnecting, the [troubleshooting guide](docs/TROUBLESHOOTING.md) can help; reproducible reports help improve recovery and reliability.
-
-[Set up LocalCast](docs/LOCALCAST.md#start-a-session) · [Quality and speed controls](docs/LOCALCAST.md#tune-picture-quality) · [Security details](docs/LOCALCAST.md#connection-and-security-details) · [Clipboard capabilities and limits](docs/CLIPBOARD_SYNC.md)
+TidalDrift brings every computer on your local network into a single macOS menu bar popover. Stream a Mac desktop or single app window over native Metal, mirror an iPhone or iPad screen to your Mac, open VNC, SMB, or SSH sessions in one click, or send encrypted file batches across your LAN—built in Swift and SwiftUI on Apple frameworks with zero third-party Swift package dependencies.
 
 ## Install
 
-Requires **macOS 13 Ventura or later**. For LocalCast, run TidalDrift on both Macs on the same local network. Standard VNC, SMB, and SSH targets only need the corresponding service enabled.
+Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 
-### Download the app
-
-1. Open the [latest release](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest) and download the DMG. Check its release notes for signing and notarization status.
-2. Open the DMG and drag **TidalDrift** to **Applications**.
-3. Launch TidalDrift and click its menu-bar icon.
-
-### Homebrew
+### Homebrew (recommended)
 
 ```bash
 brew install --cask goldberg-consulting/tap/tidaldrift
 ```
 
-If Homebrew asks you to grant trust, trust the TidalDrift cask and repeat the install command:
+Upgrade to the latest release:
 
 ```bash
-brew trust --cask goldberg-consulting/tap/tidaldrift
+brew update && brew upgrade --cask tidaldrift
 ```
 
-See Homebrew’s [tap trust documentation](https://docs.brew.sh/Tap-Trust) for details. To update an installed copy:
+If Homebrew prompts for tap trust, run `brew trust --cask goldberg-consulting/tap/tidaldrift` and re-run the install command.
 
-```bash
-brew upgrade --cask tidaldrift
-```
+### Direct Download
 
-## Your first connection
+Download the latest signed DMG (and optional Linux `.deb` companion) from [GitHub Releases](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest), drag **TidalDrift** to **Applications**, and click the wave icon in your menu bar.
 
-1. **Open TidalDrift.** Allow local network access when macOS asks. The setup wizard walks through the system sharing services; enable the ones you plan to use.
-2. **Prepare the target Mac.** Enable **Screen Sharing** in its system Sharing settings, and allow the account you’ll use to connect. You can also use TidalDrift’s setup wizard on that Mac.
-3. **Connect.** Find the target under **Nearby Devices**, hover over its row, and click **Screen Share (VNC)**. Sign in through macOS Screen Sharing.
+---
 
-For TidalDrift’s own streaming viewer, follow [Set up LocalCast](docs/GETTING_STARTED.md#set-up-localcast-metal-streaming). It covers the host password, capture permissions, and **Start Cast** action.
+## What TidalDrift Does
+
+### LocalCast (Metal Streaming)
+
+TidalDrift's native streaming engine—labeled **Metal Streaming** in the app—delivers ultra-low-latency Mac-to-Mac and Mac-to-iOS streaming over a direct Apple pipeline: `ScreenCaptureKit` → hardware `VideoToolbox` → UDP → `VideoToolbox` → `Metal`.
+
+- **Hardware Codecs & Color Pipeline:** H.264 and HEVC (8-bit, negotiated 10-bit `Main10`, and 10-bit 4:2:2 `Main42210`), Display P3 wide color, and opt-in macOS 15 HDR10/EDR capture and presentation.
+- **Sharpness & HiDPI Scaling:** Ratio-aware Metal resampling (1:1 native, Lanczos, and Catmull-Rom with Contrast-Adaptive Sharpening), viewer-matched HiDPI `CGVirtualDisplay` up to 120 Hz, and progressive multi-wave lossless text refinement after motion.
+- **Adaptive, High-Throughput Transport:** Path-MTU jumbo frame probing (up to 8900 B payloads on 2.5GbE/10GbE LANs), 4-block interleaved burst-resilient FEC, and a recoverable adaptive bitrate capacity ladder.
+- **Encrypted & Network-Aware:** Password-authenticated AES-256-GCM encryption for media, input, and clipboard, gated by **Trusted Networks** with gateway fingerprinting and UniFi/WiFiman VPN subnet support.
+- **Full Desktop or Per-App Streaming:** Share an entire display, a single app, or an individual window with remote keyboard and mouse control, bidirectional **Clipboard Sync**, and direct drag-and-drop file delivery into open remote Finder folders.
+
+### Instant Menu Bar Discovery & Sharing
+
+- **Nearby Devices Above the Fold:** Discover Macs, Linux hosts, and NAS shares immediately from the menu bar with one-click connect, device pinning, search by name/IP/service, and Add by IP.
+- **Multi-Homed Discovery:** Combines Bonjour browsing across active interfaces with active IPv4 subnet and ARP table scanning.
+- **Native macOS Connections:** Launch macOS Screen Sharing (VNC), Finder file sharing (SMB), and Terminal (SSH) with remembered per-device usernames stored in Keychain.
+- **Wake-on-LAN & LAN Speed Test:** Wake sleeping hosts via magic packets or Bonjour sleep-proxy wake, and measure TCP throughput plus paced UDP loss and jitter using the built-in peer-restricted `iperf3` speed test.
+
+### Tidal Transfer
+
+- **Encrypted Direct Batches:** Drag files and folders into **Tidal Transfer…** to stream whole directory trees over a single TCP connection with preserved structure, executable flags, and timestamps.
+- **Per-Batch Cryptographic Verification:** Ephemeral X25519 key agreement, HKDF-SHA256, an out-of-band 8-digit visual comparison code, per-direction AES-256-GCM encryption, and SHA-256 batch digest verification. Never falls back to plaintext.
+- **Mounted Shares & Legacy TidalDrop:** Copy concurrently to mounted NAS/SMB volumes in Finder, with optional opt-in support for legacy Dock-icon TidalDrop receivers.
+
+### TidalDrift Mobile (iOS & iPadOS)
+
+- **Native Companion App ([`Mobile/`](Mobile/README.md)):** iOS and iPadOS 17+ Metal viewer for encrypted LocalCast hosts with touch pointer input, Mac modifier/shortcut keyboard bar, and adaptive window/multitasking layout.
+- **iPhone & iPad Screen Mirroring:** Stream your iOS/iPadOS screen directly to a Mac running TidalDrift via a one-time 12-character pairing code—no Screen Recording permission required on the receiving Mac.
+- **WiFiman VPN Routing:** Detects active L3 VPN tunnels (`utun*`/`ipsec*`), surfaces reachable Macs across the tunnel, and connects directly to private home LAN IPv4 addresses when paired with a trusted VPN client pool on the host.
+
+### Linux & Raspberry Pi Companion (`tidaldrift-pi`)
+
+- **Lightweight Debian Package ([`linux/tidaldrift-pi/`](linux/tidaldrift-pi)):** Configures Avahi/Bonjour discovery for VNC (`_rfb._tcp`), SSH (`_ssh._tcp`), and TidalDrift peer metadata (`_tidaldrift._tcp`), giving Linux and Raspberry Pi machines dedicated badges and one-click Screen Share / SSH actions in the macOS menu bar alongside a managed TigerVNC virtual desktop.
+
+---
+
+## Architecture & Security at a Glance
+
+| Service | Bonjour Type | Port | Security Model |
+| --- | --- | --- | --- |
+| **LocalCast (Metal Streaming)** | `_tidaldrift-cast._udp` | `UDP 5904` | Password-authenticated v2 pairing, AES-256-GCM media & control, Trusted Networks policy |
+| **LocalCast Bulk Clipboard** | — *(session-scoped)* | `TCP 5906` | HKDF-SHA256 session subkey (`LocalCast-Clipboard-v1`), AES-256-GCM frames, SHA-256 digest |
+| **iOS / iPadOS Screen Receiver** | — *(one-time code)* | `TCP 5907` | 12-character ephemeral pairing code, LocalCast v2 encrypted frames, Trusted LAN only |
+| **Tidal Transfer / TidalDrop** | `_tidaldrop._tcp` | `TCP 5902` | X25519 + HKDF-SHA256 + 8-digit code verification, AES-256-GCM + SHA-256 (legacy plaintext receiver off by default) |
+| **LAN Speed Test (`iperf3`)** | — *(LAN peer)* | `TCP 5905` + ephemeral | Private/link-local LAN only; bundled patched `iperf3` locked to initiating peer IPv4 with bounded lease |
+| **Peer Discovery Beacon** | `_tidaldrift._tcp` | `5959` *(metadata)* | Unauthenticated discovery hint (model, OS, `peerId`); no remote-control listener |
+| **VNC / SMB / SSH** | `_rfb._tcp`, `_smb._tcp`, `_ssh._tcp` | `TCP 5900` / `445` / `22` | Handled natively by macOS Screen Sharing, Finder, and Terminal |
+
+All saved usernames and Metal Streaming passwords are stored in the macOS or iOS Keychain. LocalCast hosting and incoming Tidal Transfer batches are opt-in and scoped to trusted networks.
+
+---
 
 ## Documentation
 
-- [Getting started](docs/GETTING_STARTED.md) — first launch, permissions, and everyday connections.
-- [LocalCast](docs/LOCALCAST.md) — stream a desktop or app, control input, and tune picture quality.
-- [Clipboard sync](docs/CLIPBOARD_SYNC.md) — copy and paste between Macs, including files.
-- [File transfer](docs/FILE_TRANSFER.md) — TidalDrop, shared folders, and where received files go.
-- [Discovery and networking](docs/BONJOUR_DISCOVERY.md) — find devices and understand network requirements.
-- [Raspberry Pi and Linux](docs/RASPBERRY_PI.md) — install and configure the companion package.
-- [Troubleshooting](docs/TROUBLESHOOTING.md) — resolve discovery, permissions, and connection problems.
+- [Getting Started](docs/GETTING_STARTED.md) — installation, permissions, setup wizard, and first connection
+- [LocalCast (Metal Streaming)](docs/LOCALCAST.md) — hosting, codecs, quality tuning, Trusted Networks, and validation
+- [Clipboard Sync](docs/CLIPBOARD_SYNC.md) — bidirectional copy/paste, file promises, remote Finder drops, and limits
+- [File Transfer](docs/FILE_TRANSFER.md) — Tidal Transfer batches, mounted NAS/SMB shares, and TidalDrop
+- [Discovery & Networking](docs/BONJOUR_DISCOVERY.md) — Bonjour browsing, subnet scanning, and `dns-sd` diagnostics
+- [TidalDrift Mobile (iOS & iPadOS)](Mobile/README.md) — Metal viewer, iOS screen mirroring, WiFiman VPN, and TestFlight
+- [Raspberry Pi & Linux](docs/RASPBERRY_PI.md) — installing and configuring `tidaldrift-pi`
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — permissions, Wake-on-LAN, connection recovery, and logs
+- [Documentation Index](docs/README.md) — full index, [LocalCast source map](TidalDrift/LocalCast/README.md), [Contributing](CONTRIBUTING.md), and [Release Guide](RELEASE.md)
 
-The [documentation index](docs/README.md) also links to developer references and historical notes.
+---
 
-## Build and contribute
+## Building from Source
 
-The macOS app is a Swift package in [`TidalDrift/`](TidalDrift). With Xcode and Swift 5.9 or later available:
+Requires macOS with Xcode and Swift 5.9 or later. The macOS Swift package has no third-party dependencies:
 
 ```bash
 cd TidalDrift
@@ -97,8 +121,8 @@ swift build
 swift test
 ```
 
-These commands compile and test the package. To create a runnable app bundle, follow [Contributing](CONTRIBUTING.md), which covers the development script’s installation and permission-reset behavior. Maintainers can use the [release guide](RELEASE.md) for packaging and distribution.
+For a runnable `.app` bundle (with menu bar integration, permissions identity, and the bundled `iperf3` helper), see [Contributing](CONTRIBUTING.md). To build the iOS/iPadOS companion or Linux `.deb` package, see [`Mobile/README.md`](Mobile/README.md) and [`docs/RASPBERRY_PI.md`](docs/RASPBERRY_PI.md).
 
 ## License
 
-[MIT](LICENSE). Developed by [Goldberg Consulting, LLC d/b/a Measured.One](https://measured.one).
+[MIT](LICENSE) — Copyright © Goldberg Consulting, LLC d/b/a [Measured.One](https://measured.one).
