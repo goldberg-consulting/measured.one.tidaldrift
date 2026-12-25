@@ -21,6 +21,9 @@ struct LocalCastSetupView: View {
             refreshPermissions()
             Task { await trust.refresh() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
     }
 
     private var headerSection: some View {
@@ -127,8 +130,9 @@ struct LocalCastSetupView: View {
                 subtitle: "Needed if you want to host LocalCast from this Mac",
                 granted: screenRecordingGranted
             ) {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(url)
+                Task { @MainActor in
+                    _ = await AppWindowPresentation.requestScreenRecordingAndOpenSettings()
+                    refreshPermissions()
                 }
             }
 
@@ -141,11 +145,8 @@ struct LocalCastSetupView: View {
                 subtitle: "Needed on host for remote mouse, keyboard, and file drops",
                 granted: accessibilityGranted
             ) {
-                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                AXIsProcessTrustedWithOptions(options)
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                    NSWorkspace.shared.open(url)
-                }
+                AppWindowPresentation.requestAccessibilityAndOpenSettings()
+                refreshPermissions()
             }
 
             Text("You can skip permissions now if this Mac will only view other computers, and enable them anytime in Settings → Diagnostics.")

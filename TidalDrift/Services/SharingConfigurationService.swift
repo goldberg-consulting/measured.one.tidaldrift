@@ -320,28 +320,37 @@ class SharingConfigurationService: ObservableObject, @unchecked Sendable {
     
     // MARK: - Open Settings
     
+    @MainActor
     func openScreenSharingSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.sharing?Services_ScreenSharing")!
-        NSWorkspace.shared.open(url)
+        AppWindowPresentation.openSystemSettings(
+            urlString: "x-apple.systempreferences:com.apple.preference.sharing?Services_ScreenSharing"
+        )
     }
     
+    @MainActor
     func openFileSharingSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.sharing?Services_PersonalFileSharing")!
-        NSWorkspace.shared.open(url)
+        AppWindowPresentation.openSystemSettings(
+            urlString: "x-apple.systempreferences:com.apple.preference.sharing?Services_PersonalFileSharing"
+        )
     }
     
+    @MainActor
     func openFirewallSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Firewall")!
-        NSWorkspace.shared.open(url)
+        AppWindowPresentation.openSystemSettings(
+            urlString: "x-apple.systempreferences:com.apple.preference.security?Firewall"
+        )
     }
     
+    @MainActor
     func openSharingPreferences() {
         if #available(macOS 13.0, *) {
-            let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension")!
-            NSWorkspace.shared.open(url)
+            AppWindowPresentation.openSystemSettings(
+                urlString: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+            )
         } else {
-            let url = URL(string: "x-apple.systempreferences:com.apple.preference.sharing")!
-            NSWorkspace.shared.open(url)
+            AppWindowPresentation.openSystemSettings(
+                urlString: "x-apple.systempreferences:com.apple.preference.sharing"
+            )
         }
     }
     

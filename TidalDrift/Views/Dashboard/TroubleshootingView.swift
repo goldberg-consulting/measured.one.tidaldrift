@@ -486,9 +486,7 @@ struct SettingsButton: View {
 
     var body: some View {
         Button {
-            if let url = URL(string: url) {
-                NSWorkspace.shared.open(url)
-            }
+            AppWindowPresentation.openSystemSettings(urlString: url)
         } label: {
             VStack(spacing: 8) {
                 Image(systemName: icon)
