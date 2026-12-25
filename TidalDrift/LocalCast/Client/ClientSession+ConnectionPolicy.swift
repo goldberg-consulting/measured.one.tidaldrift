@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Connection phase for diagnostics
 enum ConnectionPhase: String {
@@ -80,5 +81,19 @@ extension ClientSession {
         guard !additions.isEmpty else { return existing }
         var seen = Set<String>()
         return ([currentAddress].compactMap { $0 } + additions + existing).filter { seen.insert($0).inserted }
+    }
+
+    /// Echo an authenticated host Path-MTU probe with a tiny 5-byte ack reporting
+    /// the unfragmented wire datagram size received by this viewer.
+    func handleMTUProbe(_ payload: Data, from endpoint: NWEndpoint) {
+        guard case .probe(let probeID, _, let receivedDatagramBytes) = PathMTUProber.decode(payload) else { return }
+        let ackPayload = PathMTUProber.encodeAck(probeID: probeID, receivedDatagramBytes: receivedDatagramBytes)
+        let packet = LocalCastPacket(
+            type: .mtuProbe,
+            sequenceNumber: UInt32(probeID),
+            timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
+            payload: ackPayload
+        )
+        transport.send(packet: packet, to: endpoint)
     }
 }

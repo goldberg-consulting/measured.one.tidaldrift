@@ -29,7 +29,7 @@ class ClientSession: ObservableObject {
     @Published var dropStatus: String?
     private let logger = Logger(subsystem: "com.tidaldrift", category: "ClientSession")
 
-    private let transport: UDPTransport
+    let transport: UDPTransport
     private let decoder = VideoDecoder()
 
     /// Serial queue for decode and tile application. The transport delegate
@@ -1818,6 +1818,9 @@ extension ClientSession: UDPTransportDelegate {
         case .clipboardFetchRequest:
             guard packet.payload.count == 32 else { return }
             handleClipboardFetchRequest(token: packet.payload)
+
+        case .mtuProbe:
+            handleMTUProbe(packet.payload, from: endpoint)
 
         default:
             lcDebug("❓ ClientSession: Received unknown packet type: \(packet.type)")

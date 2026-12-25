@@ -31,6 +31,7 @@ struct LocalCastPacket {
         case mediaFeedback = 26      // Authenticated viewer capabilities and last decoded video sequence
         case refinement = 27         // Optional BGRA patch. Sequence references its full video picture.
         case displayProfile = 28     // Authenticated viewer backing pixels, scale factor, refresh rate, and codec caps
+        case mtuProbe = 29           // Unfragmented Path-MTU probe (host -> client) and small ack (client -> host)
     }
     
     static let headerSize = 13 // 1 (type) + 4 (seq) + 8 (timestamp)

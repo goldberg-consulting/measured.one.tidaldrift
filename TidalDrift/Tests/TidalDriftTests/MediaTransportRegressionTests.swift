@@ -78,12 +78,43 @@ final class MediaTransportRegressionTests: XCTestCase {
         let receiver = Receiver(bytes: 1390 * 32 + 5000)
         let frame = try receiver.datagrams(1, from: sender)
         XCTAssertEqual(frame.count, 42) // Two full groups of 18, then four data and two parity.
-        let delayed = Set([0, 15, 19, 32, 36, 37])
-        for (index, data) in frame.enumerated() where !delayed.contains(index) {
-            receiver.receive(data)
+        // Drop two data fragments from each FEC block (block 0: 0 & 15, block 1: 17 & 30, block 2: 32 & 33).
+        let droppedFragments: Set<UInt16> = [0, 15, 17, 30, 32, 33]
+        for data in frame {
+            let fragmentIndex = (UInt16(data[4]) << 8) | UInt16(data[5])
+            if !droppedFragments.contains(fragmentIndex) {
+                receiver.receive(data)
+            }
         }
         XCTAssertEqual(receiver.sequences, [1])
         XCTAssertEqual(receiver.transport.takeFECRecovered(), 6)
+        XCTAssertEqual(receiver.losses, 0)
+    }
+
+    func testInterleavedFECSurvivesEightConsecutiveDatagramBurstLoss() throws {
+        let sender = UDPTransport()
+        sender.fecEnabled = true
+        // 4 full blocks (64 data fragments) + 4 P + 4 Q = 72 datagrams.
+        let receiver = Receiver(bytes: 1390 * 63 + 800)
+        let sampleFrame = try receiver.datagrams(1, from: sender)
+        XCTAssertEqual(sampleFrame.count, 72)
+
+        // Verify column-by-column interleaving across the 4-block group:
+        // first 4 datagrams must be slot 0 of blocks 0, 1, 2, 3 (indices 0, 16, 32, 48).
+        let firstFourIndices = sampleFrame.prefix(4).map { (UInt16($0[4]) << 8) | UInt16($0[5]) }
+        XCTAssertEqual(firstFourIndices, [0, 16, 32, 48])
+
+        // Drop 8 consecutive datagrams across data slots, data->P boundary, and P->Q boundary.
+        let burstStarts = [0, 7, 24, 56, 60, 64]
+        for (offset, start) in burstStarts.enumerated() {
+            let sequence = UInt32(offset + 1)
+            let frame = try receiver.datagrams(sequence, from: sender)
+            let droppedRange = start..<min(start + 8, frame.count)
+            for (index, datagram) in frame.enumerated() where !droppedRange.contains(index) {
+                receiver.receive(datagram)
+            }
+        }
+        XCTAssertEqual(receiver.sequences, (1...burstStarts.count).map(UInt32.init))
         XCTAssertEqual(receiver.losses, 0)
     }
 
