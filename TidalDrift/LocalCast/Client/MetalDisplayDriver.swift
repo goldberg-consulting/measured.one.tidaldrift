@@ -25,7 +25,6 @@ final class LocalCastMetalView: NSView {
         self.metalLayer = layer
         super.init(frame: frame)
         self.wantsLayer = true
-        self.layer = layer
         self.layerContentsRedrawPolicy = .duringViewResize
         updateDrawableSize()
     }
@@ -37,6 +36,10 @@ final class LocalCastMetalView: NSView {
 
     override func makeBackingLayer() -> CALayer {
         metalLayer
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
     }
 
     override func setFrameSize(_ newSize: NSSize) {
