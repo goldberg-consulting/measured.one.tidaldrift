@@ -134,6 +134,11 @@ class AppState: ObservableObject {
         }
     }
     
+    func clearTrustedDevices() {
+        trustedDevices.removeAll()
+        saveTrustedDevices()
+    }
+
     func clearConnectionHistory() {
         connectionHistory.removeAll()
         UserDefaults.standard.removeObject(forKey: "connectionHistory")

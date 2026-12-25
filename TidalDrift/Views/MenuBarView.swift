@@ -5,6 +5,9 @@ struct MenuBarView: View {
     @ObservedObject private var localCast = LocalCastService.shared
     @ObservedObject private var trust = TrustedNetworks.shared
     @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
+    @ObservedObject private var discovery = NetworkDiscoveryService.shared
+    @ObservedObject private var transferInbox = TidalTransferInbox.shared
+    @AppStorage(TidalDropService.legacyPreference) private var allowLegacyDrops = false
     @State private var isTogglingLocalCast = false
     @State private var isEditingName = false
     @State private var editingNameText = ""
@@ -29,17 +32,11 @@ struct MenuBarView: View {
 
             Divider().padding(.vertical, 6)
 
-            MetalNetworkStatus()
-                .padding(.bottom, 8)
-            localCastSection
-
-            Divider().padding(.vertical, 6)
-
             devicesSection
 
             Divider().padding(.vertical, 6)
 
-            quickSettingsSection
+            localCastSection
 
             Divider().padding(.vertical, 6)
 
@@ -109,9 +106,42 @@ struct MenuBarView: View {
             Spacer()
             
             HStack(spacing: 6) {
-                StatusDot(on: appState.screenSharingEnabled, label: "Screen")
-                StatusDot(on: appState.fileSharingEnabled, label: "File")
-                StatusDot(on: appState.tidalDropListening, label: "Drop")
+                StatusDot(
+                    on: appState.screenSharingEnabled,
+                    label: "Screen",
+                    tooltip: appState.screenSharingEnabled
+                        ? "macOS Screen Sharing is on — click to open Network settings"
+                        : "macOS Screen Sharing is off — click to open Network settings"
+                ) {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        UserDefaults.standard.set(SettingsTab.network.rawValue, forKey: "settingsSelectedTab")
+                        (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                    }
+                }
+                StatusDot(
+                    on: appState.fileSharingEnabled,
+                    label: "File",
+                    tooltip: appState.fileSharingEnabled
+                        ? "macOS File Sharing is on — click to open Network settings"
+                        : "macOS File Sharing is off — click to open Network settings"
+                ) {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        UserDefaults.standard.set(SettingsTab.network.rawValue, forKey: "settingsSelectedTab")
+                        (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                    }
+                }
+                let transferReady = transferInbox.enabled || allowLegacyDrops
+                StatusDot(
+                    on: transferReady,
+                    label: "Transfer",
+                    tooltip: transferReady
+                        ? "Tidal Transfer is accepting incoming files — click to open"
+                        : "Tidal Transfer inbox is paused — click to open and allow incoming batches"
+                ) {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        TidalTransferWindow.shared.show()
+                    }
+                }
             }
         }
     }
@@ -122,19 +152,50 @@ struct MenuBarView: View {
         appState.settings.tidalDriftDisplayName = isDefault ? "" : trimmed
         isEditingName = false
         TidalDriftPeerService.shared.restartAdvertising()
+        LocalCastService.shared.refreshAdvertisementIfHosting()
     }
     
     // MARK: - LocalCast
     
     private var localCastSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "bolt.fill")
                     .foregroundColor(localCast.isHosting ? .yellow : .secondary)
                     .font(.system(size: 12))
-                Text("Metal Streaming Host")
+                Text("LocalCast Host")
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
+
+                Menu {
+                    Button {
+                        editHostPasswordFromMenu()
+                    } label: {
+                        Label(
+                            localCast.isHosting ? "Change Host Password…" : "Set Host Password…",
+                            systemImage: "key"
+                        )
+                    }
+                    .disabled(localCast.isStartingHosting || isTogglingLocalCast)
+
+                    Button {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
+                            (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                        }
+                    } label: {
+                        Label("Manage Trusted Networks…", systemImage: "lock.shield")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Host password and network options")
+                .accessibilityLabel("Host options")
                 
                 if isTogglingLocalCast || localCast.isStartingHosting {
                     ProgressView().scaleEffect(0.6).frame(width: 36)
@@ -157,30 +218,10 @@ struct MenuBarView: View {
                     .disabled(!localCast.isHosting && (trust.checking || trust.active == nil))
                 }
             }
-            Button {
-                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                    Task { @MainActor in
-                        let alert = NSAlert()
-                        do {
-                            try await localCast.editHostPassword()
-                            alert.messageText = "Host password saved"
-                            alert.informativeText = localCast.isHosting
-                                ? "Reconnect your devices using the new password."
-                                : "Turn on Metal Streaming Host on a trusted network to connect."
-                        } catch is CancellationError {
-                            return
-                        } catch {
-                            alert.messageText = "Metal Streaming"
-                            alert.informativeText = error.localizedDescription
-                        }
-                        alert.runModal()
-                    }
-                }
-            } label: {
-                Label(localCast.isHosting ? "Change Host Password…" : "Set Host Password…", systemImage: "key")
-            }
-            .buttonStyle(.link).font(.caption).padding(.leading, 20)
-            .disabled(localCast.isStartingHosting || isTogglingLocalCast)
+
+            MetalNetworkStatus()
+                .padding(.leading, 18)
+
             if localCast.isHosting {
                 shareTargetPicker
                 localCastAuthControl
@@ -189,6 +230,44 @@ struct MenuBarView: View {
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .padding(.leading, 20)
+            }
+
+            HStack {
+                Image(systemName: "doc.on.clipboard")
+                    .frame(width: 14)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                Text("Clipboard Sync")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Toggle("", isOn: $clipboardPreferences.isEnabled)
+                    .toggleStyle(.switch)
+                    .scaleEffect(0.58)
+                    .labelsHidden()
+            }
+            .padding(.leading, 18)
+            .help("Sync copied text, images, and files during password-protected streaming sessions")
+        }
+    }
+
+    private func editHostPasswordFromMenu() {
+        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+            Task { @MainActor in
+                let alert = NSAlert()
+                do {
+                    try await localCast.editHostPassword()
+                    alert.messageText = "Host password saved"
+                    alert.informativeText = localCast.isHosting
+                        ? "Reconnect your devices using the new password."
+                        : "Turn on LocalCast Host on a trusted network to connect."
+                } catch is CancellationError {
+                    return
+                } catch {
+                    alert.messageText = "LocalCast"
+                    alert.informativeText = error.localizedDescription
+                }
+                alert.runModal()
             }
         }
     }
@@ -206,22 +285,19 @@ struct MenuBarView: View {
                 (NSApp.delegate as? AppDelegate)?.showMetalStreamingPermissionAlert(message: message)
             } catch {
                 let alert = NSAlert()
-                alert.messageText = "Couldn’t start Metal Streaming"
+                alert.messageText = "Couldn’t start LocalCast"
                 alert.informativeText = error.localizedDescription
                 alert.runModal()
             }
         }
     }
 
-    // Show the security state of the running session. Changes are made while
-    // stopped, so editing a password cannot accidentally widen the share.
     private var localCastAuthControl: some View {
-        Label(localCast.isAuthEnabled ? "Password protected" : "Unencrypted · View only",
-              systemImage: localCast.isAuthEnabled ? "lock.fill" : "lock.open")
+        Label("Encrypted · Password protected", systemImage: "lock.fill")
             .font(.system(size: 11))
-            .foregroundColor(localCast.isAuthEnabled ? .secondary : .orange)
+            .foregroundColor(.secondary)
             .padding(.leading, 20)
-            .help("Stop hosting to change the password in Metal Streaming settings.")
+            .help("All LocalCast sessions use AES-256-GCM encryption. Use the options menu above or Settings → Security to change the host password.")
     }
 
     /// Host-side picker: choose whether to share the whole desktop or a single
@@ -302,20 +378,51 @@ struct MenuBarView: View {
         let nearby = otherDevices
         let results = index.devices(nearby, matching: deviceSearch)
         return VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("Nearby Devices")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
                     .textCase(.uppercase)
-                
-                Spacer()
-                
+
                 Text("\(results.count)")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                
+                Spacer()
+
+                Button {
+                    (NSApp.delegate as? AppDelegate)?.rescanNearbyDevices(nil)
+                } label: {
+                    if discovery.isScanningSubnet {
+                        ProgressView()
+                            .scaleEffect(0.5)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(discovery.isScanningSubnet)
+                .help("Rescan nearby devices")
+                .accessibilityLabel("Rescan nearby devices")
+
+                Button {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        (NSApp.delegate as? AppDelegate)?.showAddDeviceWindow(nil)
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Add device by IP address")
+                .accessibilityLabel("Add device by IP address")
             }
             .padding(.bottom, 2)
             
@@ -340,15 +447,33 @@ struct MenuBarView: View {
             if results.isEmpty {
                 HStack {
                     Spacer()
-                    VStack(spacing: 4) {
+                    VStack(spacing: 6) {
                         Image(systemName: "network.slash")
                             .font(.title3)
                             .foregroundColor(.secondary.opacity(0.5))
                         Text(nearby.isEmpty ? "No devices found" : "No matching devices")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                        if nearby.isEmpty {
+                            HStack(spacing: 8) {
+                                Button("Rescan") {
+                                    (NSApp.delegate as? AppDelegate)?.rescanNearbyDevices(nil)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(discovery.isScanningSubnet)
+
+                                Button("Add by IP…") {
+                                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                                        (NSApp.delegate as? AppDelegate)?.showAddDeviceWindow(nil)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
                     }
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 10)
                     Spacer()
                 }
             } else {
@@ -370,31 +495,6 @@ struct MenuBarView: View {
         }
     }
     
-    // MARK: - Quick Settings
-    
-    private var quickSettingsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Quick Settings")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-                .textCase(.uppercase)
-                .padding(.bottom, 2)
-            
-            HStack {
-                Image(systemName: "doc.on.clipboard")
-                    .frame(width: 16)
-                    .font(.system(size: 10))
-                Text("Clipboard Sync")
-                    .font(.system(size: 12))
-                Spacer()
-                Toggle("", isOn: $clipboardPreferences.isEnabled)
-                    .toggleStyle(.switch)
-                    .scaleEffect(0.6)
-                    .labelsHidden()
-            }
-        }
-    }
-    
     // MARK: - Actions
     
     private var actionsSection: some View {
@@ -404,7 +504,7 @@ struct MenuBarView: View {
                     TidalTransferWindow.shared.show()
                 }
             }
-            MenuBarActionButton(icon: "gearshape", label: "Settings...") {
+            MenuBarActionButton(icon: "gearshape", label: "Settings…") {
                 (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                     // Route directly to the AppDelegate instead of walking the
                     // responder chain via NSApp.sendAction. On macOS Sonoma+,
@@ -417,12 +517,6 @@ struct MenuBarView: View {
                     // frozen. Direct delegate dispatch bypasses SwiftUI's
                     // interception and always reaches our showSettings().
                     (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
-                }
-            }
-            
-            MenuBarActionButton(icon: "arrow.counterclockwise", label: "Run Setup Wizard") {
-                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                    (NSApp.delegate as? AppDelegate)?.showOnboarding()
                 }
             }
             
@@ -440,16 +534,26 @@ struct MenuBarView: View {
 struct StatusDot: View {
     let on: Bool
     let label: String
+    var tooltip: String = ""
+    var action: (() -> Void)?
     
     var body: some View {
-        VStack(spacing: 2) {
-            Circle()
-                .fill(on ? Color.green : Color.secondary.opacity(0.3))
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 8))
-                .foregroundColor(.secondary)
+        Button {
+            action?()
+        } label: {
+            VStack(spacing: 2) {
+                Circle()
+                    .fill(on ? Color.green : Color.secondary.opacity(0.3))
+                    .frame(width: 6, height: 6)
+                Text(label)
+                    .font(.system(size: 8))
+                    .foregroundColor(.secondary)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(action == nil)
+        .help(tooltip)
     }
 }
 
@@ -494,10 +598,13 @@ struct MenuBarDeviceRow: View {
     @State private var isHovering = false
     
     private var showLocalCast: Bool {
-        device.services.contains(.localCast)
+        device.supportsLocalCastHost && device.services.contains(.localCast)
     }
     private var showSSH: Bool {
         device.services.contains(.ssh) || device.isTidalDriftPeer
+    }
+    private var showFileShare: Bool {
+        device.supportsFileShare
     }
 
     private var rowTint: Color {
@@ -507,106 +614,105 @@ struct MenuBarDeviceRow: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button(action: togglePin) {
-                    Image(systemName: isPinned ? "pin.fill" : (isHovering ? "pin" : device.deviceIcon))
-                        .font(.system(size: 11))
-                        .foregroundColor(isPinned ? .orange : rowTint)
-                        .frame(width: 16, height: 24)
-                        .contentShape(Rectangle())
+                Button(action: connectPrimary) {
+                    HStack(spacing: 8) {
+                        ZStack(alignment: .bottomTrailing) {
+                            Image(systemName: device.deviceIcon)
+                                .font(.system(size: 12))
+                                .foregroundColor(rowTint)
+                                .frame(width: 18, height: 24)
+                            if isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 7))
+                                    .foregroundColor(.orange)
+                                    .offset(x: 2, y: 1)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text(device.displayName)
+                                    .font(.system(size: 12, weight: device.isTidalDriftPeer ? .bold : .medium))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+
+                                if let badge = device.peerBadgeLabel {
+                                    Text(badge)
+                                        .font(.system(size: 8, weight: .bold, design: .rounded))
+                                        .foregroundColor(device.isLinuxPeer ? .orange : .accentColor)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(
+                                            Capsule()
+                                                .fill((device.isLinuxPeer ? Color.orange : Color.accentColor).opacity(0.12))
+                                        )
+                                }
+                            }
+                            Text(device.ipAddress)
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isPinned ? "Unpin \(device.displayName)" : "Pin \(device.displayName)")
-                .help(isPinned ? "Unpin from the top" : "Pin to the top")
-
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(device.displayName)
-                            .font(.system(size: 12, weight: device.isTidalDriftPeer ? .bold : .medium))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-
-                        if device.isTidalDriftPeer {
-                            Text("TD")
-                                .font(.system(size: 8, weight: .bold, design: .rounded))
-                                .foregroundColor(.accentColor)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(
-                                    Capsule()
-                                        .fill(Color.accentColor.opacity(0.12))
-                                )
-                        }
-                    }
-                    Text(device.ipAddress)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
-                
-                Spacer()
+                .help(showLocalCast ? "Click to connect via LocalCast (fast Mac-to-Mac)" : "Click to open Screen Share (VNC)")
                 
                 // Inline quick-action buttons (visible on hover)
                 if isHovering {
                     HStack(spacing: 4) {
                         QuickActionIcon(icon: "display", color: .blue, tooltip: "Screen Share (VNC)") {
-                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                Task {
-                                    try? await ScreenShareConnectionService.shared.connect(to: device)
-                                }
-                            }
+                            connectScreenShare()
                         }
                         
-                        // Always offer Start Cast, like Screen Share / File.
-                        // If the remote isn't hosting LocalCast yet, the connect
-                        // attempt surfaces the "Metal Stream Unavailable" alert
-                        // explaining the host must enable Metal Streaming Host.
-                        QuickActionIcon(icon: "bolt.fill", color: .purple, tooltip: showLocalCast ? "Start Cast (Metal Stream)" : "Start Cast (remote must enable Metal Streaming Host)") {
-                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                startMetalStreaming()
-                            }
-                        }
-                        
-                        QuickActionIcon(icon: "folder", color: .orange, tooltip: "File Share") {
-                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                Task {
-                                    await WakeOnLANService.shared.prepareForConnection(to: device, service: .fileSharing)
-                                    try? await ScreenShareConnectionService.shared.connectToFileShare(device: device)
-                                }
-                            }
-                        }
-                        
-                        if showSSH {
-                            QuickActionIcon(icon: "terminal", color: .green, tooltip: "SSH") {
-                                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                    Task {
-                                        await WakeOnLANService.shared.prepareForConnection(to: device, service: .ssh)
-                                        ScreenShareConnectionService.shared.connectToSSH(device: device)
-                                    }
-                                }
-                            }
-                        }
-                        
-                        QuickActionIcon(icon: "info.circle", color: .secondary, tooltip: "Details") {
-                            DeviceDetailWindowManager.shared.showDetail(for: device)
-                        }
-                    }
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                } else {
-                    // Status indicators when not hovering. The Metal Stream
-                    // affordance stays visible for LocalCast hosts so it is
-                    // discoverable without hovering (the hover cluster above
-                    // still offers the full set of actions).
-                    HStack(spacing: 5) {
-                        if showLocalCast {
-                            QuickActionIcon(icon: "bolt.fill", color: .purple, tooltip: "Metal Stream (high-fps)") {
+                        if device.supportsLocalCastHost {
+                            QuickActionIcon(
+                                icon: "bolt.fill",
+                                color: .purple,
+                                tooltip: showLocalCast
+                                    ? "LocalCast (fast Mac-to-Mac)"
+                                    : "Start LocalCast (requires LocalCast Host on remote Mac)"
+                            ) {
                                 (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                                     startMetalStreaming()
                                 }
                             }
                         }
-                        if device.isTidalDriftPeer {
-                            Image(systemName: "wave.3.right")
-                                .font(.system(size: 8))
-                                .foregroundColor(.accentColor)
+                        
+                        if showFileShare {
+                            QuickActionIcon(icon: "folder", color: .orange, tooltip: "File Share") {
+                                connectFileShare()
+                            }
+                        }
+                        
+                        if showSSH {
+                            QuickActionIcon(icon: "terminal", color: .green, tooltip: "SSH") {
+                                connectSSH()
+                            }
+                        }
+                        
+                        QuickActionIcon(icon: "info.circle", color: .secondary, tooltip: "Details") {
+                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                                DeviceDetailWindowManager.shared.showDetail(for: device)
+                            }
+                        }
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                } else {
+                    // Always surface the primary connect affordance so rows are
+                    // self-explanatory without hovering.
+                    HStack(spacing: 5) {
+                        if showLocalCast {
+                            QuickActionIcon(icon: "bolt.fill", color: .purple, tooltip: "LocalCast (fast Mac-to-Mac)") {
+                                (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                                    startMetalStreaming()
+                                }
+                            }
+                        } else {
+                            QuickActionIcon(icon: "display", color: .blue, tooltip: "Screen Share (VNC)") {
+                                connectScreenShare()
+                            }
                         }
                         Circle()
                             .fill(device.isOnline ? Color.green : Color.secondary.opacity(0.3))
@@ -622,6 +728,33 @@ struct MenuBarDeviceRow: View {
             )
             .contentShape(Rectangle())
             .contextMenu {
+                if device.supportsLocalCastHost {
+                    Button(showLocalCast ? "Connect via LocalCast" : "Try LocalCast…") {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            startMetalStreaming()
+                        }
+                    }
+                }
+                Button("Screen Share (VNC)") { connectScreenShare() }
+                if showFileShare {
+                    Button("File Share") { connectFileShare() }
+                }
+                if showSSH {
+                    Button("SSH in Terminal") { connectSSH() }
+                }
+                if device.services.contains(.tidalDrop) {
+                    Button("Send Files (Tidal Transfer)…") {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            TidalTransferWindow.shared.show()
+                        }
+                    }
+                }
+                Button("Device Details…") {
+                    (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                        DeviceDetailWindowManager.shared.showDetail(for: device)
+                    }
+                }
+                Divider()
                 Button(isPinned ? "Unpin Device" : "Pin Device", action: togglePin)
                 Button("Copy IP Address") {
                     NSPasteboard.general.clearContents()
@@ -632,6 +765,68 @@ struct MenuBarDeviceRow: View {
                 withAnimation(.easeInOut(duration: 0.15)) { isHovering = hovering }
             }
         }
+    }
+
+    private func connectPrimary() {
+        if showLocalCast {
+            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                startMetalStreaming()
+            }
+        } else {
+            connectScreenShare()
+        }
+    }
+
+    private func connectScreenShare() {
+        let username = DeviceUsernameStore.rememberedUsername(for: device)
+        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+            Task {
+                do {
+                    try await ScreenShareConnectionService.shared.connect(to: device, username: username)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    presentConnectionError(error, action: "Screen Share")
+                }
+            }
+        }
+    }
+
+    private func connectFileShare() {
+        let username = DeviceUsernameStore.rememberedUsername(for: device)
+        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+            Task {
+                do {
+                    await WakeOnLANService.shared.prepareForConnection(to: device, service: .fileSharing)
+                    try await ScreenShareConnectionService.shared.connectToFileShare(device: device, username: username)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    presentConnectionError(error, action: "File Share")
+                }
+            }
+        }
+    }
+
+    private func connectSSH() {
+        let username = DeviceUsernameStore.rememberedUsername(for: device)
+        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+            Task {
+                await WakeOnLANService.shared.prepareForConnection(to: device, service: .ssh)
+                ScreenShareConnectionService.shared.connectToSSH(device: device, username: username)
+            }
+        }
+    }
+
+    @MainActor
+    private func presentConnectionError(_ error: Error, action: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t start \(action) with \(device.displayName)"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.window.level = .modalPanel
+        alert.runModal()
     }
 
     private func startMetalStreaming() {
@@ -699,12 +894,34 @@ private struct MetalNetworkStatus: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if trust.checking {
-                Label("Checking networks…", systemImage: "shield").foregroundStyle(.secondary)
-            } else {
-                if let route = trust.active, route.tunnel {
-                    Label("Trusted VPN · \(route.network.displayName)", systemImage: "checkmark.shield.fill")
+                Label("Checking network…", systemImage: "shield")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else if let route = trust.active {
+                // On a trusted network, keep the status to a single compact
+                // badge so Nearby Devices stays above the fold.
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 11))
                         .foregroundStyle(.green)
+                    Text(route.tunnel ? "Trusted VPN · \(route.network.displayName)" : "Trusted network · \(route.network.displayName)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Manage") {
+                        (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                            UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
+                            (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10))
                 }
+                .help("Allowed via \(route.source) (\(route.network.mac))")
+            } else {
+                // Only expand full network verification controls when hosting
+                // is currently blocked on an untrusted/unverified network.
                 ForEach(trust.inventory.networks) { lan in
                     networkRow(lan)
                 }
@@ -717,26 +934,22 @@ private struct MetalNetworkStatus: View {
                             NSApp.activate(ignoringOtherApps: true)
                             permission.request()
                         }
+                        .buttonStyle(.link)
+                        .font(.caption)
                         .help("macOS requires Location Services permission to show Wi-Fi names.")
                     }
                 }
                 HStack {
-                    if let route = trust.active {
-                        Text("Metal allowed · \(route.source)")
-                        Spacer()
-                        Button("Manage") {
-                            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                                UserDefaults.standard.set(SettingsTab.security.rawValue, forKey: "settingsSelectedTab")
-                                (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
-                            }
-                        }
-                    } else if trust.inventory.home.isEmpty {
-                        Label("Network unverified · Metal blocked", systemImage: "shield.slash")
+                    if trust.inventory.home.isEmpty {
+                        Label("Network unverified · Hosting blocked", systemImage: "shield.slash")
+                            .font(.system(size: 11))
                             .foregroundStyle(.orange)
                         Spacer()
                         Button("Retry") { trust.refreshForMenu() }
                     } else {
-                        Text("Metal blocked until you trust a network.").foregroundStyle(.secondary)
+                        Text("Trust a network above to host or connect.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }

@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct LocalCastSettingsView: View {
-    @AppStorage("localCastQuality") var quality: LocalCastConfiguration.QualityPreset = .ultra
     @AppStorage("localCastCodec") var codec: LocalCastConfiguration.Codec = .hevc
     @AppStorage("localCastColorMode") var colorMode: LocalCastConfiguration.ColorMode = .auto
     @AppStorage("localCastColorSpaceMode") var colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
@@ -20,63 +19,107 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastCaptureCursor") var captureCursor = false
     @AppStorage("localCastTransportProfile") var transportProfile: LocalCastConfiguration.TransportProfile = .auto
     @AppStorage("localCastThermalThrottle") var thermalThrottle = true
-    
-    
+    @AppStorage("settingsSelectedTab") private var storedTab: String = SettingsTab.streaming.rawValue
+
+    @State private var showAdvancedTuning = false
     @StateObject private var permissions = LocalCastPermissions()
     @ObservedObject private var service = LocalCastService.shared
+    @ObservedObject private var trust = TrustedNetworks.shared
+    @ObservedObject private var clipboardPreferences = ClipboardSyncPreferences.shared
 
     /// Reflect picker changes immediately, including before hosting starts.
     private var hostConfiguration: LocalCastConfiguration {
         var configuration = service.configuration
         configuration.codec = codec
+        configuration.colorMode = colorMode
+        configuration.colorSpaceMode = colorSpaceMode
         configuration.maxDimensionOverride = maxDimension
         return configuration
     }
     
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("Metal Streaming")
-                    .font(.headline)
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("LocalCast")
+                        .font(.headline)
+                    Text("Fast, hardware-accelerated Mac-to-Mac desktop and app streaming with end-to-end encryption.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
-                Text("High-resolution, high-framerate screen streaming over UDP. Uses ScreenCaptureKit, VideoToolbox (H.264/HEVC), and a Metal renderer on the client.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                // Host toggle — same action as the menu bar LocalCast toggle,
-                // surfaced here for discoverability since the Settings pane
-                // is where most users configure the service.
-                HStack {
-                    Image(systemName: "bolt.fill")
-                        .foregroundColor(service.isHosting ? .yellow : .secondary)
-                    Text("Host this Mac")
-                        .font(.body)
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { service.isHosting },
-                        set: { newValue in
-                            Task {
-                                if newValue {
-                                    do { try await service.startHostingInteractively() }
-                                    catch is CancellationError { return }
-                                    catch { service.hostingError = error.localizedDescription }
-                                } else {
-                                    service.stopHosting()
+                // Host toggle + compact security summary linking to Settings → Security
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Image(systemName: "bolt.fill")
+                            .foregroundColor(service.isHosting ? .yellow : .secondary)
+                        Text("Host this Mac")
+                            .font(.body.weight(.medium))
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { service.isHosting },
+                            set: { newValue in
+                                Task {
+                                    if newValue {
+                                    do {
+                                        try await service.startHostingInteractively()
+                                    } catch is CancellationError {
+                                        return
+                                    } catch {
+                                        service.hostingError = error.localizedDescription
+                                    }
+                                    } else {
+                                        service.stopHosting()
+                                    }
                                 }
                             }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityLabel("Host this Mac")
+                        .disabled(service.isStartingHosting)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: trust.active == nil ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                            .foregroundStyle(trust.active == nil ? Color.orange : Color.green)
+                        Text(trust.active.map { $0.tunnel ? "Trusted VPN · \($0.network.displayName)" : "Trusted LAN · \($0.network.displayName)" }
+                             ?? "Untrusted network · Hosting blocked")
+                            .font(.caption)
+                            .foregroundStyle(trust.active == nil ? Color.orange : .secondary)
+                        Spacer()
+                        Button("Password & Trusted Networks…") {
+                            storedTab = SettingsTab.security.rawValue
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .accessibilityLabel("Host this Mac")
-                    .disabled(service.isStartingHosting)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
                 }
-                .padding(.vertical, 4)
-                
-                MetalPasswordControls()
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
 
                 if let error = service.hostingError {
                     Text(error).font(.caption).foregroundStyle(.red)
+                }
+
+                if !permissions.screenCaptureGranted || !permissions.accessibilityGranted {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text(!permissions.screenCaptureGranted
+                             ? "Screen Recording permission is required to host LocalCast."
+                             : "Accessibility permission is needed on this host to accept remote mouse and keyboard control.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Review Permissions…") {
+                            storedTab = SettingsTab.diagnostics.rawValue
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
                 }
 
                 // A listener waiting for the next viewer is not a live stream.
@@ -105,7 +148,7 @@ struct LocalCastSettingsView: View {
                         } else {
                             Image(systemName: "checkmark.circle")
                                 .foregroundStyle(.green)
-                            Text("Settings apply live. Codec and resolution re-apply automatically a moment after you change them.")
+                            Text("Quality, codec, and resolution apply live.")
                         }
                     }
                     .font(.caption)
@@ -115,21 +158,13 @@ struct LocalCastSettingsView: View {
                 Divider()
                 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Codec & Options")
-                        .font(.subheadline)
+                    Text("Basics")
+                        .font(.subheadline.weight(.medium))
                         .foregroundColor(.secondary)
                     
-                    Picker("Initial Quality Preset", selection: $quality) {
-                        ForEach(LocalCastConfiguration.QualityPreset.allCases, id: \.self) { preset in
-                            Text(preset.rawValue.capitalized).tag(preset)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .help("Sets the starting quality when a new session begins. Use the slider above for live tuning.")
-                    
                     Picker("Video Codec", selection: $codec) {
+                        Text("HEVC (Recommended)").tag(LocalCastConfiguration.Codec.hevc)
                         Text("H.264 (Compatibility)").tag(LocalCastConfiguration.Codec.h264)
-                        Text("HEVC (Efficiency)").tag(LocalCastConfiguration.Codec.hevc)
                     }
 
                     Picker("Color Depth & Chroma", selection: $colorMode) {
@@ -152,145 +187,102 @@ struct LocalCastSettingsView: View {
                         "sRGB preserves standard color mapping. Display P3 captures and presents wide-gamut colors "
                         + "accurately. HDR10 (BT.2020 PQ, macOS 15+) captures extended dynamic range with HEVC Main10."
                     )
-                    
-                    Toggle("Auto-host on launch", isOn: $autoHost)
-                        .help("Automatically start hosting when TidalDrift launches")
-
-                    Toggle("Allow a virtual display on a headless Mac", isOn: $allowHeadlessDisplay)
-                        .help("Applies the next time hosting starts. A viewer may create a temporary display only when macOS reports no connected displays.")
-
-                    Toggle("Match viewer resolution with virtual display", isOn: $matchViewerDisplay)
-                        .help("Creates a temporary HiDPI virtual display sized 1:1 to the viewer's screen pixels and refresh rate for razor-sharp text. Removed automatically when the viewer disconnects.")
-                }
-                .padding(.leading, 8)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Resolution & Resilience")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
 
                     Picker("Streaming resolution", selection: $maxDimension) {
                         ForEach(LocalCastConfiguration.captureDimensionOptions, id: \.value) { option in
                             Text(option.label).tag(option.value)
                         }
                     }
-                    .help("Sets the longest edge in pixels and preserves the aspect ratio. Native requests the full source size. Automatic follows the quality slider. Fine-tuning overrides this choice within codec limits.")
+                    .help("Sets the longest edge in pixels and preserves aspect ratio. Automatic follows the quality slider.")
 
-                    Toggle("Adaptive bitrate", isOn: $adaptiveQuality)
-                        .help("Automatically lowers bitrate when the link drops packets so motion (e.g. dragging) stays smooth, then restores quality when it clears. Host-side; applies live.")
+                    Toggle("Sync clipboard during LocalCast sessions", isOn: $clipboardPreferences.isEnabled)
+                        .help("Copy and paste text, images, and files between host and viewer.")
 
-                    Toggle("Drop to newest frame", isOn: $dropToNewest)
-                        .help("Skip stale/incomplete frames instead of playing through a backlog. Client-side; applies to the next connection.")
+                    Toggle("Auto-host on launch", isOn: $autoHost)
+                        .help("Automatically start hosting when TidalDrift launches on a trusted network")
 
-                    Toggle("Loss-triggered recovery", isOn: $lossRecovery)
-                        .help("Request a fresh keyframe immediately when a frame is lost, so the picture heals in ~1 round trip instead of waiting for the next scheduled keyframe. Client-side; applies to the next connection.")
+                    Toggle("Allow a virtual display on a headless Mac", isOn: $allowHeadlessDisplay)
+                        .help("Applies the next time hosting starts. Creates a temporary display only when macOS reports no connected displays.")
 
-                    Toggle("Forward error correction (FEC)", isOn: $forwardErrorCorrection)
-                        .help("Send two parity packets per 16 video fragments so the viewer can rebuild up to two lost packets without a retransmit (Moonlight/Sunshine-style). Best for lossy Wi-Fi; adds ~12% bandwidth. Host-side; applies live. View recovery counts in Stream Controls → Info.")
+                    Toggle("Match viewer resolution with virtual display", isOn: $matchViewerDisplay)
+                        .help(
+                            "Creates a temporary HiDPI virtual display sized 1:1 to the viewer's screen pixels and "
+                            + "refresh rate for razor-sharp text. Removed automatically when the viewer disconnects."
+                        )
+                }
+                .padding(.leading, 4)
 
-                    Picker("Latency mode", selection: $latencyMode) {
-                        ForEach(LocalCastConfiguration.LatencyMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
+                Divider()
+
+                DisclosureGroup("Advanced & Network Tuning", isExpanded: $showAdvancedTuning) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Resilience & Presentation")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+
+                            settingToggle("Adaptive bitrate", isOn: $adaptiveQuality, lifecycle: "Applies live",
+                                          help: "Lowers bitrate during packet loss so motion stays smooth, then restores quality.")
+                            settingToggle("Forward error correction (FEC)", isOn: $forwardErrorCorrection, lifecycle: "Applies live",
+                                          help: "Sends parity packets so viewers recover lost Wi-Fi packets without retransmit (~12% bandwidth).")
+                            settingToggle("Thermal throttling", isOn: $thermalThrottle, lifecycle: "Applies live",
+                                          help: "Automatically lowers FPS and bitrate under macOS thermal pressure.")
+                            settingToggle("Show remote cursor in stream", isOn: $captureCursor, lifecycle: "Applies live",
+                                          help: "Composites the host cursor into the video. Leave off for zero-latency local cursor.")
+
+                            Picker("Transport profile", selection: $transportProfile) {
+                                ForEach(LocalCastConfiguration.TransportProfile.allCases, id: \.self) { profile in
+                                    Text(profile.displayName).tag(profile)
+                                }
+                            }
+                            .help("Auto selects Fast LAN on clean wired links and Resilient on Wi-Fi. Applies live.")
+
+                            Divider()
+
+                            settingToggle("Drop to newest frame", isOn: $dropToNewest, lifecycle: "Applies on reconnect",
+                                          help: "Skip stale frames instead of playing through a backlog (viewer-side).")
+                            settingToggle("Loss-triggered recovery", isOn: $lossRecovery, lifecycle: "Applies on reconnect",
+                                          help: "Request a fresh keyframe immediately on frame loss (viewer-side).")
+
+                            Picker("Latency mode (applies on reconnect)", selection: $latencyMode) {
+                                ForEach(LocalCastConfiguration.LatencyMode.allCases, id: \.self) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+
+                            Divider()
+
+                            settingToggle("Region-aware streaming (experimental)", isOn: $regionAware, lifecycle: "Applies live",
+                                          help: "Send changed screen regions as lossless tiles for sharper static text.")
+                            if regionAware {
+                                Toggle("Sharpen text after motion", isOn: $refineEdges)
+                                    .padding(.leading, 20)
+                            }
                         }
-                    }
-                    .help("Client-side jitter buffer policy. Low Latency (default) reduces buffering for snappier cursor/control; Smooth adds more cushion for uneven Wi-Fi. Applies to the next viewer connection.")
 
-                    Picker("Transport profile", selection: $transportProfile) {
-                        ForEach(LocalCastConfiguration.TransportProfile.allCases, id: \.self) { profile in
-                            Text(profile.displayName).tag(profile)
-                        }
-                    }
-                    .help("Auto adjusts the streaming profile using connection feedback. Fast LAN allows higher quality and uses lighter pacing for large frames. Optional Network tuning below controls sending separately. Applies live.")
+                        Divider()
 
-                    Toggle("Show remote cursor in stream", isOn: $captureCursor)
-                        .help("Composites the host's cursor into the video. Off (default), your local cursor is the pointer, removing the network round trip from pointer motion. Turn on for view-only sessions. Applies live.")
+                        NetworkTuningView()
 
-                    Toggle("Thermal throttling", isOn: $thermalThrottle)
-                        .help("When macOS reports thermal pressure, automatically lowers the stream's frame rate and bitrate (45 fps / 75% bitrate at fair, 30 fps / half at serious, 15 fps / quarter at critical) so the host cools down, then restores quality. Host-side; applies live.")
+                        Divider()
 
-                    Text("On lossy Wi-Fi these keep motion smooth and recover quickly. On a clean wired link they have little effect. Turn them off to force fixed-bitrate, play-everything behavior.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Toggle("Region-aware streaming (experimental)", isOn: $regionAware)
-                        .help("Send only changed screen regions as crisp lossless tiles, falling back to full-frame video on large motion. Reduces bandwidth and sharpens static content (text, UI), especially on large/ultrawide displays. Host-side; applies live.")
-
-                    if regionAware {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Sharpen text after motion", isOn: $refineEdges)
-                            Text("After 100 ms without motion, the host sends a limited set of lossless patches for text and edges to supported Mac viewers.")
-                                .font(.caption)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Remote input (applies on host restart)")
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.leading, 20)
-                    }
-                }
-                .padding(.leading, 8)
-
-                Divider()
-                
-                NetworkTuningView()
-                Divider()
-
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Remote input").font(.subheadline)
-                    Picker("Input rate limit", selection: $inputRateLimit) {
-                        Text("60 / sec").tag(60)
-                        Text("120 / sec (default)").tag(120)
-                        Text("240 / sec").tag(240)
-                        Text("500 / sec").tag(500)
-                        Text("Unlimited").tag(0)
-                    }
-                    .help("Maximum input events per second from the client. Applies after stopping and starting hosting.")
-
-                }
-                .padding(.leading, 8)
-                
-                Divider()
-                
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Permissions")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    
-                    HStack {
-                        Image(systemName: "video.fill")
-                            .foregroundColor(.blue)
-                            .frame(width: 20)
-                        Text("Screen Recording")
-                        Spacer()
-                        if permissions.screenCaptureGranted {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.green)
-                        } else {
-                            Button("Grant") {
-                                permissions.openScreenCapturePreferences()
+                            Picker("Input rate limit", selection: $inputRateLimit) {
+                                Text("60 / sec").tag(60)
+                                Text("120 / sec (default)").tag(120)
+                                Text("240 / sec").tag(240)
+                                Text("500 / sec").tag(500)
+                                Text("Unlimited").tag(0)
                             }
-                            .buttonStyle(.bordered)
                         }
                     }
-                    
-                    HStack {
-                        Image(systemName: "keyboard")
-                            .foregroundColor(.purple)
-                            .frame(width: 20)
-                        Text("Accessibility (for input)")
-                        Spacer()
-                        if permissions.accessibilityGranted {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.green)
-                        } else {
-                            Button("Grant") {
-                                permissions.requestAccessibilityPermission()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
+                    .padding(.top, 10)
+                    .padding(.leading, 4)
                 }
-                .padding(.leading, 8)
+                .font(.subheadline.weight(.medium))
             }
             .padding()
         }
@@ -305,9 +297,6 @@ struct LocalCastSettingsView: View {
         .onChange(of: transportProfile) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: thermalThrottle) { _ in service.applyLiveResilienceSettingsFromDefaults() }
         .onChange(of: matchViewerDisplay) { _ in service.applyLiveResilienceSettingsFromDefaults() }
-        // Codec and resolution need a fresh capture/encoder session, but the user
-        // shouldn't have to find and click a button. Re-apply them automatically
-        // (debounced) so changing them while hosting "just works".
         .onChange(of: codec) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: colorMode) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: colorSpaceMode) { _ in service.scheduleStreamingSettingsApply() }
@@ -315,10 +304,18 @@ struct LocalCastSettingsView: View {
             service.streamingTuning.maxDimensionOverride = nil
             service.scheduleStreamingSettingsApply()
         }
-        .onChange(of: quality) { _ in service.scheduleStreamingSettingsApply() }
     }
 
-
+    private func settingToggle(_ title: String, isOn: Binding<Bool>, lifecycle: String, help: String) -> some View {
+        HStack {
+            Toggle(title, isOn: isOn)
+            Spacer()
+            Text(lifecycle)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .help(help)
+    }
 }
 
 struct LocalCastSettingsView_Previews: PreviewProvider {
@@ -327,11 +324,6 @@ struct LocalCastSettingsView_Previews: PreviewProvider {
             .frame(width: 450, height: 700)
     }
 }
-
-
-
-
-
 
 struct MetalPasswordControls: View {
     @ObservedObject private var service = LocalCastService.shared
@@ -374,8 +366,8 @@ struct TrustedNetworkControls: View {
                 Text("Trusted Networks").font(.headline)
                 Button("Refresh") { Task { await trust.refresh() } }
             }
-            Text(trust.active.map { $0.tunnel ? "UniFi VPN · \($0.source)" : "Trusted LAN · \($0.source)" }
-                 ?? "Metal blocked · No trusted connection")
+            Text(trust.active.map { $0.tunnel ? "Trusted VPN · \($0.source)" : "Trusted LAN · \($0.source)" }
+                 ?? "LocalCast blocked · No trusted network")
                 .foregroundStyle(trust.active == nil ? Color.orange : Color.green)
             ForEach(trust.saved, id: \.self) { network in
                 TrustedNetworkRow(network: network)
@@ -387,7 +379,7 @@ struct TrustedNetworkControls: View {
                 }
             }
             if trust.inventory.home.isEmpty && trust.active == nil {
-                Text("Connect to your home network and refresh to detect its gateway.").font(.caption)
+                Text("Connect to a trusted LAN and refresh to detect its gateway.").font(.caption)
             }
         }
         .task { await trust.refresh() }
@@ -423,7 +415,7 @@ private struct TrustedNetworkRow: View {
                 Button("Forget", role: .destructive) { trust.save(network, remove: true) }
             }
             HStack {
-                TextField("UniFi VPN client subnet (CIDR)", text: $range)
+                TextField("VPN client subnet (CIDR, e.g. 192.168.10.0/24)", text: $range)
                     .textFieldStyle(.roundedBorder)
                 Button("Save VPN") {
                     var edited = network
@@ -441,7 +433,7 @@ private struct TrustedNetworkRow: View {
             if !range.isEmpty && !network.acceptsVPN(range) {
                 Text("Use a private IPv4 network outside this LAN, /16 to /32.").foregroundStyle(.orange)
             }
-            Text("Use the UniFi client pool on both Macs. A remote Mac also needs a tunnel route to this gateway.")
+            Text("Optional: add your VPN client pool (such as UniFi or WireGuard) on both Macs when connecting over a tunnel to this gateway.")
                 .font(.caption).foregroundStyle(.secondary)
         }.onAppear { range = network.vpn ?? "" }
     }

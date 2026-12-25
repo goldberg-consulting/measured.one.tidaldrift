@@ -74,15 +74,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     private var onboardingWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var addDeviceWindow: NSWindow?
     private var permissionRepairWindow: NSWindow?
     private var wakeProgressWindow: NSWindow?
     private var wakeProgressCancellable: AnyCancellable?
+    private var statusBadgeCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menuBarLogger.info("applicationDidFinishLaunching")
         configureAppearance()
         setupStatusItem()
-        setMenuBarIconVisible(AppState.shared.settings.showMenuBarIcon)
+        // TidalDrift is an accessory-only menu bar app with no Dock icon;
+        // always keep the status item visible so a stale preference can never
+        // lock the user out of the app.
+        setMenuBarIconVisible(true)
 
         UNUserNotificationCenter.current().delegate = self
 
@@ -97,6 +102,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // surfaced in Settings > Troubleshooting.
         startNetworkServices()
         observeWakeProgress()
+        observeLiveStatusBadge()
 
         // Show onboarding on first launch
         if !AppState.shared.hasCompletedOnboarding {
@@ -263,6 +269,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 onboardingWindow = nil
             } else if window === settingsWindow {
                 settingsWindow = nil
+            } else if window === addDeviceWindow {
+                addDeviceWindow = nil
             } else if window === permissionRepairWindow {
                 permissionRepairWindow = nil
             }
@@ -411,11 +419,53 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private func showStatusContextMenu() {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Open TidalDrift", action: #selector(openMenuFromContextMenu(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Rescan Nearby Devices", action: #selector(rescanNearbyDevices(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Add Device by IP…", action: #selector(showAddDeviceWindow(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettingsWindow(_:)), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit TidalDrift", action: #selector(requestQuit(_:)), keyEquivalent: "q"))
         menu.items.forEach { $0.target = self }
         if let button = statusItem?.button {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
+        }
+    }
+
+    @objc func showAddDeviceWindow(_ sender: Any?) {
+        hideMenuPanel()
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = addDeviceWindow {
+            existing.orderFrontRegardless()
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let sheet = AddDeviceSheet { [weak self] in
+            self?.addDeviceWindow?.close()
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 470),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Add Device by IP"
+        window.contentView = NSHostingView(rootView: sheet)
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.delegate = self
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        addDeviceWindow = window
+    }
+
+    @objc func rescanNearbyDevices(_ sender: Any?) {
+        let discovery = NetworkDiscoveryService.shared
+        discovery.refreshScan()
+        Task {
+            guard let ip = NetworkUtils.getLocalIPAddress() else { return }
+            await discovery.scanSubnet(baseIP: ip)
         }
     }
 
@@ -528,8 +578,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func showMetalStreamUnavailableAlert() {
         DispatchQueue.main.async { [weak self] in
             _ = self?.presentModalAlert { alert in
-                alert.messageText = "Metal Stream Unavailable"
-                alert.informativeText = "Could not connect to the remote Metal streaming host. Make sure TidalDrift is running on the remote Mac with Metal Streaming hosting enabled."
+                alert.messageText = "LocalCast Unavailable"
+                alert.informativeText = "Could not connect to the remote LocalCast host. "
+                    + "Make sure TidalDrift is running on the remote Mac with LocalCast Host enabled."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "OK")
             }
@@ -540,8 +591,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let response = self.presentModalAlert { alert in
-                alert.messageText = "Metal Streaming Permission Required"
-                alert.informativeText = message + "\n\nGrant Screen Recording to host Metal streams, and Accessibility to accept remote input control from clients."
+                alert.messageText = "LocalCast Permission Required"
+                alert.informativeText = message
+                    + "\n\nGrant Screen Recording to host LocalCast streams, "
+                    + "and Accessibility to accept remote input control from viewers."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "Open Screen Recording Settings")
                 alert.addButton(withTitle: "Open Accessibility Settings")
@@ -673,6 +726,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         wakeProgressWindow = window
     }
 
+    @MainActor
+    private func observeLiveStatusBadge() {
+        statusBadgeCancellable = Publishers.CombineLatest3(
+            LocalCastService.shared.$isHosting,
+            LocalCastService.shared.$viewerState,
+            TidalTransferInbox.shared.$enabled
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] isHosting, viewerState, transferReceiving in
+            guard let button = self?.statusItem?.button else { return }
+            let isActive = isHosting || transferReceiving
+            button.image = TidalDriftMenuBarIcon.image(active: isActive)
+
+            var states: [String] = []
+            if isHosting {
+                states.append(viewerState == .streaming ? "Sharing via LocalCast" : "Hosting LocalCast")
+            }
+            if transferReceiving {
+                states.append("Receiving Tidal Transfer")
+            }
+            button.toolTip = states.isEmpty ? "TidalDrift" : "TidalDrift · " + states.joined(separator: " · ")
+        }
+    }
+
     private func hideWakeProgressHUD() {
         wakeProgressWindow?.orderOut(nil)
         wakeProgressWindow = nil
@@ -722,7 +799,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             Text("TidalDrift Permissions")
                 .font(.title2)
                 .fontWeight(.bold)
-            Text("This build reset TidalDrift’s macOS permissions so Screen Recording, Local Network, Accessibility, and Input Monitoring can be granted to the installed app.")
+            Text("Review and repair macOS permissions for Screen Recording, Local Network, Accessibility, and Input Monitoring.")
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let message {

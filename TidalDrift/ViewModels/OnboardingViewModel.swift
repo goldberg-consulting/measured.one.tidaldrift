@@ -26,6 +26,8 @@ class OnboardingViewModel: ObservableObject {
         switch currentStep {
         case .welcome:
             canProceed = true
+        case .localCastSetup:
+            canProceed = true
         case .screenSharing:
             canProceed = screenSharingEnabled
         case .sharingUser:

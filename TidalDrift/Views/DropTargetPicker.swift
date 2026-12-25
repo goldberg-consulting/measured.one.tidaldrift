@@ -178,7 +178,7 @@ struct DropPickerDeviceRow: View {
                     .frame(width: 20)
                 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(device.name)
+                    Text(device.displayName)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
                     Text(device.ipAddress)

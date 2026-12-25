@@ -1,42 +1,51 @@
 import SwiftUI
 
-/// The eight settings sections, in display order. Each case owns its title
+/// The five settings sections, in display order. Each case owns its title
 /// and SF Symbol so the tab bar and the content switch stay in sync.
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general
-    case metalStreaming
+    case streaming
     case network
-    case permissions
     case security
-    case maintenance
-    case tests
-    case about
+    case diagnostics
 
     var id: String { rawValue }
+
+    /// Map legacy persisted tab identifiers from earlier 8-tab versions so
+    /// existing users land in the right consolidated pane.
+    static func fromStored(_ rawValue: String) -> SettingsTab {
+        if let direct = SettingsTab(rawValue: rawValue) {
+            return direct
+        }
+        switch rawValue {
+        case "metalStreaming":
+            return .streaming
+        case "permissions", "maintenance", "tests":
+            return .diagnostics
+        case "about":
+            return .general
+        default:
+            return .general
+        }
+    }
 
     var title: String {
         switch self {
         case .general: return "General"
-        case .metalStreaming: return "Metal Streaming"
+        case .streaming: return "LocalCast"
         case .network: return "Network"
-        case .permissions: return "Permissions"
         case .security: return "Security"
-        case .maintenance: return "Maintenance"
-        case .tests: return "Tests"
-        case .about: return "About"
+        case .diagnostics: return "Diagnostics"
         }
     }
 
     var systemImage: String {
         switch self {
         case .general: return "gear"
-        case .metalStreaming: return "bolt.fill"
+        case .streaming: return "bolt.fill"
         case .network: return "network"
-        case .permissions: return "hand.raised"
         case .security: return "lock.shield"
-        case .maintenance: return "wrench.and.screwdriver"
-        case .tests: return "testtube.2"
-        case .about: return "info.circle"
+        case .diagnostics: return "wrench.and.screwdriver"
         }
     }
 }
@@ -47,7 +56,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 /// segmented top tab bar; it falls back to a non-tab presentation (and on
 /// narrower windows collapsed extra tabs into a ">>" overflow). An explicit
 /// bar of buttons cannot regress with SwiftUI default-style changes and shows
-/// all eight sections at once.
+/// all five sections at once.
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
 
@@ -56,7 +65,7 @@ struct SettingsView: View {
 
     private var selection: Binding<SettingsTab> {
         Binding(
-            get: { SettingsTab(rawValue: storedTab) ?? .general },
+            get: { SettingsTab.fromStored(storedTab) },
             set: { storedTab = $0.rawValue }
         )
     }
@@ -76,13 +85,46 @@ struct SettingsView: View {
     private var content: some View {
         switch selection.wrappedValue {
         case .general: GeneralSettingsView()
-        case .metalStreaming: LocalCastSettingsView()
+        case .streaming: LocalCastSettingsView()
         case .network: NetworkSettingsView()
-        case .permissions: PermissionDiagnosticView()
         case .security: SecuritySettingsView()
-        case .maintenance: MaintenanceSettingsView()
-        case .tests: TestSuiteView()
-        case .about: AboutView()
+        case .diagnostics: DiagnosticsSettingsView()
+        }
+    }
+}
+
+struct DiagnosticsSettingsView: View {
+    enum Section: String, CaseIterable, Identifiable {
+        case permissions = "Permissions"
+        case maintenance = "Maintenance"
+        case tests = "Tests"
+        var id: String { rawValue }
+    }
+
+    @State private var selectedSection: Section = .permissions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Diagnostics", selection: $selectedSection) {
+                ForEach(Section.allCases) { section in
+                    Text(section.rawValue).tag(section)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            switch selectedSection {
+            case .permissions:
+                PermissionDiagnosticView()
+            case .maintenance:
+                MaintenanceSettingsView()
+            case .tests:
+                TestSuiteView()
+            }
         }
     }
 }
@@ -149,6 +191,7 @@ struct SettingsTabButton: View {
 struct MaintenanceSettingsView: View {
     @State private var showCleanup = false
     @State private var duplicateCount = 0
+    @State private var showResetConfirmation = false
     
     var body: some View {
         Form {
@@ -199,8 +242,8 @@ struct MaintenanceSettingsView: View {
                     HStack {
                         Spacer()
                         
-                        Button("Reset All Settings") {
-                            resetApp()
+                        Button("Reset All Settings…", role: .destructive) {
+                            showResetConfirmation = true
                         }
                         .buttonStyle(.bordered)
                         .foregroundColor(.red)
@@ -212,6 +255,14 @@ struct MaintenanceSettingsView: View {
         .formStyle(.grouped)
         .sheet(isPresented: $showCleanup) {
             CleanupDuplicatesView()
+        }
+        .alert("Reset All Settings?", isPresented: $showResetConfirmation) {
+            Button("Reset All Settings", role: .destructive) {
+                resetApp()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears all TidalDrift preferences and connection history and restarts the Setup Wizard. Saved Keychain passwords are not deleted.")
         }
         .onAppear {
             checkForDuplicates()
@@ -263,8 +314,6 @@ struct GeneralSettingsView: View {
                         .foregroundColor(.orange)
                 }
                 
-                Toggle("Show menu bar icon", isOn: $appState.settings.showMenuBarIcon)
-                
                 Toggle("Show notifications", isOn: $appState.settings.showNotifications)
             }
             
@@ -276,28 +325,31 @@ struct GeneralSettingsView: View {
                     .foregroundColor(.secondary)
             }
             
-            Section("TidalDrop") {
-                Toggle("Receive legacy TidalDrop files", isOn: $allowLegacyDrops)
-                Text("Older versions send unencrypted files without asking for approval. Leave this off unless you need to receive a file from an older Mac on a trusted network.")
-                    .font(.caption).foregroundColor(.secondary)
+            Section("Tidal Transfer") {
                 TidalDropFolderPicker()
+                Toggle("Receive legacy TidalDrop files", isOn: $allowLegacyDrops)
+                Text(
+                    "Older versions send unencrypted single files without asking for approval. "
+                    + "Leave this off unless you need to receive a file from an older Mac on a trusted network."
+                )
+                .font(.caption).foregroundColor(.secondary)
             }
             
-            Section("Experimental Features") {
+            #if DEBUG
+            Section("Experimental Features (Debug)") {
                 Toggle(isOn: $appState.settings.showExperimentalFeatures) {
                     HStack {
                         Image(systemName: "flask")
                             .foregroundColor(.purple)
                         VStack(alignment: .leading) {
                             Text("Show Experimental Features")
-                            Text("Unlock in-development toggles (debug builds)")
+                            Text("Unlock in-development toggles in debug builds")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
                 }
 
-                #if DEBUG
                 if appState.settings.showExperimentalFeatures {
                     Toggle(isOn: Binding(
                         get: { AppStreamingService.shared.isExperimentalEnabled },
@@ -316,12 +368,12 @@ struct GeneralSettingsView: View {
                     }
                     .padding(.leading, 24)
                 }
-                #endif
 
-                Text("⚠️ These features are experimental and may not work reliably. Enable at your own risk.")
+                Text("These features are experimental and may not work reliably.")
                     .font(.caption)
                     .foregroundColor(.orange)
             }
+            #endif
 
             
             Section {
@@ -335,19 +387,25 @@ struct GeneralSettingsView: View {
                 }
             }
             
-            Section {
+            Section("Setup & About") {
                 Button {
                     appState.hasCompletedOnboarding = false
                     (NSApp.delegate as? AppDelegate)?.showOnboarding()
                 } label: {
                     Label("Run Setup Wizard Again", systemImage: "arrow.counterclockwise")
                 }
-                
-                Button(role: .destructive) {
-                    appState.resetAllSettingsAndShowOnboarding()
-                } label: {
-                    Label("Reset All Settings", systemImage: "trash")
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("TidalDrift \(Bundle.main.fullVersion)")
+                            .font(.subheadline.weight(.medium))
+                        Text("Developed by Goldberg Consulting, LLC")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
                 }
+                .padding(.vertical, 2)
             }
         }
         .formStyle(.grouped)
@@ -499,7 +557,7 @@ struct SecuritySettingsView: View {
 
     var body: some View {
         Form {
-            Section("Metal Streaming") {
+            Section("LocalCast Security") {
                 MetalPasswordControls()
             }
             Section("Authentication") {
@@ -520,21 +578,6 @@ struct SecuritySettingsView: View {
                 }
 
                 Toggle("Log connection attempts", isOn: $appState.settings.enableConnectionLogging)
-            }
-            
-            Section("Trusted Devices") {
-                HStack {
-                    Text("Trusted devices")
-                    Spacer()
-                    Text("\(appState.trustedDevices.count)")
-                        .foregroundColor(.secondary)
-                }
-                
-                Button("Clear All Trusted Devices") {
-                    appState.trustedDevices.removeAll()
-                }
-                .foregroundColor(.red)
-                .disabled(appState.trustedDevices.isEmpty)
             }
             
             Section("Saved Credentials") {
@@ -559,7 +602,7 @@ struct SecuritySettingsView: View {
                 }
                 
                 Button("Clear History") {
-                    appState.connectionHistory.removeAll()
+                    appState.clearConnectionHistory()
                 }
                 .foregroundColor(.red)
                 .disabled(appState.connectionHistory.isEmpty)
@@ -820,11 +863,11 @@ struct AboutView: View {
                 .foregroundColor(.secondary)
             
             VStack(spacing: 8) {
-                Text("VPN & VNET Screen Sharing Made Simple")
+                Text("Fast Local Screen Sharing & Transfers")
                     .font(.headline)
                     .foregroundColor(.primary)
                 
-                Text("Built for internal corporate networks where screen sharing typically stinks. Discover, connect, and share with other Macs instantly.")
+                Text("Built for home studios, LANs, and VPN networks. Discover, stream, control, and transfer files with Macs and Linux machines on your network.")
                     .font(.body)
                     .multilineTextAlignment(.center)
                     .foregroundColor(.secondary)

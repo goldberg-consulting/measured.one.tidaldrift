@@ -1,7 +1,8 @@
 import SwiftUI
 
 struct AddDeviceSheet: View {
-    @ObservedObject var viewModel: DashboardViewModel
+    var viewModel: DashboardViewModel?
+    var onClose: (() -> Void)?
     @ObservedObject var discoveryService = NetworkDiscoveryService.shared
     @Environment(\.dismiss) var dismiss
     
@@ -12,6 +13,19 @@ struct AddDeviceSheet: View {
     @State private var validationError: String?
     @State private var validationSuccess: String?
     @State private var isScanningIP = false
+
+    init(viewModel: DashboardViewModel? = nil, onClose: (() -> Void)? = nil) {
+        self.viewModel = viewModel
+        self.onClose = onClose
+    }
+
+    private func closeSheet() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
     
     var body: some View {
         VStack(spacing: 20) {
@@ -192,7 +206,7 @@ struct AddDeviceSheet: View {
                     port: Int(LocalCastConfiguration.hostPort),
                     services: [.screenSharing, .localCast]
                 )
-                dismiss()
+                closeSheet()
             } label: {
                 HStack {
                     Image(systemName: "arrow.triangle.2.circlepath")
@@ -212,7 +226,7 @@ struct AddDeviceSheet: View {
     private var buttons: some View {
         HStack {
             Button("Cancel") {
-                dismiss()
+                closeSheet()
             }
             .buttonStyle(.bordered)
             
@@ -238,7 +252,11 @@ struct AddDeviceSheet: View {
         validationSuccess = nil
         
         Task {
-            await viewModel.scanSpecificIP(ipAddress)
+            if let viewModel {
+                await viewModel.scanSpecificIP(ipAddress)
+            } else {
+                await NetworkDiscoveryService.shared.scanIPForAllServices(ipAddress)
+            }
             
             await MainActor.run {
                 isScanningIP = false
@@ -261,7 +279,11 @@ struct AddDeviceSheet: View {
         guard let localIP = NetworkUtils.getLocalIPAddress() else { return }
         
         Task {
-            await viewModel.scanSubnet(baseIP: localIP)
+            if let viewModel {
+                await viewModel.scanSubnet(baseIP: localIP)
+            } else {
+                await NetworkDiscoveryService.shared.scanSubnet(baseIP: localIP)
+            }
         }
     }
     
@@ -270,8 +292,19 @@ struct AddDeviceSheet: View {
             validationError = "Invalid IP address format"
             return
         }
-        
-        viewModel.addManualDevice(name: deviceName, ipAddress: ipAddress)
+
+        let parsedPort = Int(port.trimmingCharacters(in: .whitespacesAndNewlines))
+        let resolvedPort = (parsedPort.map { (1...65535).contains($0) ? $0 : 5900 }) ?? 5900
+        if let viewModel, resolvedPort == 5900 {
+            viewModel.addManualDevice(name: deviceName, ipAddress: ipAddress)
+        } else {
+            NetworkDiscoveryService.shared.addManualDevice(
+                name: deviceName,
+                ipAddress: ipAddress,
+                port: resolvedPort
+            )
+            closeSheet()
+        }
     }
 }
 

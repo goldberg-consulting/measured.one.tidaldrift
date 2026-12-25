@@ -1,0 +1,60 @@
+name: TidalDriftMobile
+settings:
+  base:
+    CURRENT_PROJECT_VERSION: 6
+    CODE_SIGN_ENTITLEMENTS: Sharing.entitlements
+targets:
+  TidalDriftMobile:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: com.goldbergconsulting.tidaldrift.mobile
+        DEVELOPMENT_TEAM: 97UY84BV45
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: TidalDriftBroadcast
+        embed: true
+    sources:
+      - path: Sharing
+      - path: ../TidalDrift/LocalCast/Transport/MobileMirror.swift
+      - path: Sources
+      - path: Assets.xcassets
+      - path: ../TidalDrift/LocalCast/Core/NetworkTuning.swift
+      - path: ../TidalDrift/LocalCast/Core/VideoColorProfile.swift
+      - path: ../TidalDrift/LocalCast/Security/LocalCastAccess.swift
+      - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
+      - path: ../TidalDrift/LocalCast/Transport/PacketProtocol.swift
+      - path: ../TidalDrift/LocalCast/Transport/MediaSendScheduler.swift
+      - path: ../TidalDrift/LocalCast/Transport/UDPTransport.swift
+      - path: ../TidalDrift/LocalCast/Client/VideoAccessUnit.swift
+      - path: ../TidalDrift/LocalCast/Client/MediaReorderBuffer.swift
+      - path: ../TidalDrift/LocalCast/Client/VideoDecoder.swift
+  TidalDriftBroadcast:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        INFOPLIST_FILE: Broadcast/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.goldbergconsulting.tidaldrift.mobile.broadcast
+        DEVELOPMENT_TEAM: 97UY84BV45
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+    sources:
+      - path: Broadcast/SampleHandler.swift
+      - path: Sharing
+      - path: Sources/MobileLAN.swift
+      - path: Sources/Pairing.swift
+      - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
+      - path: ../TidalDrift/LocalCast/Transport/MobileMirror.swift

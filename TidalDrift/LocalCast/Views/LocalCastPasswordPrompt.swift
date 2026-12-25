@@ -7,6 +7,7 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
     private let alert = NSAlert()
     private let password = NSSecureTextField()
     private let confirmation = NSSecureTextField()
+    private let validationHint = NSTextField(labelWithString: "")
     private var creating = false
     private var valid: Bool {
         !password.stringValue.isEmpty && (!creating ||
@@ -20,8 +21,8 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
         alert.informativeText = message
         alert.addButton(withTitle: action).isEnabled = false
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        password.placeholderString = "Metal Streaming host password"
-        password.setAccessibilityLabel("Metal Streaming host password")
+        password.placeholderString = "LocalCast host password"
+        password.setAccessibilityLabel("LocalCast host password")
         password.delegate = self
         let stack = NSStackView(views: [password])
         stack.orientation = .vertical
@@ -39,6 +40,10 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
             confirmation.delegate = self
             stack.addArrangedSubview(confirmation)
             confirmation.widthAnchor.constraint(equalTo: password.widthAnchor).isActive = true
+            validationHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            validationHint.textColor = .secondaryLabelColor
+            updateValidationHint()
+            stack.addArrangedSubview(validationHint)
         }
         stack.frame.size = stack.fittingSize
         alert.accessoryView = stack
@@ -59,12 +64,34 @@ private final class LocalCastPasswordPrompt: NSObject, NSTextFieldDelegate {
 
     func controlTextDidChange(_ notification: Notification) {
         alert.buttons.first?.isEnabled = valid
+        if creating { updateValidationHint() }
+    }
+
+    private func updateValidationHint() {
+        let count = password.stringValue.count
+        if count == 0 {
+            validationHint.stringValue = "At least 12 characters required"
+            validationHint.textColor = .secondaryLabelColor
+        } else if count < 12 {
+            let remaining = 12 - count
+            validationHint.stringValue = "\(remaining) more character\(remaining == 1 ? "" : "s") needed"
+            validationHint.textColor = .systemOrange
+        } else if confirmation.stringValue.isEmpty {
+            validationHint.stringValue = "Re-enter password to confirm"
+            validationHint.textColor = .secondaryLabelColor
+        } else if password.stringValue != confirmation.stringValue {
+            validationHint.stringValue = "Passwords don’t match"
+            validationHint.textColor = .systemRed
+        } else {
+            validationHint.stringValue = "Password ready"
+            validationHint.textColor = .systemGreen
+        }
     }
 
     static func newHostPassword(action: String, restarting: Bool) throws -> String {
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(
-            title: restarting ? "Change Metal Streaming host password" : "Set Metal Streaming host password",
+            title: restarting ? "Change LocalCast host password" : "Set LocalCast host password",
             message: "Use at least 12 characters. Enter this same password on your iPhone, iPad or viewing Mac. It’s saved in this Mac’s Keychain." +
                 (restarting ? " Saving restarts hosting and disconnects current viewers." : ""),
             action: action
@@ -86,7 +113,7 @@ final class LocalCastViewerAuthentication {
 
     func initialPassword() async throws -> String? {
         if device.localCastAuthRequired == false {
-            throw LocalCastError.connectionFailed("This Mac offers unencrypted viewing. Set a Metal Streaming password on the host first.")
+            throw LocalCastError.connectionFailed("This Mac offers unencrypted viewing. Set a LocalCast password on the host first.")
         }
 
         guard KeychainService.shared.canRememberMetalPassword else { return try prompt(retrying: false) }
@@ -110,8 +137,8 @@ final class LocalCastViewerAuthentication {
     private func prompt(retrying: Bool) throws -> String {
         let canRemember = KeychainService.shared.canRememberMetalPassword
         var message = retrying
-            ? "The password didn’t work. Check the Metal Streaming password on the host and try again."
-            : "Enter the password set in Metal Streaming settings on the host Mac."
+            ? "The password didn’t work. Check the LocalCast password on the host and try again."
+            : "Enter the LocalCast password set on the host Mac."
         if !canRemember { message += " Touch ID storage is unavailable in this build. Connect for this session only." }
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(

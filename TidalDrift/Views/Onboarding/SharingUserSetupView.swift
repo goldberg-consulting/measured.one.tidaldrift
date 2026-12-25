@@ -191,20 +191,6 @@ struct SharingUserSetupView: View {
             .offset(y: showSuccessAnimation ? 0 : 30)
             
             Spacer()
-            
-            // Continue button
-            Button {
-                viewModel.nextStep()
-            } label: {
-                HStack {
-                    Text("Continue Setup")
-                    Image(systemName: "arrow.right")
-                }
-                .frame(maxWidth: 200)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .opacity(showSuccessAnimation ? 1 : 0)
         }
         .onAppear {
             withAnimation(.spring(response: 0.6, dampingFraction: 0.7)) {
@@ -639,19 +625,6 @@ struct SharingUserSetupView: View {
             .offset(y: showSuccessAnimation ? 0 : 30)
             
             Spacer()
-            
-            Button {
-                viewModel.nextStep()
-            } label: {
-                HStack {
-                    Text("Continue Setup")
-                    Image(systemName: "arrow.right")
-                }
-                .frame(maxWidth: 200)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .opacity(showSuccessAnimation ? 1 : 0)
         }
         .onAppear {
             withAnimation(.spring(response: 0.6, dampingFraction: 0.7)) {
@@ -660,36 +633,26 @@ struct SharingUserSetupView: View {
         }
     }
     
+    // Action button only — Back and Continue live in OnboardingContainerView so
+    // the user never sees two stacked navigation bars.
     private var navigationButtons: some View {
         HStack {
-            Button("Back") {
-                viewModel.previousStep()
-            }
-            .buttonStyle(.bordered)
-            
             Spacer()
-            
+
             if wantsNewUser {
-                if case .success = creationResult {
-                    Button("Continue") {
-                        viewModel.nextStep()
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    Button {
-                        createSharingUser()
-                    } label: {
-                        HStack {
-                            if isCreatingUser {
-                                ProgressView()
-                                    .scaleEffect(0.7)
-                            }
-                            Text("Create Account")
+                Button {
+                    createSharingUser()
+                } label: {
+                    HStack {
+                        if isCreatingUser {
+                            ProgressView()
+                                .scaleEffect(0.7)
                         }
+                        Text("Create Account")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!passwordsMatch || !isValidUsername || password.count < 8 || isCreatingUser)
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(!passwordsMatch || !isValidUsername || password.count < 8 || isCreatingUser)
             } else {
                 Button {
                     selectExistingUser()

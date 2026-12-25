@@ -1,0 +1,582 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		037547F6422A9294ED93719C /* VideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8376EB9D1B26F355A328F3B7 /* VideoDecoder.swift */; };
+		145B4A9FBBFFD61827103BEA /* MediaSendScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */; };
+		1DAFA480E8C3F365D714F6F6 /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
+		1E4762477C7F56FBD60B54C4 /* TidalDrift.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B10316907417672EF6C39C1 /* TidalDrift.swift */; };
+		1EC95A69DFD781B37F1932C2 /* MobileLAN.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC1E796713E48EEB4045F38 /* MobileLAN.swift */; };
+		2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */; };
+		215E1577E4C290AD8955EFB5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2941121A2C72A9C42CF5F490 /* Assets.xcassets */; };
+		42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */; };
+		4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */; };
+		5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87953152BBA0784829294A08 /* LocalCastAccess.swift */; };
+		5CD36745749451EA456667A3 /* NetworkTuning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B503301C210A2D643E4809C /* NetworkTuning.swift */; };
+		5D6B74B6B216D182B1CBFBA1 /* BroadcastTicket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B625521525B811D6A80ADB75 /* BroadcastTicket.swift */; };
+		610D15BBFA51C23FA8CE0F56 /* UDPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A006CD29060EAED96A5FD46F /* UDPTransport.swift */; };
+		678A9F93F6E9F35C6B152190 /* BroadcastTicket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B625521525B811D6A80ADB75 /* BroadcastTicket.swift */; };
+		6B90C18F5FE772D125017C2D /* MobileMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */; };
+		7984682877BD313AFE8561FC /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE6CDC7412F17E28BE92B58 /* Discovery.swift */; };
+		7B9A4B0B9272B7D57E9C990F /* SessionCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04709CAAB145ECF137C242E9 /* SessionCrypto.swift */; };
+		7D9BDAD91682D898844913D3 /* SessionCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04709CAAB145ECF137C242E9 /* SessionCrypto.swift */; };
+		83EFE2A68AE2A487FE152922 /* ShareScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */; };
+		86036CBDF98CB254A6393845 /* MobileLAN.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC1E796713E48EEB4045F38 /* MobileLAN.swift */; };
+		894DFD68690CD961A18AC99C /* Screen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F6347CF2352DD7C6366F125 /* Screen.swift */; };
+		89CB99AAF814DDE982877C7B /* VideoAccessUnit.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B4152D6E09228181485943 /* VideoAccessUnit.swift */; };
+		946909FA58B6D9A8B6EEBC3E /* MacKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = E701835151641E61F0631320 /* MacKey.swift */; };
+		948B8A52520FD7B2BED1D0E1 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
+		A4965614D8F3E92089E67AAF /* PacketProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334052F84302D9574E058CFC /* PacketProtocol.swift */; };
+		B6D832AFCD283BD3C46DD94F /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
+		BA10E8FFA2E04F8338FFAE54 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
+		C711F7CA3763029D51BD0EA6 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */; };
+		C96EB7F08B8E9C6FC92A9ADC /* Stream.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCDDB520AA4CBCA4687D85EC /* Stream.swift */; };
+		D6A4113D0CEDFAB9DA7F789B /* TidalDriftBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		E6080F8C184E95B2B6FA7121 /* MobileMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		CECC81D487E7F5A0BC9F19E5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = E8BFE7F5B379E7F4FA2E0BE2 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 000E1128530EF254F52ED474;
+			remoteInfo = TidalDriftBroadcast;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		598DEDE5B19359AD8C20BAC5 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				D6A4113D0CEDFAB9DA7F789B /* TidalDriftBroadcast.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		04709CAAB145ECF137C242E9 /* SessionCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCrypto.swift; sourceTree = "<group>"; };
+		083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteKeyboard.swift; sourceTree = "<group>"; };
+		151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = TidalDriftBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MirrorSender.swift; sourceTree = "<group>"; };
+		2941121A2C72A9C42CF5F490 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		334052F84302D9574E058CFC /* PacketProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketProtocol.swift; sourceTree = "<group>"; };
+		4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareScreen.swift; sourceTree = "<group>"; };
+		4F6347CF2352DD7C6366F125 /* Screen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screen.swift; sourceTree = "<group>"; };
+		52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
+		56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoColorProfile.swift; sourceTree = "<group>"; };
+		695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaReorderBuffer.swift; sourceTree = "<group>"; };
+		6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSendScheduler.swift; sourceTree = "<group>"; };
+		7B10316907417672EF6C39C1 /* TidalDrift.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TidalDrift.swift; sourceTree = "<group>"; };
+		7B503301C210A2D643E4809C /* NetworkTuning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkTuning.swift; sourceTree = "<group>"; };
+		8376EB9D1B26F355A328F3B7 /* VideoDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoDecoder.swift; sourceTree = "<group>"; };
+		87953152BBA0784829294A08 /* LocalCastAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalCastAccess.swift; sourceTree = "<group>"; };
+		A006CD29060EAED96A5FD46F /* UDPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UDPTransport.swift; sourceTree = "<group>"; };
+		AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMirror.swift; sourceTree = "<group>"; };
+		B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TidalDriftMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B625521525B811D6A80ADB75 /* BroadcastTicket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastTicket.swift; sourceTree = "<group>"; };
+		BCDDB520AA4CBCA4687D85EC /* Stream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stream.swift; sourceTree = "<group>"; };
+		DBC1E796713E48EEB4045F38 /* MobileLAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLAN.swift; sourceTree = "<group>"; };
+		E327DC5D80351824B2594337 /* Pairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pairing.swift; sourceTree = "<group>"; };
+		E3B4152D6E09228181485943 /* VideoAccessUnit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoAccessUnit.swift; sourceTree = "<group>"; };
+		E701835151641E61F0631320 /* MacKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacKey.swift; sourceTree = "<group>"; };
+		FEE6CDC7412F17E28BE92B58 /* Discovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Discovery.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		125B7BCABD708AF9C2017729 = {
+			isa = PBXGroup;
+			children = (
+				2941121A2C72A9C42CF5F490 /* Assets.xcassets */,
+				80742A6AC48AD5184FF1BB79 /* Broadcast */,
+				B3F6BC5A2F708C3260FCAE0F /* Client */,
+				DC30DE3797E2666550AD6B8C /* Core */,
+				D2628609732E44E3D2488233 /* Security */,
+				5718F82C9E40A2A996B31F48 /* Sharing */,
+				E97C0D87CACEDB194C0E611C /* Sources */,
+				44DA7BD899A4E3EEEA3D3694 /* Transport */,
+				365939E2FF4F5716C0C7068C /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		365939E2FF4F5716C0C7068C /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */,
+				B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		44DA7BD899A4E3EEEA3D3694 /* Transport */ = {
+			isa = PBXGroup;
+			children = (
+				6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */,
+				AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */,
+				334052F84302D9574E058CFC /* PacketProtocol.swift */,
+				A006CD29060EAED96A5FD46F /* UDPTransport.swift */,
+			);
+			name = Transport;
+			path = ../TidalDrift/LocalCast/Transport;
+			sourceTree = "<group>";
+		};
+		5718F82C9E40A2A996B31F48 /* Sharing */ = {
+			isa = PBXGroup;
+			children = (
+				B625521525B811D6A80ADB75 /* BroadcastTicket.swift */,
+				22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */,
+			);
+			path = Sharing;
+			sourceTree = "<group>";
+		};
+		80742A6AC48AD5184FF1BB79 /* Broadcast */ = {
+			isa = PBXGroup;
+			children = (
+				52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */,
+			);
+			path = Broadcast;
+			sourceTree = "<group>";
+		};
+		B3F6BC5A2F708C3260FCAE0F /* Client */ = {
+			isa = PBXGroup;
+			children = (
+				695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */,
+				E3B4152D6E09228181485943 /* VideoAccessUnit.swift */,
+				8376EB9D1B26F355A328F3B7 /* VideoDecoder.swift */,
+			);
+			name = Client;
+			path = ../TidalDrift/LocalCast/Client;
+			sourceTree = "<group>";
+		};
+		D2628609732E44E3D2488233 /* Security */ = {
+			isa = PBXGroup;
+			children = (
+				87953152BBA0784829294A08 /* LocalCastAccess.swift */,
+				04709CAAB145ECF137C242E9 /* SessionCrypto.swift */,
+			);
+			name = Security;
+			path = ../TidalDrift/LocalCast/Security;
+			sourceTree = "<group>";
+		};
+		DC30DE3797E2666550AD6B8C /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				7B503301C210A2D643E4809C /* NetworkTuning.swift */,
+				56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */,
+			);
+			name = Core;
+			path = ../TidalDrift/LocalCast/Core;
+			sourceTree = "<group>";
+		};
+		E97C0D87CACEDB194C0E611C /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				FEE6CDC7412F17E28BE92B58 /* Discovery.swift */,
+				E701835151641E61F0631320 /* MacKey.swift */,
+				DBC1E796713E48EEB4045F38 /* MobileLAN.swift */,
+				E327DC5D80351824B2594337 /* Pairing.swift */,
+				083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */,
+				4F6347CF2352DD7C6366F125 /* Screen.swift */,
+				4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */,
+				BCDDB520AA4CBCA4687D85EC /* Stream.swift */,
+				7B10316907417672EF6C39C1 /* TidalDrift.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		000E1128530EF254F52ED474 /* TidalDriftBroadcast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6D42E7BF3C159AF33B36EFED /* Build configuration list for PBXNativeTarget "TidalDriftBroadcast" */;
+			buildPhases = (
+				B2B2030DF40C2D0C1AFF55EE /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TidalDriftBroadcast;
+			packageProductDependencies = (
+			);
+			productName = TidalDriftBroadcast;
+			productReference = 151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		3CD633543D2D2D6E487CB558 /* TidalDriftMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2C15D8FAB5C0BD6F628AB373 /* Build configuration list for PBXNativeTarget "TidalDriftMobile" */;
+			buildPhases = (
+				86F64B2BD29BB43B6D813CB4 /* Sources */,
+				EE06930F4E377990A0596DC1 /* Resources */,
+				598DEDE5B19359AD8C20BAC5 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CF7DA41F491EEA60A3762A04 /* PBXTargetDependency */,
+			);
+			name = TidalDriftMobile;
+			packageProductDependencies = (
+			);
+			productName = TidalDriftMobile;
+			productReference = B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		E8BFE7F5B379E7F4FA2E0BE2 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					000E1128530EF254F52ED474 = {
+						DevelopmentTeam = 97UY84BV45;
+						ProvisioningStyle = Automatic;
+					};
+					3CD633543D2D2D6E487CB558 = {
+						DevelopmentTeam = 97UY84BV45;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 3A8EE4DE49DF2E3849953DDF /* Build configuration list for PBXProject "TidalDriftMobile" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 125B7BCABD708AF9C2017729;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 365939E2FF4F5716C0C7068C /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				000E1128530EF254F52ED474 /* TidalDriftBroadcast */,
+				3CD633543D2D2D6E487CB558 /* TidalDriftMobile */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		EE06930F4E377990A0596DC1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				215E1577E4C290AD8955EFB5 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		86F64B2BD29BB43B6D813CB4 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5D6B74B6B216D182B1CBFBA1 /* BroadcastTicket.swift in Sources */,
+				7984682877BD313AFE8561FC /* Discovery.swift in Sources */,
+				5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */,
+				946909FA58B6D9A8B6EEBC3E /* MacKey.swift in Sources */,
+				2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */,
+				145B4A9FBBFFD61827103BEA /* MediaSendScheduler.swift in Sources */,
+				BA10E8FFA2E04F8338FFAE54 /* MirrorSender.swift in Sources */,
+				86036CBDF98CB254A6393845 /* MobileLAN.swift in Sources */,
+				6B90C18F5FE772D125017C2D /* MobileMirror.swift in Sources */,
+				5CD36745749451EA456667A3 /* NetworkTuning.swift in Sources */,
+				A4965614D8F3E92089E67AAF /* PacketProtocol.swift in Sources */,
+				1DAFA480E8C3F365D714F6F6 /* Pairing.swift in Sources */,
+				42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */,
+				894DFD68690CD961A18AC99C /* Screen.swift in Sources */,
+				7B9A4B0B9272B7D57E9C990F /* SessionCrypto.swift in Sources */,
+				83EFE2A68AE2A487FE152922 /* ShareScreen.swift in Sources */,
+				C96EB7F08B8E9C6FC92A9ADC /* Stream.swift in Sources */,
+				1E4762477C7F56FBD60B54C4 /* TidalDrift.swift in Sources */,
+				610D15BBFA51C23FA8CE0F56 /* UDPTransport.swift in Sources */,
+				89CB99AAF814DDE982877C7B /* VideoAccessUnit.swift in Sources */,
+				4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */,
+				037547F6422A9294ED93719C /* VideoDecoder.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B2B2030DF40C2D0C1AFF55EE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				678A9F93F6E9F35C6B152190 /* BroadcastTicket.swift in Sources */,
+				948B8A52520FD7B2BED1D0E1 /* MirrorSender.swift in Sources */,
+				1EC95A69DFD781B37F1932C2 /* MobileLAN.swift in Sources */,
+				E6080F8C184E95B2B6FA7121 /* MobileMirror.swift in Sources */,
+				B6D832AFCD283BD3C46DD94F /* Pairing.swift in Sources */,
+				C711F7CA3763029D51BD0EA6 /* SampleHandler.swift in Sources */,
+				7D9BDAD91682D898844913D3 /* SessionCrypto.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		CF7DA41F491EEA60A3762A04 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 000E1128530EF254F52ED474 /* TidalDriftBroadcast */;
+			targetProxy = CECC81D487E7F5A0BC9F19E5 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		156FF75BE0AA9BD8A3B9D205 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 97UY84BV45;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.goldbergconsulting.tidaldrift.mobile;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		292D132A7CABA8D2045D9027 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_ENTITLEMENTS = Sharing.entitlements;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 6;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		98582FE64EB4E1D4A8954D12 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_ENTITLEMENTS = Sharing.entitlements;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 6;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		AB7702B178703CAC1BD98E4F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 97UY84BV45;
+				INFOPLIST_FILE = Broadcast/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.goldbergconsulting.tidaldrift.mobile.broadcast;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F1F31E23346EB9217B13BF67 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 97UY84BV45;
+				INFOPLIST_FILE = Broadcast/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.goldbergconsulting.tidaldrift.mobile.broadcast;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		FE9503304C9DBBE7CFBE6B3D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 97UY84BV45;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.goldbergconsulting.tidaldrift.mobile;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2C15D8FAB5C0BD6F628AB373 /* Build configuration list for PBXNativeTarget "TidalDriftMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				156FF75BE0AA9BD8A3B9D205 /* Debug */,
+				FE9503304C9DBBE7CFBE6B3D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3A8EE4DE49DF2E3849953DDF /* Build configuration list for PBXProject "TidalDriftMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				292D132A7CABA8D2045D9027 /* Debug */,
+				98582FE64EB4E1D4A8954D12 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6D42E7BF3C159AF33B36EFED /* Build configuration list for PBXNativeTarget "TidalDriftBroadcast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F1F31E23346EB9217B13BF67 /* Debug */,
+				AB7702B178703CAC1BD98E4F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = E8BFE7F5B379E7F4FA2E0BE2 /* Project object */;
+}

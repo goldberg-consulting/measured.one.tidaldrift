@@ -55,14 +55,19 @@ struct OnboardingContainerView: View {
     }
     
     private var progressIndicator: some View {
-        HStack(spacing: 12) {
-            ForEach(OnboardingStep.allCases, id: \.self) { step in
-                Circle()
-                    .fill(step == viewModel.currentStep ? Color.accentColor : Color.secondary.opacity(0.3))
-                    .frame(width: 10, height: 10)
-                    .scaleEffect(step == viewModel.currentStep ? 1.2 : 1.0)
-                    .animation(.spring(response: 0.3), value: viewModel.currentStep)
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                ForEach(OnboardingStep.allCases, id: \.self) { step in
+                    Circle()
+                        .fill(step == viewModel.currentStep ? Color.accentColor : Color.secondary.opacity(0.3))
+                        .frame(width: 8, height: 8)
+                        .scaleEffect(step == viewModel.currentStep ? 1.25 : 1.0)
+                        .animation(.spring(response: 0.3), value: viewModel.currentStep)
+                }
             }
+            Text("Step \(viewModel.currentStepIndex) of \(viewModel.totalSteps) · \(viewModel.currentStep.title)")
+                .font(.caption)
+                .foregroundColor(.secondary)
         }
     }
     
@@ -71,6 +76,8 @@ struct OnboardingContainerView: View {
         switch viewModel.currentStep {
         case .welcome:
             WelcomeStepView()
+        case .localCastSetup:
+            LocalCastSetupView(viewModel: viewModel)
         case .screenSharing:
             ScreenSharingSetupView(viewModel: viewModel)
         case .sharingUser:
@@ -129,12 +136,26 @@ struct OnboardingContainerView: View {
 
 enum OnboardingStep: Int, CaseIterable {
     case welcome
+    case localCastSetup
     case screenSharing
-    case sharingUser  // New: Create dedicated sharing account
+    case sharingUser
     case fileSharing
-    case sshSetup     // New: Remote Login / SSH
+    case sshSetup
     case firewall
     case completion
+
+    var title: String {
+        switch self {
+        case .welcome: return "Welcome"
+        case .localCastSetup: return "LocalCast & Permissions"
+        case .screenSharing: return "Screen Sharing"
+        case .sharingUser: return "Sharing Account"
+        case .fileSharing: return "File Sharing"
+        case .sshSetup: return "Remote Login (SSH)"
+        case .firewall: return "Firewall"
+        case .completion: return "Ready"
+        }
+    }
 }
 
 struct OnboardingContainerView_Previews: PreviewProvider {

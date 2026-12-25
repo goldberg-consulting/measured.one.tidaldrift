@@ -85,18 +85,22 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         mtkView.colorPixelFormat = .bgr10a2Unorm
         mtkView.framebufferOnly = true
         
+        var openPanel: (() -> Void)?
         // Wrap in hosting view with overlay
         let contentView = LocalCastContentView(
             mtkView: mtkView,
             session: session,
             tuning: LocalCastService.shared.streamingTuning,
-            overlayFrames: overlayFrameStore
+            overlayFrames: overlayFrameStore,
+            onOpenAppControl: { openPanel?() }
         )
         let hostingView = LocalCastDropView(rootView: contentView)
         hostingView.registerForDraggedTypes([.fileURL, .string, .rtf, .html, .png, .tiff])
         window.contentView = hostingView
         
         super.init(window: window)
+
+        openPanel = { [weak self] in self?.showAppControlPanel() }
 
         hostingView.acceptsDrop = { [weak self] sender in
             guard let self, self.capturesRemoteInput,
@@ -584,7 +588,9 @@ struct LocalCastContentView: View {
     @ObservedObject var session: ClientSession
     @ObservedObject var tuning: StreamingTuning
     @ObservedObject var overlayFrames: ViewerOverlayFrames
+    var onOpenAppControl: () -> Void = {}
     @State private var showControlsPanel = false
+    @State private var isHoveringHandle = false
     @State private var openingScreenSharing = false
     @State private var screenSharingError: String?
     @State private var controlsTab: LocalCastControlsPanel.Tab = .quality
@@ -605,9 +611,8 @@ struct LocalCastContentView: View {
                     .reportOverlayFrame()
             }
             
-            // Top edge: the chevron opens the tabbed Stream Controls popup
-            // directly. No intermediate toolbar/submenu step; everything
-            // (quality, apps, stats) lives in one tabbed panel.
+            // Top edge: the pill opens the tabbed Stream Controls popup
+            // directly. Hover reveals the "Controls" label so it is easy to discover.
             VStack(spacing: 0) {
                 Button {
                     if !session.authenticated {
@@ -622,14 +627,23 @@ struct LocalCastContentView: View {
                     HStack(spacing: 4) {
                         Image(systemName: showControlsPanel ? "chevron.up" : "chevron.down")
                             .font(.system(size: 10, weight: .bold))
+                        if isHoveringHandle || showControlsPanel {
+                            Text(showControlsPanel ? "Hide" : "Controls")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
                     }
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 48, height: 20)
-                    .background(.white.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, isHoveringHandle || showControlsPanel ? 10 : 0)
+                    .frame(minWidth: 48, minHeight: 20)
+                    .background(.black.opacity(isHoveringHandle || showControlsPanel ? 0.55 : 0.28), in: Capsule())
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.15)) { isHoveringHandle = hovering }
+                }
                 .reportOverlayFrame()
+                .padding(.top, 4)
                 .padding(.bottom, 4)
                 .help("Stream controls (quality, apps, info)")
                 
@@ -637,14 +651,16 @@ struct LocalCastContentView: View {
             }
 
             // Unified, tabbed controls panel (Quality / Apps / Info).
-            // Live stats moved out of the floating top-right readout and into
-            // the panel's Info tab; the video surface stays chrome-free.
             if showControlsPanel {
                 LocalCastControlsPanel(
                     session: session,
                     tuning: tuning,
                     selectedTab: $controlsTab,
-                    isPresented: $showControlsPanel
+                    isPresented: $showControlsPanel,
+                    onPopOutAppControl: {
+                        showControlsPanel = false
+                        onOpenAppControl()
+                    }
                 )
             }
 
@@ -727,6 +743,35 @@ struct LocalCastContentView: View {
             .buttonStyle(.plain)
             .disabled(!session.canControl)
 
+            if session.isolatedAppPID != nil {
+                Rectangle()
+                    .fill(.white.opacity(0.3))
+                    .frame(width: 1, height: 12)
+
+                Button {
+                    session.requestRestoreApps()
+                } label: {
+                    Label("Restore All", systemImage: "lock.open.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+                .help("Restore all hidden apps on the host Mac")
+            }
+
+            if (session.stats?.droppedPerSec ?? 0) > 0 {
+                Button {
+                    controlsTab = .info
+                    withAnimation(.easeInOut(duration: 0.2)) { showControlsPanel = true }
+                } label: {
+                    Circle()
+                        .fill(.orange)
+                        .frame(width: 7, height: 7)
+                }
+                .buttonStyle(.plain)
+                .help("Packet loss detected — click to view Stream Controls → Info")
+            }
+
             if overlayFrames.fullScreen {
                 Button {
                     guard let window = mtkView.window, window.styleMask.contains(.fullScreen) else { return }
@@ -768,6 +813,7 @@ struct LocalCastControlsPanel: View {
     @ObservedObject var tuning: StreamingTuning
     @Binding var selectedTab: Tab
     @Binding var isPresented: Bool
+    var onPopOutAppControl: (() -> Void)?
     @State private var expandedAppID: Int32?
 
     var body: some View {
@@ -777,6 +823,15 @@ struct LocalCastControlsPanel: View {
                     .font(.headline)
                 Spacer()
                 if selectedTab == .apps {
+                    if let onPopOutAppControl {
+                        Button {
+                            onPopOutAppControl()
+                        } label: {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Pop out floating App Control panel")
+                    }
                     Button {
                         session.requestAppList()
                     } label: {
@@ -784,6 +839,7 @@ struct LocalCastControlsPanel: View {
                     }
                     .buttonStyle(.borderless)
                     .disabled(session.isLoadingApps)
+                    .help("Refresh remote app list")
                 }
                 Button {
                     withAnimation { isPresented = false }
@@ -872,6 +928,26 @@ struct LocalCastControlsPanel: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: 2) {
+                    if let isolatedPID = session.isolatedAppPID {
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.orange)
+                            Text("Isolated: \(session.remoteApps.first(where: { $0.processID == isolatedPID })?.name ?? "App")")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Restore All") {
+                                session.requestRestoreApps()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(.orange)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.1))
+                    }
+
                     Button {
                         session.requestStreamFullDisplay()
                         isPresented = false
@@ -900,6 +976,7 @@ struct LocalCastControlsPanel: View {
                         RemoteAppRowView(
                             app: app,
                             isExpanded: expandedAppID == app.processID,
+                            isIsolated: session.isolatedAppPID == app.processID,
                             onTap: {
                                 withAnimation {
                                     expandedAppID = (expandedAppID == app.processID) ? nil : app.processID
@@ -907,6 +984,13 @@ struct LocalCastControlsPanel: View {
                             },
                             onFocusApp: {
                                 session.requestFocusApp(processID: app.processID, appName: app.name)
+                            },
+                            onToggleIsolate: {
+                                if session.isolatedAppPID == app.processID {
+                                    session.requestRestoreApps()
+                                } else {
+                                    session.requestIsolateApp(processID: app.processID, appName: app.name)
+                                }
                             },
                             onStreamApp: {
                                 session.requestStreamApp(processID: app.processID, appName: app.name)
@@ -928,8 +1012,10 @@ struct LocalCastControlsPanel: View {
 struct RemoteAppRowView: View {
     let app: RemoteAppInfo
     let isExpanded: Bool
+    var isIsolated: Bool = false
     let onTap: () -> Void
     let onFocusApp: (() -> Void)?
+    var onToggleIsolate: (() -> Void)?
     let onStreamApp: () -> Void
     let onStreamWindow: (RemoteWindowInfo) -> Void
     
@@ -963,6 +1049,18 @@ struct RemoteAppRowView: View {
                         }
                         .buttonStyle(.borderless)
                         .help("Bring to front on remote Mac")
+                    }
+
+                    // Isolate / Restore button
+                    if let onToggleIsolate {
+                        Button {
+                            onToggleIsolate()
+                        } label: {
+                            Image(systemName: isIsolated ? "lock.open.fill" : "lock.fill")
+                                .foregroundStyle(isIsolated ? .orange : .secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(isIsolated ? "Restore all hidden apps" : "Isolate app (hide other apps on host)")
                     }
                     
                     // Stream whole app button

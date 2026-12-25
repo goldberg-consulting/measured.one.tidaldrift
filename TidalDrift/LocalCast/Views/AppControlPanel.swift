@@ -65,7 +65,6 @@ struct AppControlPanelView: View {
     let deviceName: String
     let showViewer: () -> Void
     @State private var expandedAppID: Int32?
-    @State private var isolatedAppPID: Int32?
     
     var body: some View {
         VStack(spacing: 0) {
@@ -132,12 +131,12 @@ struct AppControlPanelView: View {
                 .help("Refresh app list")
             }
             
-            if isolatedAppPID != nil {
+            if let isolatedPID = session.isolatedAppPID {
                 HStack(spacing: 6) {
                     Image(systemName: "lock.fill")
                         .foregroundStyle(.orange)
                     
-                    if let app = session.remoteApps.first(where: { $0.processID == isolatedAppPID }) {
+                    if let app = session.remoteApps.first(where: { $0.processID == isolatedPID }) {
                         Text("Isolated: \(app.name)")
                             .font(.caption)
                             .fontWeight(.medium)
@@ -151,7 +150,6 @@ struct AppControlPanelView: View {
                     
                     Button {
                         session.requestRestoreApps()
-                        isolatedAppPID = nil
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "lock.open.fill")
@@ -175,30 +173,27 @@ struct AppControlPanelView: View {
         .padding()
     }
     
-    /// One-line status so you can see at a glance if port 5904 is blocked.
+    /// Plain-language status for the LocalCast control channel.
     private var port5904StatusLine: some View {
-        HStack(spacing: 4) {
-            Text("Port \(LocalCastConfiguration.hostPort):")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+        HStack(spacing: 5) {
             if session.isLoadingApps {
-                Text("checking…")
+                Text("Checking remote apps…")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else if session.appListLoadFailed {
-                Text("not reachable")
+                Label("Control channel unreachable", systemImage: "exclamationmark.circle.fill")
                     .font(.caption2)
                     .foregroundStyle(.red)
             } else if session.appListAuthRequiredHint {
-                Text("auth required")
+                Label("Host password required", systemImage: "lock.fill")
                     .font(.caption2)
                     .foregroundStyle(.orange)
             } else if session.appListResponseReceived {
-                Text("reachable")
+                Label("Connected", systemImage: "checkmark.circle.fill")
                     .font(.caption2)
                     .foregroundStyle(.green)
             } else {
-                Text("—")
+                Text("Waiting for host…")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -291,6 +286,29 @@ struct AppControlPanelView: View {
     private var appList: some View {
         ScrollView {
             LazyVStack(spacing: 1) {
+                Button {
+                    session.requestStreamFullDisplay()
+                } label: {
+                    HStack {
+                        Image(systemName: "display")
+                            .frame(width: 24, height: 24)
+                            .foregroundStyle(.blue)
+                        Text("Full Display")
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Image(systemName: "play.circle")
+                            .foregroundStyle(.green)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.blue.opacity(0.08))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Divider()
+                    .padding(.vertical, 4)
+
                 ForEach(session.remoteApps, id: \.processID) { app in
                     appRow(app)
                 }
@@ -335,20 +353,19 @@ struct AppControlPanelView: View {
                 .help("Bring to front on remote Mac")
                 
                 // Isolate the app on the shared desktop.
+                let isIsolated = session.isolatedAppPID == app.processID
                 Button {
-                    if isolatedAppPID == app.processID {
+                    if isIsolated {
                         session.requestRestoreApps()
-                        isolatedAppPID = nil
                     } else {
                         session.requestIsolateApp(processID: app.processID, appName: app.name)
-                        isolatedAppPID = app.processID
                     }
                 } label: {
-                    Image(systemName: isolatedAppPID == app.processID ? "lock.open.fill" : "lock.fill")
-                        .foregroundStyle(isolatedAppPID == app.processID ? .orange : .secondary)
+                    Image(systemName: isIsolated ? "lock.open.fill" : "lock.fill")
+                        .foregroundStyle(isIsolated ? .orange : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .help(isolatedAppPID == app.processID ? "Restore all hidden apps" : "Hide the other apps on the host")
+                .help(isIsolated ? "Restore all hidden apps" : "Hide the other apps on the host")
                 
                 // Stream button (switches LocalCast capture)
                 Button {

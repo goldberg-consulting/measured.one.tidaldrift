@@ -2,15 +2,16 @@ import SwiftUI
 
 struct CompletionStepView: View {
     @ObservedObject var viewModel: OnboardingViewModel
+    @ObservedObject private var trust = TrustedNetworks.shared
     @State private var isAnimating = false
     
     var body: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 20) {
             successIcon
             
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 Text("You're Ready!")
-                    .font(.system(size: 36, weight: .bold, design: .rounded))
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(
                         LinearGradient(
                             colors: [.green, .mint],
@@ -19,11 +20,26 @@ struct CompletionStepView: View {
                         )
                     )
                 
-                Text("TidalDrift is configured and ready to connect")
+                Text("TidalDrift lives in your top-right menu bar.")
                     .font(.title3)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
             }
+
+            HStack(spacing: 10) {
+                Image(systemName: "menubar.arrow.up.rectangle")
+                    .font(.title2)
+                    .foregroundColor(.accentColor)
+                Text("Click the TidalDrift wave icon in the macOS menu bar anytime to connect to nearby devices, host LocalCast, or send files.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
             
             statusSummary
             
@@ -76,7 +92,12 @@ struct CompletionStepView: View {
     }
     
     private var statusSummary: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
+            OnboardingStatusRow(
+                title: "Trusted Network (LocalCast)",
+                isEnabled: trust.active != nil
+            )
+
             OnboardingStatusRow(
                 title: "Screen Sharing",
                 isEnabled: viewModel.screenSharingEnabled
