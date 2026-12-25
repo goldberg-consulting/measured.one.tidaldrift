@@ -161,4 +161,35 @@ final class TrustedNetworksTests: XCTestCase {
         state.ssids = ["en0": "Studio"]
         XCTAssertNil(state.profileForTrust(hidden, saved: []))
     }
+
+    func testMultiHomedTrustedGatewayCollectsAllTrustedSourcesAndExcludesUntrusted() throws {
+        let lanOnly = TrustedNetwork(gateway: home.gateway, mac: home.mac, mask: home.mask)
+        let untrusted = TrustedNetwork(gateway: home.gateway, mac: "02:aa:bb:cc:dd:ee", mask: home.mask)
+        var state = NetworkInventory()
+        state.home = [
+            .init(network: lanOnly, source: "192.168.1.16", interface: "en15"),
+            .init(network: untrusted, source: "192.168.1.99", interface: "en7"),
+            .init(network: lanOnly, source: "192.168.1.63", interface: "en0"),
+            .init(network: lanOnly, source: "192.168.1.63", interface: "en2")
+        ]
+        let route = try XCTUnwrap(state.select([lanOnly]))
+        XCTAssertEqual(route.source, "192.168.1.16")
+        XCTAssertEqual(route.interface, "en15")
+        XCTAssertEqual(route.listenerSources, ["192.168.1.16", "192.168.1.63"])
+        XCTAssertFalse(route.listenerSources.contains("192.168.1.99"))
+
+        let secondaryParams = NWParameters.udp
+        route.bind(secondaryParams, listener: true, port: 5904, source: "192.168.1.63")
+        XCTAssertEqual(secondaryParams.requiredLocalEndpoint, .hostPort(host: "192.168.1.63", port: 5904))
+        XCTAssertTrue(secondaryParams.acceptLocalOnly)
+        XCTAssertTrue(secondaryParams.prohibitedInterfaceTypes?.contains(.other) == true)
+        XCTAssertTrue(secondaryParams.prohibitedInterfaceTypes?.contains(.cellular) == true)
+    }
+
+    func testTunnelRouteUsesSingleListenerSource() throws {
+        var state = NetworkInventory(tunnels: ["utun5": "192.168.55.8"])
+        state.routes[home.gateway] = "utun5"
+        let route = try XCTUnwrap(state.select([home]))
+        XCTAssertEqual(route.listenerSources, ["192.168.55.8"])
+    }
 }

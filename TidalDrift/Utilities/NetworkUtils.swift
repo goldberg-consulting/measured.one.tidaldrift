@@ -72,11 +72,19 @@ struct NetworkUtils {
         return _cachedComputerName
     }
     
+    /// Sanitize a display or computer name for Bonjour service registration.
+    static func sanitizeServiceName(_ raw: String) -> String {
+        raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+            .replacingOccurrences(of: "\u{2018}", with: "")
+            .replacingOccurrences(of: " ", with: "-")
+    }
+
     /// Sanitized computer name for network service names (no spaces/special chars)
     static var sanitizedComputerName: String {
-        return _cachedComputerName
-            .replacingOccurrences(of: "'", with: "")
-            .replacingOccurrences(of: " ", with: "-")
+        sanitizeServiceName(_cachedComputerName)
     }
     
     static func getLocalIPAddress() -> String? {

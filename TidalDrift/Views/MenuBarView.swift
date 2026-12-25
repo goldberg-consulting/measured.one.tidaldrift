@@ -122,6 +122,7 @@ struct MenuBarView: View {
         appState.settings.tidalDriftDisplayName = isDefault ? "" : trimmed
         isEditingName = false
         TidalDriftPeerService.shared.restartAdvertising()
+        LocalCastService.shared.refreshAdvertisementIfHosting()
     }
     
     // MARK: - LocalCast

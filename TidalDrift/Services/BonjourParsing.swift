@@ -43,6 +43,8 @@ enum BonjourParsing {
         if normalized.hasSuffix(".local") { normalized = String(normalized.dropLast(6)) }
         return normalized
             .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+            .replacingOccurrences(of: "\u{2018}", with: "")
             .replacingOccurrences(of: "-", with: " ")
             .replacingOccurrences(of: "_", with: " ")
             .trimmingCharacters(in: .whitespaces)
