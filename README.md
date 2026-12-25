@@ -22,7 +22,7 @@ TidalDrift brings every computer on your local network into a single macOS menu 
 
 ## Install
 
-Current release: **[v1.12.2](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.12.2)** · Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
+Current release: **[v1.12.3](https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.12.3)** · Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 
 ### Homebrew (recommended)
 
@@ -30,7 +30,7 @@ Current release: **[v1.12.2](https://github.com/goldberg-consulting/measured.one
 brew install --cask goldberg-consulting/tap/tidaldrift
 ```
 
-Upgrade to the latest release (`v1.12.2`):
+Upgrade to the latest release (`v1.12.3`):
 
 ```bash
 brew update && brew upgrade --cask tidaldrift
