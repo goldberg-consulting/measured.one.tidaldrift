@@ -15,7 +15,9 @@ struct MenuBarView: View {
     @State private var isLoadingHostApps = false
 
     @AppStorage("menuPinnedDevices") private var pinnedDevices = Data()
+    @AppStorage("menuBarDevicesExpanded") private var isDevicesExpanded = false
     @State private var deviceSearch = ""
+    var availableScreenHeight: CGFloat = 900
 
     private var otherDevices: [DiscoveredDevice] {
         appState.discoveredDevices.filter { !$0.isCurrentDevice }
@@ -376,7 +378,13 @@ struct MenuBarView: View {
     private var devicesSection: some View {
         let index = DeviceMenuIndex(data: pinnedDevices)
         let nearby = otherDevices
-        let results = index.devices(nearby, matching: deviceSearch)
+        let presentation = MenuBarDeviceListPolicy.default.presentation(
+            allDevices: nearby,
+            menuIndex: index,
+            searchQuery: deviceSearch,
+            isExpanded: isDevicesExpanded,
+            screenVisibleHeight: availableScreenHeight
+        )
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text("Nearby Devices")
@@ -384,7 +392,7 @@ struct MenuBarView: View {
                     .foregroundColor(.secondary)
                     .textCase(.uppercase)
 
-                Text("\(results.count)")
+                Text(presentation.countBadgeText)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 6)
@@ -392,6 +400,26 @@ struct MenuBarView: View {
                     .background(Capsule().fill(Color.secondary.opacity(0.15)))
                 
                 Spacer()
+
+                if presentation.canToggleExpansion {
+                    Button {
+                        toggleDevicesExpanded()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(presentation.isExpanded ? "Collapse" : "Expand")
+                                .font(.system(size: 10, weight: .medium))
+                            Image(systemName: presentation.isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(presentation.isExpanded ? "Show fewer nearby devices" : "Show all \(presentation.totalCount) nearby devices")
+                    .accessibilityLabel(presentation.isExpanded ? "Collapse nearby devices" : "Expand nearby devices")
+                }
 
                 Button {
                     (NSApp.delegate as? AppDelegate)?.rescanNearbyDevices(nil)
@@ -444,7 +472,7 @@ struct MenuBarView: View {
                 .padding(.horizontal, 8).padding(.vertical, 5)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
             }
-            if results.isEmpty {
+            if presentation.visibleDevices.isEmpty {
                 HStack {
                     Spacer()
                     VStack(spacing: 6) {
@@ -477,21 +505,48 @@ struct MenuBarView: View {
                     Spacer()
                 }
             } else {
-                // The whole menu lives in a single scroll view owned by the
-                // panel (AppDelegate.makeMenuRootView), so the device list grows
-                // to its natural height and the panel scrolls as one unit. A
-                // nested fixed-height scroll here caused the total content to
-                // exceed the panel and clip the header off the top.
-                VStack(spacing: 2) {
-                    ForEach(results) { device in
-                        MenuBarDeviceRow(device: device, isPinned: index.isPinned(device)) {
-                            var updated = DeviceMenuIndex(data: pinnedDevices)
-                            updated.toggle(device)
-                            pinnedDevices = updated.data
+                if let viewportHeight = presentation.scrollViewportHeight {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(spacing: 2) {
+                            ForEach(presentation.visibleDevices) { device in
+                                deviceRow(for: device, index: index)
+                            }
+                        }
+                        .padding(.trailing, 2)
+                    }
+                    .frame(height: viewportHeight)
+                } else {
+                    VStack(spacing: 2) {
+                        ForEach(presentation.visibleDevices) { device in
+                            deviceRow(for: device, index: index)
                         }
                     }
                 }
+
+                if presentation.canToggleExpansion {
+                    MenuBarDeviceListToggleRow(
+                        title: presentation.isExpanded ? "Show fewer" : "Show all \(presentation.filteredCount) devices",
+                        detail: presentation.hiddenCount > 0 ? "+\(presentation.hiddenCount) more" : nil,
+                        systemImage: presentation.isExpanded ? "chevron.up" : "chevron.down"
+                    ) {
+                        toggleDevicesExpanded()
+                    }
+                }
             }
+        }
+    }
+
+    private func deviceRow(for device: DiscoveredDevice, index: DeviceMenuIndex) -> some View {
+        MenuBarDeviceRow(device: device, isPinned: index.isPinned(device)) {
+            var updated = DeviceMenuIndex(data: pinnedDevices)
+            updated.toggle(device)
+            pinnedDevices = updated.data
+        }
+    }
+
+    private func toggleDevicesExpanded() {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            isDevicesExpanded.toggle()
         }
     }
     
@@ -554,6 +609,45 @@ struct StatusDot: View {
         .buttonStyle(.plain)
         .disabled(action == nil)
         .help(tooltip)
+    }
+}
+
+// MARK: - Device List Expand/Collapse Row
+
+private struct MenuBarDeviceListToggleRow: View {
+    let title: String
+    let detail: String?
+    let systemImage: String
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .frame(width: 14)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.primary)
+                Spacer()
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(isHovering ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.06))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
     }
 }
 
