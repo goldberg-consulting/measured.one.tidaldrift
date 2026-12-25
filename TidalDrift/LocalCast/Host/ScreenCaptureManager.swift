@@ -364,6 +364,82 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         return screen?.backingScaleFactor ?? 1
     }
 
+    private static let stopCaptureTimeout: TimeInterval = 3.0
+    private static let startCaptureTimeout: TimeInterval = 5.0
+    private static let updateConfigurationTimeout: TimeInterval = 2.5
+
+    enum TimedAsyncOutcome {
+        case completed
+        case failed(Error)
+        case timedOut
+    }
+
+    private final class TimeoutGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolved = false
+        private var timer: Task<Void, Never>?
+        private let continuation: CheckedContinuation<TimedAsyncOutcome, Never>
+
+        init(_ continuation: CheckedContinuation<TimedAsyncOutcome, Never>) {
+            self.continuation = continuation
+        }
+
+        func attach(timer: Task<Void, Never>) {
+            lock.lock()
+            if resolved {
+                lock.unlock()
+                timer.cancel()
+                return
+            }
+            self.timer = timer
+            lock.unlock()
+        }
+
+        func finish(_ outcome: TimedAsyncOutcome) {
+            lock.lock()
+            guard !resolved else { lock.unlock(); return }
+            resolved = true
+            let pending = timer
+            timer = nil
+            lock.unlock()
+            pending?.cancel()
+            continuation.resume(returning: outcome)
+        }
+    }
+
+    /// Bound ScreenCaptureKit async calls so a stalled WindowServer XPC reply
+    /// cannot deadlock `CaptureTransitionQueue` for the rest of the process.
+    static func runWithTimeout(
+        _ seconds: TimeInterval,
+        operation: @escaping () async throws -> Void
+    ) async -> TimedAsyncOutcome {
+        guard seconds.isFinite, seconds > 0 else {
+            do {
+                try await operation()
+                return .completed
+            } catch {
+                return .failed(error)
+            }
+        }
+        return await withCheckedContinuation { continuation in
+            let gate = TimeoutGate(continuation)
+            let timer = Task.detached {
+                let nanos = UInt64(max(1, (seconds * 1_000_000_000).rounded()))
+                try? await Task.sleep(nanoseconds: nanos)
+                gate.finish(.timedOut)
+            }
+            gate.attach(timer: timer)
+            Task.detached {
+                do {
+                    try await operation()
+                    gate.finish(.completed)
+                } catch {
+                    gate.finish(.failed(error))
+                }
+            }
+        }
+    }
+
     private func startStream(with filter: SCContentFilter, width: Int, height: Int, frameRate: Int, description: String) async throws {
         guard width >= 2, height >= 2, frameRate > 0, frameRate <= 240 else {
             throw LocalCastError.connectionFailed("Invalid screen capture dimensions or frame rate.")
@@ -400,9 +476,17 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             activeConfig = config
             do {
                 try nextStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-                try await nextStream.startCapture()
-                logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps (profile=\(self.colorProfile.rawValue), space=\(attempt.colorSpaceMode.rawValue))")
-                return
+                switch await Self.runWithTimeout(Self.startCaptureTimeout, operation: {
+                    try await nextStream.startCapture()
+                }) {
+                case .completed:
+                    logger.info("Capture started for \(description) at \(format.width)x\(format.height)@\(format.fps)fps (profile=\(self.colorProfile.rawValue), space=\(attempt.colorSpaceMode.rawValue))")
+                    return
+                case .failed(let error):
+                    throw error
+                case .timedOut:
+                    throw LocalCastError.connectionFailed("Timed out starting screen capture.")
+                }
             } catch {
                 lastError = error
                 if stream === nextStream {
@@ -554,12 +638,16 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CMTimeCompare(previous.minimumFrameInterval, interval) != 0 else { return }
         let next = copyConfiguration(previous)
         next.minimumFrameInterval = interval
-        do {
+        switch await Self.runWithTimeout(Self.updateConfigurationTimeout, operation: {
             try await stream.updateConfiguration(next)
+        }) {
+        case .completed:
             if self.stream === stream { activeConfig = next }
             logger.info("Live capture update: fps → \(fps)")
-        } catch {
+        case .failed(let error):
             logger.warning("Failed to update capture frame rate: \(error.localizedDescription)")
+        case .timedOut:
+            logger.warning("Timed out updating capture frame rate to \(fps) fps")
         }
     }
 
@@ -573,12 +661,16 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let stream, let previous = activeConfig, previous.showsCursor != show else { return }
         let next = copyConfiguration(previous)
         next.showsCursor = show
-        do {
+        switch await Self.runWithTimeout(Self.updateConfigurationTimeout, operation: {
             try await stream.updateConfiguration(next)
+        }) {
+        case .completed:
             if self.stream === stream { activeConfig = next }
             logger.info("Live capture update: showsCursor → \(show)")
-        } catch {
+        case .failed(let error):
             logger.warning("Failed to update cursor capture: \(error.localizedDescription)")
+        case .timedOut:
+            logger.warning("Timed out updating cursor capture to \(show)")
         }
     }
 
@@ -617,16 +709,21 @@ class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func stopAndDetach(_ current: SCStream) async {
-        // The identity is already retired. Even if WindowServer rejects
-        // stopCapture, remove the output and finish callbacks already running
-        // before invalidating the encoder or reusing it for another viewer.
-        try? current.removeStreamOutput(self, type: .screen)
-        do {
+        // The stream identity is already retired so any late sample callbacks
+        // are ignored immediately. Stop capture before detaching the output
+        // and bound the wait so a stalled WindowServer XPC call cannot wedge
+        // CaptureTransitionQueue forever.
+        switch await Self.runWithTimeout(Self.stopCaptureTimeout, operation: {
             try await current.stopCapture()
+        }) {
+        case .completed:
             logger.info("Stopped screen capture")
-        } catch {
+        case .failed(let error):
             logger.error("Failed to stop screen capture: \(error.localizedDescription)")
+        case .timedOut:
+            logger.warning("Timed out waiting for SCStream.stopCapture() — detaching stream")
         }
+        try? current.removeStreamOutput(self, type: .screen)
         await withCheckedContinuation { done in
             captureQueue.async { done.resume() }
         }
