@@ -35,6 +35,8 @@ protocol UDPTransportDelegate: AnyObject {
     /// reassembly. The host should reduce encode load (bitrate, then
     /// resolution) so keyframes fit. The transport rate-limits this signal.
     func udpTransportFrameExceededCapacity(_ transport: UDPTransport, fragments: Int, limit: Int)
+    /// Called when an outgoing UDP connection fails or cannot bind to a local LAN or VPN interface.
+    func udpTransport(_ transport: UDPTransport, didFailToConnect endpoint: NWEndpoint, message: String)
 }
 
 extension UDPTransportDelegate {
@@ -42,6 +44,7 @@ extension UDPTransportDelegate {
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {}
     func udpTransportNeedsMediaRefresh(_ transport: UDPTransport) {}
     func udpTransportFrameExceededCapacity(_ transport: UDPTransport, fragments: Int, limit: Int) {}
+    func udpTransport(_ transport: UDPTransport, didFailToConnect endpoint: NWEndpoint, message: String) {}
 }
 
 // Fragment header for large packets
@@ -1020,7 +1023,14 @@ class UDPTransport {
             connectionsLock.unlock()
             let params = configuredUDPParameters()
             #if os(iOS)
-            guard MobileLAN.bind(params, to: endpoint) else { return }
+            guard MobileLAN.bind(params, to: endpoint) else {
+                delegate?.udpTransport(
+                    self,
+                    didFailToConnect: endpoint,
+                    message: "Join the same Wi-Fi subnet or connect your VPN to reach your Mac."
+                )
+                return
+            }
             #else
             guard let route = MetalTrust.shared.current,
                   let peer = ClipboardBulkPeerAddress.hostString(from: endpoint), route.allows(peer) else { return }
@@ -1072,6 +1082,9 @@ class UDPTransport {
                 self?.logger.error("UDP outgoing connection failed: \(error.localizedDescription) — evicting \(endpointKey)")
                 connection.cancel()
                 self?.removeOutgoingConnection(connection, endpointKey: endpointKey)
+                if let self {
+                    self.delegate?.udpTransport(self, didFailToConnect: connection.endpoint, message: error.localizedDescription)
+                }
             case .cancelled:
                 self?.removeOutgoingConnection(connection, endpointKey: endpointKey)
             default:

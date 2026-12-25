@@ -45,10 +45,50 @@ final class TrustedNetworksTests: XCTestCase {
     }
 
     func testVPNValidation() {
-        for value in ["192.168.1.0/24", "192.168.0.0/16", "10.0.0.1/24", "0.0.0.0/0", "8.8.8.0/24", "10.0.0.0/33", ""] {
+        for value in ["192.168.1.0/24", "192.168.0.0/16", "10.0.0.1/24", "0.0.0.0/0", "8.8.8.0/24", "10.0.0.0/33", "169.254.1.0/24", "100.63.0.0/24", "100.128.0.0/24", ""] {
             XCTAssertFalse(home.acceptsVPN(value), value)
         }
         XCTAssertTrue(home.acceptsVPN("10.1.2.3/32"))
+        XCTAssertTrue(home.acceptsVPN("192.168.2.0/24"))
+        XCTAssertTrue(home.acceptsVPN(" 192.168.2.0/24 "))
+        XCTAssertTrue(home.acceptsVPN("100.64.1.0/24"))
+        XCTAssertTrue(home.acceptsVPN("100.64.0.0/16"))
+    }
+
+    func testHostListenerAcceptsRoutedWiFimanVPNPeersWhenConfigured() throws {
+        let teleportNetwork = TrustedNetwork(
+            gateway: home.gateway, mac: home.mac, mask: home.mask, vpn: "192.168.2.0/24"
+        )
+        let lanOnlyNetwork = TrustedNetwork(
+            gateway: home.gateway, mac: home.mac, mask: home.mask, vpn: nil
+        )
+        let cgnatNetwork = TrustedNetwork(
+            gateway: home.gateway, mac: home.mac, mask: home.mask, vpn: "100.64.1.0/24"
+        )
+
+        let vpnRoute = MetalRoute(network: teleportNetwork, source: "192.168.1.16", interface: "en15")
+        XCTAssertTrue(vpnRoute.allows("192.168.1.63"))
+        XCTAssertTrue(vpnRoute.allows("192.168.2.5"))
+        XCTAssertFalse(vpnRoute.allows("192.168.3.5"))
+        XCTAssertFalse(vpnRoute.allows("8.8.8.8"))
+
+        let vpnParams = NWParameters.udp
+        vpnRoute.bind(vpnParams, listener: true, port: 5904)
+        XCTAssertFalse(vpnParams.acceptLocalOnly)
+        XCTAssertFalse(vpnParams.includePeerToPeer)
+        XCTAssertTrue(vpnParams.prohibitedInterfaceTypes?.contains(.other) == true)
+        XCTAssertTrue(vpnParams.prohibitedInterfaceTypes?.contains(.cellular) == true)
+        XCTAssertEqual(vpnParams.requiredLocalEndpoint, .hostPort(host: "192.168.1.16", port: 5904))
+
+        let lanOnlyRoute = MetalRoute(network: lanOnlyNetwork, source: "192.168.1.16", interface: "en15")
+        XCTAssertFalse(lanOnlyRoute.allows("192.168.2.5"))
+        let lanParams = NWParameters.udp
+        lanOnlyRoute.bind(lanParams, listener: true, port: 5904)
+        XCTAssertTrue(lanParams.acceptLocalOnly)
+
+        let cgnatRoute = MetalRoute(network: cgnatNetwork, source: "192.168.1.16", interface: "en15")
+        XCTAssertTrue(cgnatRoute.allows("100.64.1.42"))
+        XCTAssertFalse(cgnatRoute.allows("100.64.2.42"))
     }
 
     func testLocalGatewayDetection() throws {
