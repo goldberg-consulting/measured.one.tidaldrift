@@ -986,7 +986,8 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     func applyRefinement(_ tiles: [TileCodec.Tile]) -> Bool {
         frameQueueLock.lock()
         defer { frameQueueLock.unlock() }
-        guard pauseReasons.isEmpty, pendingTiles.tiles.isEmpty, !pendingTiles.needsFullPicture,
+        guard pauseReasons.isEmpty, pendingTiles.sequence == nil, !pendingTiles.needsFullPicture,
+              pendingTiles.tiles.count + tiles.count <= 64,
               let seed = frameQueue.last ?? lastPresentedFrame,
               tiles.allSatisfy({ $0.x + $0.width <= seed.width && $0.y + $0.height <= seed.height })
         else { return false }

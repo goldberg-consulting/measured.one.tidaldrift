@@ -79,4 +79,183 @@ final class PictureRefinementTests: XCTestCase {
         refiner.encoded(pts: .zero, sequence: 1)
         wait(for: [done], timeout: 2)
     }
+
+    // MARK: - Filtered LZFSE & Multi-Wave Progressive Refinement
+
+    func testFilteredLzfseLosslessRoundTripAndShrinksSyntheticDesktopTile() throws {
+        let width = 192
+        let height = 96
+        // Smooth desktop gradient background + crisp high-contrast code-like vertical stems.
+        // Horizontal byte-delta (PNG Sub) turns smooth horizontal gradients into constant
+        // deltas, compressing dramatically smaller than plain LZFSE.
+        var pixels = Data(count: width * height * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let offset = (y * width + x) * 4
+                    let isGlyph = (y % 16 >= 3 && y % 16 <= 11) && (x % 9 == 2 || x % 9 == 5)
+                    let baseR = UInt8((24 + (x * 180) / width + (y * 30) / height) & 0xFF)
+                    let baseG = UInt8((28 + (x * 160) / width + (y * 20) / height) & 0xFF)
+                    let baseB = UInt8((36 + (x * 140) / width) & 0xFF)
+                    p[offset] = isGlyph ? 245 : baseB
+                    p[offset + 1] = isGlyph ? 245 : baseG
+                    p[offset + 2] = isGlyph ? 250 : baseR
+                    p[offset + 3] = 255
+                }
+            }
+        }
+
+        let legacyPayload = try XCTUnwrap(
+            TileCodec.encode(x: 0, y: 0, width: width, height: height, bgra: pixels, allowFiltered: false)
+        )
+        XCTAssertNotEqual(legacyPayload[8], TileEncoding.filteredLzfse.rawValue,
+                          "Legacy allowFiltered=false must preserve wire compatibility")
+
+        let filteredPayload = try XCTUnwrap(
+            TileCodec.encode(x: 0, y: 0, width: width, height: height, bgra: pixels, allowFiltered: true)
+        )
+        XCTAssertEqual(filteredPayload[8], TileEncoding.filteredLzfse.rawValue)
+        XCTAssertLessThan(filteredPayload.count, pixels.count)
+        XCTAssertLessThan(filteredPayload.count, legacyPayload.count,
+                          "Sub-filtered LZFSE should compress desktop gradient+text smaller than plain LZFSE")
+
+        let decoded = try XCTUnwrap(TileCodec.decode(filteredPayload, canvas: (width, height)))
+        XCTAssertEqual(decoded.bgra, pixels)
+    }
+
+    func testMultiWavePlanAndEncodeWaveCoverFortyEightDistinctTilesInPriorityOrder() throws {
+        // 8 x 7 = 56 tiles of 192x96 (1536x672), exceeding 4 waves x 12 tiles = 48 tiles.
+        let width = PictureRefinement.tileWidth * 8
+        let height = PictureRefinement.tileHeight * 7
+        let frame = try makeMultiTileTextFrame(width: width, height: height)
+
+        let plan = try XCTUnwrap(PictureRefinement.plan(frame))
+        XCTAssertEqual(plan.waveCount, PictureRefinement.maxWaves)
+        XCTAssertEqual(plan.candidates.count, PictureRefinement.maxTiles * PictureRefinement.maxWaves)
+
+        // Verify non-increasing score priority order across all planned tiles.
+        for idx in 1..<plan.candidates.count {
+            XCTAssertGreaterThanOrEqual(plan.candidates[idx - 1].score, plan.candidates[idx].score)
+        }
+
+        var seenCoords: Set<String> = []
+        for wave in 0..<plan.waveCount {
+            let payload = try XCTUnwrap(
+                PictureRefinement.encodeWave(frame, plan: plan, wave: wave, budget: PictureRefinement.maximumBytes)
+            )
+            if wave == 0 {
+                XCTAssertNotEqual(payload.first, PictureRefinement.waveHeaderMagic)
+            } else {
+                XCTAssertEqual(payload.first, PictureRefinement.waveHeaderMagic)
+            }
+            let decoded = try XCTUnwrap(PictureRefinement.decodeWave(payload, canvas: (width, height)))
+            XCTAssertEqual(Int(decoded.wave), wave)
+            XCTAssertEqual(decoded.tiles.count, PictureRefinement.maxTiles)
+            for tile in decoded.tiles {
+                let key = "\(tile.x),\(tile.y)"
+                XCTAssertTrue(seenCoords.insert(key).inserted, "Duplicate tile \(key) across waves")
+            }
+        }
+        XCTAssertEqual(seenCoords.count, 48)
+
+        // Invalid wave headers must be rejected.
+        XCTAssertNil(PictureRefinement.decodeWave(Data([PictureRefinement.waveHeaderMagic]), canvas: (width, height)))
+        XCTAssertNil(PictureRefinement.decodeWave(Data([PictureRefinement.waveHeaderMagic, 0, 0, 0, 0, 10]), canvas: (width, height)))
+        XCTAssertNil(PictureRefinement.decodeWave(Data([PictureRefinement.waveHeaderMagic, 8, 0, 0, 0, 10]), canvas: (width, height)))
+    }
+
+    func testSettledRefinerDeliversMultipleWavesAndCancelsRemainingWavesOnMotion() throws {
+        let width = PictureRefinement.tileWidth * 8
+        let height = PictureRefinement.tileHeight * 7
+        let frame = try makeMultiTileTextFrame(width: width, height: height)
+
+        // 1. Full 4-wave progressive delivery when screen stays still.
+        let refiner = SettledPictureRefiner()
+        let allWavesDone = expectation(description: "All 4 refinement waves delivered")
+        let lock = NSLock()
+        var receivedWaves: [UInt8] = []
+
+        refiner.stage(frame, pts: .zero, budget: PictureRefinement.maximumBytes, maxWaves: 4, waveIntervalMs: 25) { sequence, data in
+            XCTAssertEqual(sequence, 7)
+            if let decoded = PictureRefinement.decodeWave(data, canvas: (width, height)) {
+                let count = lock.withLock { () -> Int in
+                    receivedWaves.append(decoded.wave)
+                    return receivedWaves.count
+                }
+                if count == 4 { allWavesDone.fulfill() }
+            }
+        }
+        refiner.encoded(pts: .zero, sequence: 7)
+        wait(for: [allWavesDone], timeout: 3)
+        XCTAssertEqual(lock.withLock { receivedWaves }, [0, 1, 2, 3])
+
+        // 2. Cancelling after wave 0 immediately suppresses waves 1..3.
+        let cancelRefiner = SettledPictureRefiner()
+        let wave0Received = expectation(description: "Wave 0 arrives before motion cancels remainder")
+        var wavesAfterCancel: [UInt8] = []
+        cancelRefiner.stage(frame, pts: .zero, budget: PictureRefinement.maximumBytes, maxWaves: 4, waveIntervalMs: 40) { _, data in
+            guard let decoded = PictureRefinement.decodeWave(data, canvas: (width, height)) else { return }
+            let count = lock.withLock { () -> Int in
+                wavesAfterCancel.append(decoded.wave)
+                return wavesAfterCancel.count
+            }
+            if count == 1 {
+                cancelRefiner.cancel()
+                wave0Received.fulfill()
+            }
+        }
+        cancelRefiner.encoded(pts: .zero, sequence: 9)
+        wait(for: [wave0Received], timeout: 2)
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertEqual(lock.withLock { wavesAfterCancel }, [0])
+    }
+
+    func testViewerCanvasDeduplicatesMultiWaveRefinementsAndRejectsDuplicatesAndStale() {
+        var canvas = ViewerCanvas()
+        XCTAssertFalse(canvas.canAcceptRefinement(for: 42))
+        XCTAssertFalse(canvas.acceptRefinement(for: 42, wave: 0))
+
+        canvas.decoded(42)
+        XCTAssertTrue(canvas.canAcceptRefinement(for: 42))
+        XCTAssertTrue(canvas.acceptRefinement(for: 42, wave: 0))
+        XCTAssertFalse(canvas.acceptRefinement(for: 42, wave: 0), "Duplicate wave 0 must be rejected")
+        XCTAssertTrue(canvas.acceptRefinement(for: 42, wave: 2))
+        XCTAssertTrue(canvas.acceptRefinement(for: 42, wave: 1))
+        XCTAssertTrue(canvas.acceptRefinement(for: 42, wave: 3))
+        XCTAssertFalse(canvas.acceptRefinement(for: 42, wave: 2), "Duplicate wave 2 must be rejected")
+        XCTAssertFalse(canvas.acceptRefinement(for: 42, wave: 8), "Out-of-range wave index must be rejected")
+        XCTAssertFalse(canvas.acceptRefinement(for: 41, wave: 4), "Stale sequence must be rejected")
+
+        canvas.changed()
+        XCTAssertFalse(canvas.canAcceptRefinement(for: 42))
+        XCTAssertFalse(canvas.acceptRefinement(for: 42, wave: 4))
+    }
+
+    private func makeMultiTileTextFrame(width: Int, height: Int) throws -> CVPixelBuffer {
+        var output: CVPixelBuffer?
+        XCTAssertEqual(
+            CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &output),
+            kCVReturnSuccess
+        )
+        let frame = try XCTUnwrap(output)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(frame, []), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+        let p = try XCTUnwrap(CVPixelBufferGetBaseAddress(frame)).assumingMemoryBound(to: UInt8.self)
+        let row = CVPixelBufferGetBytesPerRow(frame)
+        for y in 0..<height {
+            let tileRow = y / PictureRefinement.tileHeight
+            for x in 0..<width {
+                let tileCol = x / PictureRefinement.tileWidth
+                let offset = row * y + x * 4
+                let contrast = UInt8(min(255, 80 + (tileRow * 8 + tileCol) * 3))
+                let stripe = (x % 2 == 0)
+                p[offset] = stripe ? contrast : 10
+                p[offset + 1] = stripe ? 20 : contrast
+                p[offset + 2] = stripe ? 240 : 15
+                p[offset + 3] = 255
+            }
+        }
+        return frame
+    }
 }

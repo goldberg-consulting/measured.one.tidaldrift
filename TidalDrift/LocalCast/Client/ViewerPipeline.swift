@@ -99,20 +99,35 @@ final class ViewerMediaInput {
 
 /// A refinement can only update the one unmodified full picture from which it
 /// was sampled. A newer tile, a gap or a failed decode revokes that permission.
+/// Supports up to `maxRefinementWaves` progressive waves per settled picture
+/// while rejecting duplicate wave indices (including duplicate wave 0).
 struct ViewerCanvas {
+    static let maxRefinementWaves = 8
+
     private(set) var decodedSequence: UInt32?
     private var refinementBase: UInt32?
+    private var acceptedWaves: UInt8 = 0
 
     mutating func decoded(_ sequence: UInt32) {
         decodedSequence = sequence
         refinementBase = sequence
+        acceptedWaves = 0
     }
 
-    mutating func changed() { refinementBase = nil }
-
-    mutating func acceptRefinement(for sequence: UInt32) -> Bool {
-        guard sequence == refinementBase else { return false }
+    mutating func changed() {
         refinementBase = nil
+        acceptedWaves = 0
+    }
+
+    func canAcceptRefinement(for sequence: UInt32) -> Bool {
+        sequence == refinementBase
+    }
+
+    mutating func acceptRefinement(for sequence: UInt32, wave: UInt8 = 0) -> Bool {
+        guard sequence == refinementBase, Int(wave) < Self.maxRefinementWaves else { return false }
+        let bit: UInt8 = 1 << wave
+        guard acceptedWaves & bit == 0 else { return false }
+        acceptedWaves |= bit
         return true
     }
 }

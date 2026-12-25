@@ -1624,15 +1624,18 @@ class ClientSession: ObservableObject {
     /// No reorder entry or keyframe request for a lost, late or corrupt
     /// enhancement. The underlying video picture is independently usable.
     private func refinePicture(_ packet: LocalCastPacket) {
-        guard !decoder.waitingForKeyframe, canvas.acceptRefinement(for: packet.sequenceNumber),
-              let size = remoteResolution, let tiles = PictureRefinement.decode(packet.payload,
-                    canvas: (Int(size.width), Int(size.height))) else { return }
+        guard !decoder.waitingForKeyframe,
+              canvas.canAcceptRefinement(for: packet.sequenceNumber),
+              let size = remoteResolution,
+              let decoded = PictureRefinement.decodeWave(packet.payload,
+                    canvas: (Int(size.width), Int(size.height))),
+              canvas.acceptRefinement(for: packet.sequenceNumber, wave: decoded.wave) else { return }
         deliveryLock.lock()
         defer { deliveryLock.unlock() }
-        guard mediaInput.isCurrent(decodingEpoch), renderer?.applyRefinement(tiles) == true else { return }
+        guard mediaInput.isCurrent(decodingEpoch), renderer?.applyRefinement(decoded.tiles) == true else { return }
         mediaClockLock.withLock {
             receivedMediaBytes += packet.payload.count
-            refinementCount += tiles.count
+            refinementCount += decoded.tiles.count
         }
     }
 
