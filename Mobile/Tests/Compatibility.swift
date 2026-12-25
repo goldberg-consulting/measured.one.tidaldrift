@@ -177,6 +177,30 @@ struct Compatibility {
         precondition(chord[1].flags == 0)
         precondition(MacKey.translate("\r\n\t ")?.map(\.code) == [36,48,49])
         precondition(MacKey.translate("x🙂") == nil && MacKey.translate(String(repeating: "a", count: 33)) == nil)
-        print("Pairing, subnet, VPN, Bonjour, search and keyboard tests passed")
+
+        // Viewport zoom/pan transform, clamping, and coordinate mapping checks
+        let portrait = ViewportTransform(
+            viewportSize: CGSize(width: 393, height: 852),
+            contentSize: CGSize(width: 2560, height: 1440)
+        )
+        precondition(portrait.viewportToNormalized(CGPoint(x: 200, y: 10)) == nil)
+        let centerNorm = portrait.viewportToNormalized(CGPoint(x: 196.5, y: 426))!
+        precondition(abs(centerNorm.x - 0.5) < 1e-4 && abs(centerNorm.y - 0.5) < 1e-4)
+        let anchor = CGPoint(x: 260, y: 420)
+        let anchorBefore = portrait.viewportToNormalized(anchor)!
+        // At 2.5x on portrait iPhone, X overflows (stays anchored) while Y still fits (clamps to 0).
+        let zoomed = portrait.zooming(to: 2.5, around: anchor)
+        let anchorAfter = zoomed.viewportToNormalized(anchor)!
+        precondition(abs(anchorAfter.x - anchorBefore.x) < 1e-4 && abs(zoomed.pan.y) < 1e-4)
+        // At 4.5x both axes overflow, so both X and Y stay strictly anchored under the pinch centroid.
+        let deepZoomed = portrait.zooming(to: 4.5, around: anchor)
+        let deepAnchorAfter = deepZoomed.viewportToNormalized(anchor)!
+        precondition(abs(deepAnchorAfter.x - anchorBefore.x) < 1e-4 && abs(deepAnchorAfter.y - anchorBefore.y) < 1e-4)
+        let clampedPan = deepZoomed.panning(by: CGPoint(x: 5000, y: -5000))
+        precondition(abs(clampedPan.pan.x - clampedPan.maxPan.x) < 1e-4 && abs(clampedPan.pan.y + clampedPan.maxPan.y) < 1e-4)
+        precondition(Pairing.mouseMove(x: 0.5, y: 0.25).count == 17)
+        precondition(Pairing.scroll(deltaX: 2, deltaY: -4, x: 0.5, y: 0.5, phase: Pairing.ScrollPhase.changed).count == 36)
+
+        print("Pairing, subnet, VPN, Bonjour, search, keyboard and viewport tests passed")
     }
 }

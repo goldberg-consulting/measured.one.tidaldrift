@@ -296,72 +296,148 @@ private struct Login: View {
 private struct Viewer: View {
     @ObservedObject var stream: Stream
     @AppStorage("lastMetalAddress") private var last = ""
+    @AppStorage("viewerTouchMode") private var storedTouchMode = TouchInputMode.direct.rawValue
     let close: () -> Void
+
     @Environment(\.scenePhase) var phase
+    @StateObject private var viewport = ViewportController()
     @State private var typing = false
-    @Environment(\.verticalSizeClass) private var heightClass
+    @State private var hudExpanded = true
+    @State private var hudPanelOpen = false
+    @State private var hudAutoHideTask: DispatchWorkItem?
+
     private var canType: Bool { stream.live && stream.control && phase == .active }
 
     private func toggleTyping() {
         guard canType else { return }
         typing.toggle()
+        if typing {
+            hudExpanded = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                viewport.revealCursor()
+            }
+        }
     }
 
-    private var toolbar: some View {
-        HStack(spacing: 4) {
-            Label(stream.viaVPN ? "VPN · \(stream.address)" : stream.address,
-                  systemImage: stream.live ? "lock.fill" : "display")
-                .font(.footnote.monospaced()).lineLimit(1).minimumScaleFactor(0.7)
-            Spacer(minLength: 0)
-            if canType {
-                Button(action: toggleTyping) {
-                    Image(systemName: typing ? "keyboard.chevron.compact.down" : "keyboard")
-                        .font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel(typing ? "Hide keyboard" : "Show keyboard")
-                .accessibilityHint("You can also tap the screen with two fingers.")
+    private func scheduleHUDAutoHide(delay: TimeInterval = 4.2) {
+        hudAutoHideTask?.cancel()
+        guard stream.live, hudExpanded, !hudPanelOpen else { return }
+        let task = DispatchWorkItem {
+            guard stream.live, !hudPanelOpen else { return }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+                hudExpanded = false
             }
-            if stream.live {
-                Button { stream.requestPicture() } label: {
-                    Image(systemName: "arrow.clockwise").frame(width: 40, height: 44)
-                }.accessibilityLabel("Refresh picture")
-            }
-            Button(stream.failed ? "Back" : "Disconnect") { typing = false; close() }
-                .font(.subheadline).frame(minHeight: 44)
-        }.padding(.horizontal, 12)
+        }
+        hudAutoHideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
+    }
+
+    private func handleCanvasInteraction() {
+        if hudExpanded && !hudPanelOpen && stream.live {
+            scheduleHUDAutoHide(delay: 1.8)
+        }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !typing || heightClass != .compact { toolbar }
-            ZStack {
-                Color.black
-                if stream.live && phase == .active {
-                    MacScreen(stream: stream, toggleKeyboard: toggleTyping)
-                } else {
-                    VStack(spacing: 18) {
-                        if !stream.failed { ProgressView() }
-                        Text(stream.status).multilineTextAlignment(.center)
-                    }.padding()
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                ZStack {
+                    if stream.live && phase == .active {
+                        MacScreen(
+                            stream: stream,
+                            controller: viewport,
+                            onUserInteraction: handleCanvasInteraction
+                        )
+                    } else {
+                        VStack(spacing: 18) {
+                            if !stream.failed { ProgressView() }
+                            Text(stream.status)
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                        .padding(24)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if typing && canType {
+                    RemoteKeyboard(
+                        stream: stream,
+                        onKeyboardVisibilityChanged: { visible in
+                            if visible {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                    viewport.revealCursor()
+                                }
+                            }
+                        },
+                        close: { typing = false }
+                    )
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            if typing && canType {
-                RemoteKeyboard(stream: stream) { typing = false }
-            } else if stream.live {
-                Text(stream.warning ?? (stream.control ? "Tap to click · Hold to right-click · Two fingers for keyboard" : "View only · Enable Accessibility on the Mac for control"))
-                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(6)
+            .ignoresSafeArea(.container, edges: typing ? [.top, .leading, .trailing] : .all)
+
+            ViewerHUD(
+                stream: stream,
+                viewport: viewport,
+                expanded: $hudExpanded,
+                panelOpen: $hudPanelOpen,
+                typing: $typing,
+                canType: canType,
+                onToggleKeyboard: toggleTyping,
+                onDisconnect: {
+                    typing = false
+                    hudAutoHideTask?.cancel()
+                    close()
+                },
+                onActivity: { scheduleHUDAutoHide() }
+            )
+        }
+        .background(.black)
+        .preferredColorScheme(.dark)
+        .statusBarHidden(stream.live && !hudExpanded && !typing)
+        .persistentSystemOverlays(stream.live && !hudExpanded ? .hidden : .automatic)
+        .onChange(of: canType) { _, enabled in
+            if !enabled { typing = false }
+        }
+        .onChange(of: stream.live) { _, ready in
+            if ready {
+                last = stream.address
+                SavedHosts.record(name: stream.hostName, address: stream.address)
+                scheduleHUDAutoHide(delay: 4.5)
+            } else {
+                hudAutoHideTask?.cancel()
+                hudExpanded = true
             }
-        }.background(.black).preferredColorScheme(.dark)
-            .onChange(of: canType) { _, enabled in if !enabled { typing = false } }
-            .onChange(of: stream.live) { _, ready in
-                if ready {
-                    last = stream.address
-                    SavedHosts.record(name: stream.hostName, address: stream.address)
-                }
+        }
+        .onChange(of: hudExpanded) { _, expanded in
+            if expanded {
+                scheduleHUDAutoHide()
+            } else {
+                hudAutoHideTask?.cancel()
             }
-            .onAppear { UIApplication.shared.isIdleTimerDisabled = true; stream.start() }
-            .onDisappear { typing = false; UIApplication.shared.isIdleTimerDisabled = false; stream.stop() }
+        }
+        .onChange(of: hudPanelOpen) { _, open in
+            if open {
+                hudAutoHideTask?.cancel()
+            } else {
+                scheduleHUDAutoHide()
+            }
+        }
+        .onChange(of: viewport.touchMode) { _, mode in
+            storedTouchMode = mode.rawValue
+        }
+        .onAppear {
+            viewport.touchMode = TouchInputMode(rawValue: storedTouchMode) ?? .direct
+            UIApplication.shared.isIdleTimerDisabled = true
+            stream.start()
+        }
+        .onDisappear {
+            hudAutoHideTask?.cancel()
+            typing = false
+            UIApplication.shared.isIdleTimerDisabled = false
+            stream.stop()
+        }
     }
 }

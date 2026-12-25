@@ -17,7 +17,7 @@ private struct KeyboardFocus: UIViewRepresentable {
 
     static func dismantleUIView(_ view: Receiver, coordinator: ()) {
         view.input = nil
-        view.resignFirstResponder()
+        _ = view.resignFirstResponder()
     }
 
     final class Receiver: UIView, UIKeyInput {
@@ -59,10 +59,17 @@ private struct KeyboardFocus: UIViewRepresentable {
 
 struct RemoteKeyboard: View {
     let stream: Stream
+    var onKeyboardVisibilityChanged: ((Bool) -> Void)?
     let close: () -> Void
+
     @State private var modifiers: UInt64 = 0
     @State private var problem = false
     @State private var softwareKeyboardVisible = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var barHeight: CGFloat {
+        verticalSizeClass == .compact ? 38 : 42
+    }
 
     private func send(_ code: UInt16) {
         stream.typeKeys([MacKey(code: code, flags: modifiers)])
@@ -80,12 +87,25 @@ struct RemoteKeyboard: View {
         stream.typeKeys(keys)
     }
 
-    private func modifier(_ symbol: String, _ name: String, _ flag: UInt64) -> some View {
+    private func specialKey(_ label: String, accessibility: String, code: UInt16, width: CGFloat = 42) -> some View {
+        Button { send(code) } label: {
+            Text(label)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: width, height: barHeight - 8)
+                .foregroundStyle(.white)
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .accessibilityLabel(accessibility)
+    }
+
+    private func modifier(_ glyph: String, _ name: String, _ flag: UInt64) -> some View {
         let enabled = modifiers & flag != 0
         return Button { modifiers ^= flag } label: {
-            Image(systemName: symbol).frame(width: 40, height: 34)
+            Text(glyph)
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 38, height: barHeight - 8)
                 .foregroundStyle(enabled ? Color.black : .white)
-                .background(enabled ? Color.mint : Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .background(enabled ? Color.mint : Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .accessibilityLabel(name)
         .accessibilityValue(enabled ? "On for next key" : "Off")
@@ -93,37 +113,48 @@ struct RemoteKeyboard: View {
 
     private func arrow(_ direction: String, _ code: UInt16) -> some View {
         Button { send(code) } label: {
-            Image(systemName: "arrow." + direction).frame(width: 40, height: 34)
-                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-        }.accessibilityLabel(direction + " arrow")
+            Image(systemName: "arrow." + direction)
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 36, height: barHeight - 8)
+                .foregroundStyle(.white)
+                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .accessibilityLabel(direction + " arrow")
     }
 
     var body: some View {
         VStack(spacing: 0) {
             if problem {
-                Text("Use US English keys, up to 32 characters at once.").font(.caption).foregroundStyle(.orange)
+                Text("Use US English keys, up to 32 characters at once.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .padding(.vertical, 3)
             }
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button("Esc") { send(53) }.frame(width: 44, height: 40)
-                        Button("Tab") { send(48) }.frame(width: 44, height: 40)
-                        modifier("command", "Command", MacKey.command)
-                        modifier("control", "Control", MacKey.control)
-                        modifier("option", "Option", MacKey.option)
-                        modifier("shift", "Shift", MacKey.shift)
+                    HStack(spacing: 5) {
+                        specialKey("Esc", accessibility: "Escape", code: 53)
+                        specialKey("Tab", accessibility: "Tab", code: 48)
+                        modifier("⌘", "Command", MacKey.command)
+                        modifier("⌥", "Option", MacKey.option)
+                        modifier("⌃", "Control", MacKey.control)
+                        modifier("⇧", "Shift", MacKey.shift)
                         arrow("left", 123)
                         arrow("up", 126)
                         arrow("down", 125)
                         arrow("right", 124)
+                        specialKey("⌦", accessibility: "Forward Delete", code: 117, width: 38)
                     }
                 }
-                .frame(height: 44)
-                Divider().frame(height: 24)
-                Button("Done", action: close).foregroundStyle(.mint).frame(minWidth: 54, minHeight: 44)
+                .frame(height: barHeight)
+                Divider().frame(height: 22).overlay(.white.opacity(0.15))
+                Button("Done", action: close)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.mint)
+                    .frame(minWidth: 48, minHeight: barHeight)
                     .accessibilityLabel("Hide keyboard")
             }
-            .buttonStyle(.plain).font(.system(size: 16, weight: .medium))
+            .buttonStyle(.plain)
             .padding(.horizontal, 8)
         }
         // The iPad keyboard's own hide control can leave the responder active.
@@ -131,15 +162,20 @@ struct RemoteKeyboard: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { note in
             if note.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool != false {
                 softwareKeyboardVisible = true
+                onKeyboardVisibilityChanged?(true)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { note in
             if softwareKeyboardVisible, note.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool != false {
                 softwareKeyboardVisible = false
+                onKeyboardVisibilityChanged?(false)
                 close()
             }
         }
-        .background(Color(white: 0.10))
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Rectangle().fill(.white.opacity(0.14)).frame(height: 0.5)
+        }
         .background { KeyboardFocus(insert: insert, key: send, close: close).frame(width: 1, height: 1) }
     }
 }

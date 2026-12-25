@@ -3,5 +3,20 @@ set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-xcrun swiftc -module-cache-path /tmp/td-mobtests -parse-as-library Sources/{Pairing,MobileLAN,Discovery,MacKey}.swift ../TidalDrift/LocalCast/Security/{SessionCrypto,HostPairing}.swift ../TidalDrift/LocalCast/Transport/MobileMirror.swift Tests/Compatibility.swift -o "$tmp/test"
+xcrun swiftc -module-cache-path /tmp/td-mobtests -parse-as-library Sources/{Pairing,MobileLAN,Discovery,MacKey,ViewportTransform}.swift ../TidalDrift/LocalCast/Security/{SessionCrypto,HostPairing}.swift ../TidalDrift/LocalCast/Transport/MobileMirror.swift Tests/Compatibility.swift -o "$tmp/test"
 "$tmp/test"
+
+platform_dir=$(xcrun --show-sdk-platform-path)
+mkdir -p "$tmp/ViewportTests.xctest/Contents/MacOS"
+xcrun swiftc -module-cache-path /tmp/td-mobtests \
+    -F "$platform_dir/Developer/Library/Frameworks" \
+    -I "$platform_dir/Developer/usr/lib" \
+    -L "$platform_dir/Developer/usr/lib" \
+    -Xlinker -bundle \
+    -framework XCTest \
+    Sources/ViewportTransform.swift \
+    Sources/Pairing.swift \
+    ../TidalDrift/LocalCast/Security/SessionCrypto.swift \
+    Tests/ViewportTransformTests.swift \
+    -o "$tmp/ViewportTests.xctest/Contents/MacOS/ViewportTests"
+xcrun xctest "$tmp/ViewportTests.xctest"

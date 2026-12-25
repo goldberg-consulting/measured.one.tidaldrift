@@ -16,10 +16,50 @@ struct Pairing {
         return (key, proof)
     }
 
+    enum ScrollPhase {
+        static let none: UInt8 = 0
+        static let began: UInt8 = 1
+        static let changed: UInt8 = 2
+        static let ended: UInt8 = 3
+        static let cancelled: UInt8 = 4
+    }
+
+    static func mouseMove(x: Double, y: Double) -> Data {
+        var data = Data([1] as [UInt8])
+        for value in [x, y] {
+            withUnsafeBytes(of: value.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
     static func mouse(down: Bool, right: Bool, x: Double, y: Double) -> Data {
         var data = Data([down ? 2 : 3, right ? 1 : 0] as [UInt8])
         for value in [x, y] {
             withUnsafeBytes(of: value.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    static func scroll(
+        deltaX: Double,
+        deltaY: Double,
+        precise: Bool = true,
+        x: Double,
+        y: Double,
+        phase: UInt8 = ScrollPhase.none,
+        momentumPhase: UInt8 = ScrollPhase.none
+    ) -> Data {
+        var data = Data([6] as [UInt8])
+        for value in [deltaX, deltaY] {
+            withUnsafeBytes(of: value.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+        }
+        data.append(precise ? 1 : 0)
+        for value in [x, y] {
+            withUnsafeBytes(of: value.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+        }
+        if phase != 0 || momentumPhase != 0 {
+            data.append(phase)
+            data.append(momentumPhase)
         }
         return data
     }
