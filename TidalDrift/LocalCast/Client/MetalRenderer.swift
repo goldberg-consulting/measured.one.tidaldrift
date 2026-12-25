@@ -71,6 +71,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         let pixelBuffer: CVImageBuffer
         let isNV12: Bool
         let colorConversion: VideoColorConversion
+        let colorSpace: MetalColorSpaceSelection
         let width: Int
         let height: Int
     }
@@ -130,6 +131,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private var presentationDirty = true
     private var lastErrorTime: CFTimeInterval?
     private var canvasTexture: MTLTexture? // Main thread only
+    private(set) var activeColorSpace: MetalColorSpaceSelection = .srgb // Main thread only
 
     // Decoder and display link share this small inbox, never the GPU canvas.
     private var pendingTiles = PendingCanvasTiles() // frameQueueLock
@@ -205,6 +207,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         sourceWidth = 0
         sourceHeight = 0
         lastDrawableSize = .zero
+        applyColorSpaceIfNeeded(.srgb, on: mtkView)
         frameQueueLock.lock()
         streamGeneration &+= 1
         frameQueue.removeAll()
@@ -615,9 +618,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         mtkView.enableSetNeedsDisplay = false
         mtkView.preferredFramesPerSecond = Self.displayMaxFPS(for: mtkView)
         mtkView.framebufferOnly = true
-        // Capture is normalized to sRGB. Mark the presentation surface so Color
-        // Sync maps it correctly on wide-gamut and external displays.
-        (mtkView.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        // Default to sRGB; per-frame attachments dynamically upgrade the layer
+        // to Display P3 or BT.2020 PQ + EDR when wide-gamut / HDR frames arrive.
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            metalLayer.colorspace = MetalColorSpaceSelection.srgb.cgColorSpace
+            metalLayer.wantsExtendedDynamicRangeContent = false
+        }
         
         if pipelineState != nil {
             logger.info("MetalRenderer initialized successfully")
@@ -782,11 +788,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         guard presentationDirty || view.drawableSize != lastDrawableSize else { return }
         if let canvas = canvasTexture {
             presentationDirty = !presentTexture(canvas, chroma: nil, srcWidth: canvas.width, srcHeight: canvas.height,
-                                                in: view, retain: nil)
+                                                in: view, retain: nil, colorSpace: frame.colorSpace)
         } else {
             presentationDirty = !presentTexture(frame.texture, chroma: frame.chromaTexture,
                                                 srcWidth: frame.width, srcHeight: frame.height,
-                                                in: view, retain: frame, colorConversion: frame.colorConversion)
+                                                in: view, retain: frame, colorConversion: frame.colorConversion,
+                                                colorSpace: frame.colorSpace)
         }
     }
 
@@ -802,13 +809,26 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
+    private func applyColorSpaceIfNeeded(_ selection: MetalColorSpaceSelection, on view: MTKView) {
+        guard selection != activeColorSpace else { return }
+        activeColorSpace = selection
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.colorspace = selection.cgColorSpace
+            metalLayer.wantsExtendedDynamicRangeContent = selection.wantsExtendedDynamicRange
+        }
+        logger.info("🎨 MetalRenderer: Color space → \(selection.colorSpaceName), EDR=\(selection.wantsExtendedDynamicRange)")
+    }
+
     /// Draw a texture to the view's drawable with aspect-ratio letterboxing.
     /// When `chroma` is non-nil the source is NV12 and the YUV->RGB pipeline runs
     /// (luma at index 0, chroma at index 1); otherwise the BGRA pipeline samples
     /// `texture` directly. `retain` is held until the GPU finishes so a recycled
     /// IOSurface can't be overwritten mid-read.
     private func presentTexture(_ texture: MTLTexture, chroma: MTLTexture?, srcWidth: Int, srcHeight: Int,
-                                in view: MTKView, retain: DecodedFrame?, colorConversion: VideoColorConversion? = nil) -> Bool {
+                                in view: MTKView, retain: DecodedFrame?,
+                                colorConversion: VideoColorConversion? = nil,
+                                colorSpace: MetalColorSpaceSelection = .srgb) -> Bool {
+        applyColorSpaceIfNeeded(colorSpace, on: view)
         let pipeline = chroma != nil ? nv12PipelineState : pipelineState
         guard let pipeline,
               let drawable = view.currentDrawable,
@@ -937,6 +957,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             pixelBuffer: imageBuffer,
             isNV12: true,
             colorConversion: VideoColorConversion(imageBuffer: imageBuffer),
+            colorSpace: MetalColorSpaceSelection.resolve(imageBuffer: imageBuffer),
             width: width,
             height: height
         )
@@ -962,6 +983,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             pixelBuffer: imageBuffer,
             isNV12: false,
             colorConversion: VideoColorConversion(imageBuffer: imageBuffer),
+            colorSpace: MetalColorSpaceSelection.resolve(imageBuffer: imageBuffer),
             width: width,
             height: height
         )

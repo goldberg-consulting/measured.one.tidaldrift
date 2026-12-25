@@ -110,6 +110,7 @@ class VideoEncoder {
     private var currentHeight: Int = 0
     private var currentCodec: LocalCastConfiguration.Codec = .h264
     private var currentColorProfile: VideoColorProfile = .sdr8Bit420
+    private var currentColorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
     private var allowAutomaticFallback = true
     private var currentBitrateMbps: Int = 50
     private var currentFps: Int = 60
@@ -157,6 +158,36 @@ class VideoEncoder {
         return currentColorProfile
     }
 
+    var activeColorSpaceMode: LocalCastConfiguration.ColorSpaceMode {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return currentColorSpaceMode
+    }
+
+    static func colorProperties(
+        for mode: LocalCastConfiguration.ColorSpaceMode
+    ) -> (primaries: CFString, transfer: CFString, matrix: CFString) {
+        switch mode {
+        case .srgb:
+            return (
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            )
+        case .displayP3:
+            return (
+                kCVImageBufferColorPrimaries_P3_D65,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            )
+        case .hdr10:
+            return (
+                kCVImageBufferColorPrimaries_ITU_R_2020,
+                kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                kCVImageBufferYCbCrMatrix_ITU_R_2020
+            )
+        }
+    }
+
     deinit {
         // SAFETY: The VTCompressionSession callback holds an unretained pointer to
         // self (passUnretained). We MUST invalidate the session before deallocation
@@ -191,13 +222,16 @@ class VideoEncoder {
         )
     }
 
-    /// Creates a hardware session with an explicit negotiated color profile,
-    /// stepping down through the HEVC profile chain before falling back to H.264.
+    /// Creates a hardware session with an explicit negotiated color profile and
+    /// color space, promoting HDR10 to HEVC Main10 and stepping down cleanly
+    /// before falling back to H.264.
     @discardableResult
     func setup(
         width: Int, height: Int, codec: LocalCastConfiguration.Codec,
         bitrateMbps: Int, fps: Int, quality: Float = 0.8,
-        allowDimensionFallback: Bool = true, colorProfile: VideoColorProfile
+        allowDimensionFallback: Bool = true,
+        colorProfile: VideoColorProfile,
+        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
     ) -> Bool {
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -207,23 +241,34 @@ class VideoEncoder {
               bitrateMbps > 0, bitrateMbps <= 1_000, fps > 0, fps <= 240,
               quality.isFinite, (0...1).contains(quality) else { return false }
 
-        let candidates: [VideoColorProfile] = codec == .hevc ? colorProfile.fallbackChain : [.sdr8Bit420]
-        var prepared: (session: VTCompressionSession, lowLatency: Bool, profile: VideoColorProfile)?
+        // HDR10 PQ requires 10-bit HEVC (Main10); promote automatically on HEVC
+        // and downgrade HDR10 to Display P3 when encoding 8-bit / H.264.
+        let requestedProfile: VideoColorProfile = (codec == .hevc && colorSpaceMode == .hdr10)
+            ? .hevc10Bit420
+            : colorProfile
+        let candidates: [VideoColorProfile] = codec == .hevc ? requestedProfile.fallbackChain : [.sdr8Bit420]
+        var prepared: (session: VTCompressionSession, lowLatency: Bool,
+                       profile: VideoColorProfile, space: LocalCastConfiguration.ColorSpaceMode)?
         for candidate in candidates {
+            let candidateSpace: LocalCastConfiguration.ColorSpaceMode =
+                (colorSpaceMode == .hdr10 && (!candidate.is10Bit || codec != .hevc)) ? .displayP3 : colorSpaceMode
             if let built = createConfiguredSession(
                 width: width, height: height, codec: codec,
-                bitrateMbps: bitrateMbps, fps: fps, quality: quality, colorProfile: candidate
+                bitrateMbps: bitrateMbps, fps: fps, quality: quality,
+                colorProfile: candidate, colorSpaceMode: candidateSpace
             ) {
-                prepared = (built.session, built.lowLatency, candidate)
+                prepared = (built.session, built.lowLatency, candidate, candidateSpace)
                 break
             }
         }
         guard let prepared else {
             if codec == .hevc, allowDimensionFallback {
+                let fallbackSpace: LocalCastConfiguration.ColorSpaceMode = colorSpaceMode == .hdr10 ? .displayP3 : colorSpaceMode
                 return setup(
                     width: width, height: height, codec: .h264,
                     bitrateMbps: bitrateMbps, fps: fps, quality: quality,
-                    allowDimensionFallback: false, colorProfile: .sdr8Bit420
+                    allowDimensionFallback: false, colorProfile: .sdr8Bit420,
+                    colorSpaceMode: fallbackSpace
                 )
             }
             return false
@@ -237,6 +282,7 @@ class VideoEncoder {
         currentHeight = height
         currentCodec = codec
         currentColorProfile = prepared.profile
+        currentColorSpaceMode = prepared.space
         allowAutomaticFallback = allowDimensionFallback
         currentBitrateMbps = bitrateMbps
         currentFps = fps
@@ -244,21 +290,29 @@ class VideoEncoder {
         lastKeyframeTimestamp = .invalid
         keyframeLock.withLock { outputRecovery = VideoOutputRecovery(awaitingSync: true) }
         let profileDesc = codec == .hevc ? "HEVC \(prepared.profile.displayName)" : "H.264 High"
-        logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), lowLatency=\(prepared.lowLatency), profile=\(profileDesc)")
+        logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), lowLatency=\(prepared.lowLatency), profile=\(profileDesc), space=\(prepared.space.rawValue)")
         return true
     }
 
     private func createConfiguredSession(
         width: Int, height: Int, codec: LocalCastConfiguration.Codec,
-        bitrateMbps: Int, fps: Int, quality: Float, colorProfile: VideoColorProfile
+        bitrateMbps: Int, fps: Int, quality: Float,
+        colorProfile: VideoColorProfile,
+        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode
     ) -> (session: VTCompressionSession, lowLatency: Bool)? {
         let vtCodec: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         // Apple's low-latency rate controller silently downgrades HEVC Main42210
         // to 8-bit 4:2:0; standard real-time mode preserves true 10-bit 4:2:2.
         let lowLatencyModes = (codec == .hevc && colorProfile == .hevc10Bit422) ? [false] : [true, false]
-        let imageAttributes: [CFString: Any]? = codec == .hevc
-            ? colorProfile.encoderSourcePixelFormat.map { [kCVPixelBufferPixelFormatTypeKey: $0] }
-            : nil
+        let sourceFormat: OSType?
+        if codec == .hevc && colorSpaceMode == .hdr10 && colorProfile == .hevc10Bit420 {
+            sourceFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        } else if codec == .hevc {
+            sourceFormat = colorProfile.encoderSourcePixelFormat
+        } else {
+            sourceFormat = nil
+        }
+        let imageAttributes: [CFString: Any]? = sourceFormat.map { [kCVPixelBufferPixelFormatTypeKey: $0] }
 
         var createdSession: VTCompressionSession?
         var selectedLowLatency = false
@@ -291,7 +345,8 @@ class VideoEncoder {
         }
         guard configureSession(
             session, codec: codec, bitrateMbps: bitrateMbps, fps: fps,
-            quality: quality, colorProfile: colorProfile, lowLatency: selectedLowLatency
+            quality: quality, colorProfile: colorProfile,
+            colorSpaceMode: colorSpaceMode, lowLatency: selectedLowLatency
         ) else {
             VTCompressionSessionInvalidate(session)
             return nil
@@ -302,7 +357,9 @@ class VideoEncoder {
     private func configureSession(
         _ session: VTCompressionSession, codec: LocalCastConfiguration.Codec,
         bitrateMbps: Int, fps: Int, quality: Float,
-        colorProfile: VideoColorProfile, lowLatency: Bool
+        colorProfile: VideoColorProfile,
+        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode,
+        lowLatency: Bool
     ) -> Bool {
         var hardware: CFTypeRef?
         let hardwareStatus = VTSessionCopyProperty(
@@ -325,6 +382,10 @@ class VideoEncoder {
             logger.warning("Hardware encoder rejected HEVC \(colorProfile.rawValue) profile (\(profileStatus)); stepping down")
             return false
         }
+        let color = Self.colorProperties(for: colorSpaceMode)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: color.primaries)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: color.transfer)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: color.matrix)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Int(Int32.max) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: keyframeIntervalSeconds as CFNumber)
@@ -383,7 +444,8 @@ class VideoEncoder {
             guard setup(width: frameWidth, height: frameHeight, codec: currentCodec,
                         bitrateMbps: currentBitrateMbps, fps: currentFps, quality: currentQuality,
                         allowDimensionFallback: allowAutomaticFallback,
-                        colorProfile: currentColorProfile) else {
+                        colorProfile: currentColorProfile,
+                        colorSpaceMode: currentColorSpaceMode) else {
                 failedAutomaticDimensions = (frameWidth, frameHeight)
                 failureMessage = "Hardware encoding is unavailable at \(frameWidth)x\(frameHeight). Restore the previous resolution or choose a smaller capture size."
                 return

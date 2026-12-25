@@ -4,6 +4,7 @@ struct LocalCastSettingsView: View {
     @AppStorage("localCastQuality") var quality: LocalCastConfiguration.QualityPreset = .ultra
     @AppStorage("localCastCodec") var codec: LocalCastConfiguration.Codec = .hevc
     @AppStorage("localCastColorMode") var colorMode: LocalCastConfiguration.ColorMode = .auto
+    @AppStorage("localCastColorSpaceMode") var colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
     @AppStorage("localCastAdaptive") var adaptiveQuality = true
     @AppStorage("localCastAutoHost") var autoHost = false
     @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
@@ -140,6 +141,16 @@ struct LocalCastSettingsView: View {
                     .help(
                         "HEVC color profile. Auto negotiates 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) "
                         + "when both Macs support it in hardware; falls back to 8-bit 4:2:0 for H.264 or older hardware."
+                    )
+
+                    Picker("Color Space", selection: $colorSpaceMode) {
+                        ForEach(LocalCastConfiguration.ColorSpaceMode.allCases, id: \.self) { space in
+                            Text(space.displayName).tag(space)
+                        }
+                    }
+                    .help(
+                        "sRGB preserves standard color mapping. Display P3 captures and presents wide-gamut colors "
+                        + "accurately. HDR10 (BT.2020 PQ, macOS 15+) captures extended dynamic range with HEVC Main10."
                     )
                     
                     Toggle("Auto-host on launch", isOn: $autoHost)
@@ -299,6 +310,7 @@ struct LocalCastSettingsView: View {
         // (debounced) so changing them while hosting "just works".
         .onChange(of: codec) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: colorMode) { _ in service.scheduleStreamingSettingsApply() }
+        .onChange(of: colorSpaceMode) { _ in service.scheduleStreamingSettingsApply() }
         .onChange(of: maxDimension) { _ in
             service.streamingTuning.maxDimensionOverride = nil
             service.scheduleStreamingSettingsApply()

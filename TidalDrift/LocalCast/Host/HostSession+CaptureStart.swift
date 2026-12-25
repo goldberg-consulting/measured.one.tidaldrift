@@ -14,12 +14,25 @@ extension HostSession {
 
     /// Negotiated color profile for the active viewer, codec, and host hardware.
     var effectiveColorProfile: VideoColorProfile {
-        VideoColorProfile.negotiate(
+        let mode: LocalCastConfiguration.ColorMode =
+            (configuration.colorSpaceMode == .hdr10 && configuration.colorMode == .standard8Bit)
+            ? .highColor10Bit
+            : configuration.colorMode
+        return VideoColorProfile.negotiate(
             codec: effectiveCodec,
-            mode: configuration.colorMode,
+            mode: mode,
             viewerProfile: viewerDisplayProfile,
             viewerAuthenticated: access == .authenticated
         )
+    }
+
+    var effectiveColorSpaceMode: LocalCastConfiguration.ColorSpaceMode {
+        let requested = configuration.colorSpaceMode
+        guard requested == .hdr10 else { return requested }
+        if #available(macOS 15.0, *), effectiveCodec == .hevc, effectiveColorProfile.is10Bit {
+            return .hdr10
+        }
+        return .displayP3
     }
 
     func prepareVideo(width: Int, height: Int, frameRate: Int) throws -> (width: Int, height: Int, fps: Int) {
@@ -28,6 +41,7 @@ extension HostSession {
         pictureHealth.reset()
         let preferred = effectiveCodec
         let negotiatedColor = effectiveColorProfile
+        let negotiatedSpace = effectiveColorSpaceMode
         let tuning = streamingParameters
         let thermal = StreamingThermalPolicy(state: ProcessInfo.processInfo.thermalState,
                                              enabled: configuration.thermalThrottle)
@@ -40,17 +54,20 @@ extension HostSession {
             let fpsLimit = VideoStreamPolicy.fps(120, codec: codec, width: w, height: h)
             let fps = min(requested, fpsLimit)
             let colorProfile: VideoColorProfile = codec == .hevc ? negotiatedColor : .sdr8Bit420
+            let spaceMode: LocalCastConfiguration.ColorSpaceMode =
+                (codec == .hevc || negotiatedSpace != .hdr10) ? negotiatedSpace : .displayP3
             let started: Bool
-            if colorProfile == .sdr8Bit420 {
+            if colorProfile == .sdr8Bit420 && spaceMode == .srgb {
                 started = encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
                                         fps: fps, quality: quality, allowDimensionFallback: false)
             } else {
                 started = encoder.setup(width: w, height: h, codec: codec, bitrateMbps: bitrate,
                                         fps: fps, quality: quality, allowDimensionFallback: false,
-                                        colorProfile: colorProfile)
+                                        colorProfile: colorProfile, colorSpaceMode: spaceMode)
             }
             guard started else { continue }
             captureManager.colorProfile = codec == .hevc ? encoder.activeColorProfile : .sdr8Bit420
+            captureManager.colorSpaceMode = encoder.activeColorSpaceMode
             recordPreparedVideo(width: w, height: h, fpsLimit: fpsLimit, fellBackToH264: codec != preferred)
             forceInitialKeyframes()
             return (w, h, fps)

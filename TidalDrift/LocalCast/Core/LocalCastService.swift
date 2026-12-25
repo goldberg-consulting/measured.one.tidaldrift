@@ -398,6 +398,12 @@ class LocalCastService: ObservableObject {
         } else {
             configuration.colorMode = .auto
         }
+        if let spaceRaw = defaults.string(forKey: "localCastColorSpaceMode"),
+           let spaceMode = LocalCastConfiguration.ColorSpaceMode(rawValue: spaceRaw) {
+            configuration.colorSpaceMode = spaceMode
+        } else {
+            configuration.colorSpaceMode = .srgb
+        }
 
         configuration.requireAuthentication = true
         configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 120

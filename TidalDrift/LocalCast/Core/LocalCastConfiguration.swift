@@ -30,6 +30,23 @@ struct LocalCastConfiguration: Codable {
         }
     }
 
+    /// Capture, encode, and presentation color gamut / dynamic range mode.
+    /// Defaults to `.srgb` to preserve existing color behavior; `.displayP3`
+    /// unlocks wide-gamut colors and `.hdr10` opts into BT.2020 PQ on macOS 15+.
+    enum ColorSpaceMode: String, CaseIterable, Codable, Sendable {
+        case srgb
+        case displayP3
+        case hdr10
+
+        var displayName: String {
+            switch self {
+            case .srgb: return "sRGB (Standard)"
+            case .displayP3: return "Display P3 (Wide Gamut)"
+            case .hdr10: return "HDR10 (BT.2020 PQ)"
+            }
+        }
+    }
+
     enum LatencyMode: String, CaseIterable, Codable {
         case smooth
         case balanced
@@ -71,6 +88,10 @@ struct LocalCastConfiguration: Codable {
     /// upgrades to 10-bit 4:2:2 (Main42210) or 10-bit 4:2:0 (Main10) when both
     /// host encode and authenticated viewer decode support it in hardware.
     var colorMode: ColorMode = .auto
+    /// Capture, encode, and presentation color gamut / dynamic range. Defaults
+    /// to `.srgb` for exact backward compatibility; `.displayP3` enables wide
+    /// gamut and `.hdr10` enables BT.2020 PQ on macOS 15+.
+    var colorSpaceMode: ColorSpaceMode = .srgb
     var targetFrameRate: Int = 60
     /// On by default (matching the settings UI and the service fallback). The
     /// controller only steps bitrate down in response to reported loss and
