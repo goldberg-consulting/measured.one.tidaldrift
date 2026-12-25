@@ -26,6 +26,12 @@ struct CaptureFailurePolicy {
         displayDelay = 1
     }
 
+    /// An automatic settings rollback restores the last working configuration
+    /// immediately rather than waiting behind the normal failure backoff.
+    mutating func allowImmediateRollbackRetry() {
+        retryAfter = 0
+    }
+
     static func isStopRequest(_ error: Error) -> Bool {
         let failure = error as NSError
         guard failure.domain == SCStreamError.errorDomain else { return false }

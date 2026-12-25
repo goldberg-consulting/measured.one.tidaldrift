@@ -172,19 +172,57 @@ class UDPTransport {
     /// each listener's update handler is tracked here (transport queue writes,
     /// any-thread reads). Guarded by `listenerStateLock`.
     private var _listenerStates: [ObjectIdentifier: NWListener.State] = [:]
+    private var _listenerWasReady: Set<ObjectIdentifier> = []
+    private var listenerReadyWaiters: [ObjectIdentifier: (Result<Void, Error>) -> Void] = [:]
+    private var listenerCancelWaiters: [ObjectIdentifier: [() -> Void]] = [:]
     private let listenerStateLock = NSLock()
 
+    private final class OneShotTimeoutGate<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolved = false
+        private var timer: Task<Void, Never>?
+        private let onFinish: (Value) -> Void
+
+        init(onFinish: @escaping (Value) -> Void) {
+            self.onFinish = onFinish
+        }
+
+        func attach(timer: Task<Void, Never>) {
+            let alreadyResolved: Bool = lock.withLock {
+                if resolved { return true }
+                self.timer = timer
+                return false
+            }
+            if alreadyResolved { timer.cancel() }
+        }
+
+        func finish(_ value: Value) {
+            let outcome: (shouldResume: Bool, pending: Task<Void, Never>?) = lock.withLock {
+                guard !resolved else { return (false, nil) }
+                resolved = true
+                let current = timer
+                timer = nil
+                return (true, current)
+            }
+            guard outcome.shouldResume else { return }
+            outcome.pending?.cancel()
+            onFinish(value)
+        }
+    }
+
     /// True when the primary host listener (or every installed listener) has
-    /// terminally died (failed or cancelled while still installed).
-    /// `.setup`/`.waiting`/`.ready` all count as alive so the watchdog cannot
-    /// mistake a listener that is still binding for a dead one and restart-loop.
+    /// terminally died (failed, cancelled, or dropped back to `.waiting` after
+    /// having been `.ready`). Initial `.setup`/`.waiting`/`.ready` count as
+    /// alive so the watchdog cannot mistake a binding listener for a dead one.
     var isListenerDead: Bool {
         listenerStateLock.lock()
         defer { listenerStateLock.unlock() }
         guard !listeners.isEmpty else { return false }
         let isTerminal: (NWListener) -> Bool = { listener in
-            switch self._listenerStates[ObjectIdentifier(listener)] {
+            let id = ObjectIdentifier(listener)
+            switch self._listenerStates[id] {
             case .failed, .cancelled: return true
+            case .waiting: return self._listenerWasReady.contains(id)
             default: return false
             }
         }
@@ -510,6 +548,8 @@ class UDPTransport {
         listenerStateLock.lock()
         listeners = created.map(\.listener)
         _listenerStates = Dictionary(uniqueKeysWithValues: created.map { (ObjectIdentifier($0.listener), .setup) })
+        _listenerWasReady.removeAll()
+        listenerReadyWaiters.removeAll()
         listenerStateLock.unlock()
 
         for (index, entry) in created.enumerated() {
@@ -517,43 +557,142 @@ class UDPTransport {
         }
     }
 
+    /// Bind host UDP listeners and wait until the primary listener is `.ready`.
+    /// Retries briefly on transient EADDRINUSE collisions during rapid
+    /// stop/start cycles so hosting never claims to be live on a wedged socket.
+    func startListeningAndWait(port: UInt16, timeout: TimeInterval = 3.0, retryAttempts: Int = 3) async throws {
+        let attempts = max(1, retryAttempts)
+        var lastError: Error = LocalCastError.connectionFailed("UDP listener did not become ready on port \(port).")
+        for attempt in 1...attempts {
+            try Task.checkCancellation()
+            try startListening(port: port)
+            let primary: NWListener? = listenerStateLock.withLock { listeners.first }
+            guard let primary else {
+                throw LocalCastError.connectionFailed("No UDP listener could be created on port \(port).")
+            }
+            do {
+                try await waitForListenerReady(primary, timeout: timeout)
+                return
+            } catch {
+                lastError = error
+                logger.warning("UDP listener start attempt \(attempt)/\(attempts) on port \(port) did not become ready: \(error.localizedDescription)")
+                await stopListeningAndWait(timeout: 0.5)
+                if attempt < attempts {
+                    try await Task.sleep(nanoseconds: 150_000_000)
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private func waitForListenerReady(_ listener: NWListener, timeout: TimeInterval) async throws {
+        let id = ObjectIdentifier(listener)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let gate = OneShotTimeoutGate<Result<Void, Error>> { continuation.resume(with: $0) }
+            let immediate: Result<Void, Error>? = listenerStateLock.withLock {
+                guard listeners.contains(where: { $0 === listener }) else {
+                    return .failure(CancellationError())
+                }
+                switch _listenerStates[id] {
+                case .ready: return .success(())
+                case .failed(let error), .waiting(let error): return .failure(error)
+                case .cancelled: return .failure(CancellationError())
+                default:
+                    listenerReadyWaiters[id] = { result in gate.finish(result) }
+                    return nil
+                }
+            }
+            if let immediate {
+                gate.finish(immediate)
+                return
+            }
+
+            let timer = Task.detached { [weak self] in
+                let nanos = UInt64(max(1, (timeout * 1_000_000_000).rounded()))
+                try? await Task.sleep(nanoseconds: nanos)
+                self?.listenerStateLock.withLock {
+                    _ = self?.listenerReadyWaiters.removeValue(forKey: id)
+                }
+                gate.finish(.failure(LocalCastError.connectionFailed("Timed out waiting for UDP listener to become ready.")))
+            }
+            gate.attach(timer: timer)
+        }
+    }
+
     private func attachListener(_ listener: NWListener, source: String, isPrimary: Bool) {
         listener.stateUpdateHandler = { [weak self, weak listener] state in
             guard let self, let listener else { return }
-            let id = ObjectIdentifier(listener)
-            self.listenerStateLock.lock()
-            guard self.listeners.contains(where: { $0 === listener }) else {
-                self.listenerStateLock.unlock()
-                return
-            }
-            self._listenerStates[id] = state
-            let allDead = self.listeners.allSatisfy { item in
-                switch self._listenerStates[ObjectIdentifier(item)] {
-                case .failed, .cancelled: return true
-                default: return false
-                }
-            }
-            self.listenerStateLock.unlock()
-            switch state {
-            case .ready:
-                if let boundPort = listener.port {
-                    self.logger.info("UDP transport listening on \(source):\(boundPort.rawValue)")
-                }
-            case .failed(let error):
-                if isPrimary || allDead {
-                    self.logger.error("UDP listener on \(source) failed: \(error.localizedDescription) — notifying owner to rebind")
-                    self.onListenerFailed?()
-                } else {
-                    self.logger.warning("Secondary UDP listener on \(source) failed: \(error.localizedDescription)")
-                }
-            default:
-                break
-            }
+            self.handleListenerStateUpdate(state, for: listener, source: source, isPrimary: isPrimary)
         }
         listener.newConnectionHandler = { [weak self] connection in
             self?.handleIncomingConnection(connection)
         }
         listener.start(queue: queue)
+    }
+
+    private func handleListenerStateUpdate(_ state: NWListener.State, for listener: NWListener, source: String, isPrimary: Bool) {
+        let id = ObjectIdentifier(listener)
+        let transition = listenerStateLock.withLock { () -> (
+            isActive: Bool,
+            readyWaiter: ((Result<Void, Error>) -> Void)?,
+            cancelWaiters: [() -> Void],
+            notifyFailed: Bool
+        ) in
+            let isActive = listeners.contains(where: { $0 === listener })
+            if isActive { _listenerStates[id] = state }
+            switch state {
+            case .ready where isActive:
+                _listenerWasReady.insert(id)
+                return (true, listenerReadyWaiters.removeValue(forKey: id), [], false)
+            case .waiting where isActive:
+                return (true, listenerReadyWaiters.removeValue(forKey: id), [], _listenerWasReady.contains(id) && isPrimary)
+            case .failed where isActive:
+                let allDead = listeners.allSatisfy { item in
+                    switch _listenerStates[ObjectIdentifier(item)] {
+                    case .failed, .cancelled: return true
+                    default: return false
+                    }
+                }
+                return (true, listenerReadyWaiters.removeValue(forKey: id), [], isPrimary || allDead)
+            case .cancelled:
+                let ready = listenerReadyWaiters.removeValue(forKey: id)
+                let cancels = listenerCancelWaiters.removeValue(forKey: id) ?? []
+                _listenerWasReady.remove(id)
+                _listenerStates.removeValue(forKey: id)
+                return (isActive, ready, cancels, false)
+            default:
+                return (isActive, nil, [], false)
+            }
+        }
+
+        if let readyWaiter = transition.readyWaiter {
+            switch state {
+            case .ready: readyWaiter(.success(()))
+            case .waiting(let error), .failed(let error): readyWaiter(.failure(error))
+            default: readyWaiter(.failure(CancellationError()))
+            }
+        }
+        for waiter in transition.cancelWaiters { waiter() }
+        guard transition.isActive else { return }
+
+        switch state {
+        case .ready:
+            if let boundPort = listener.port {
+                logger.info("UDP transport listening on \(source):\(boundPort.rawValue)")
+            }
+        case .waiting(let error) where transition.notifyFailed:
+            logger.error("UDP listener on \(source) fell back to waiting (\(error.localizedDescription)) — notifying owner to rebind")
+            onListenerFailed?()
+        case .failed(let error):
+            if transition.notifyFailed {
+                logger.error("UDP listener on \(source) failed: \(error.localizedDescription) — notifying owner to rebind")
+                onListenerFailed?()
+            } else {
+                logger.warning("Secondary UDP listener on \(source) failed: \(error.localizedDescription)")
+            }
+        default:
+            break
+        }
     }
     
     private func handleIncomingConnection(_ connection: NWConnection) {
@@ -597,9 +736,13 @@ class UDPTransport {
 
         listenerStateLock.lock()
         let activeListeners = listeners
+        let readyWaiters = Array(listenerReadyWaiters.values)
         listeners.removeAll()
+        listenerReadyWaiters.removeAll()
         _listenerStates.removeAll()
+        _listenerWasReady.removeAll()
         listenerStateLock.unlock()
+        for waiter in readyWaiters { waiter(.failure(CancellationError())) }
         activeListeners.forEach { $0.cancel() }
         
         connectionsLock.lock()
@@ -609,6 +752,75 @@ class UDPTransport {
         incomingConnections.removeAll()
         connectionsLock.unlock()
         resetReassemblyState()
+    }
+
+    /// Cancel listeners and connections, then wait (bounded) for Network.framework
+    /// to reach `.cancelled` so an immediate restart on the same UDP port cannot
+    /// collide with a listener that is still closing.
+    func stopListeningAndWait(timeout: TimeInterval = 1.5) async {
+        if plaintextMode != .viewer { sendQueue.sync {} }
+        scheduler()?.stop()
+
+        let cancelGroup = DispatchGroup()
+        let snapshot = listenerStateLock.withLock { () -> (
+            listeners: [NWListener],
+            readyWaiters: [(Result<Void, Error>) -> Void],
+            pending: Int
+        ) in
+            let activeListeners = listeners
+            let readyWaiters = Array(listenerReadyWaiters.values)
+            listeners.removeAll()
+            listenerReadyWaiters.removeAll()
+            var pending = 0
+            for listener in activeListeners {
+                let id = ObjectIdentifier(listener)
+                let alreadyCancelled: Bool
+                if case .cancelled = _listenerStates[id] {
+                    alreadyCancelled = true
+                } else {
+                    alreadyCancelled = false
+                }
+                if !alreadyCancelled {
+                    pending += 1
+                    cancelGroup.enter()
+                    var waiters = listenerCancelWaiters[id] ?? []
+                    waiters.append { cancelGroup.leave() }
+                    listenerCancelWaiters[id] = waiters
+                }
+            }
+            _listenerStates.removeAll()
+            _listenerWasReady.removeAll()
+            return (activeListeners, readyWaiters, pending)
+        }
+
+        for waiter in snapshot.readyWaiters { waiter(.failure(CancellationError())) }
+        snapshot.listeners.forEach { $0.cancel() }
+
+        connectionsLock.withLock {
+            connections.values.forEach { $0.cancel() }
+            connections.removeAll()
+            incomingConnections.values.forEach { $0.cancel() }
+            incomingConnections.removeAll()
+        }
+        resetReassemblyState()
+
+        if snapshot.pending > 0 {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let gate = OneShotTimeoutGate<Void> { continuation.resume() }
+                let timer = Task.detached {
+                    let nanos = UInt64(max(1, (timeout * 1_000_000_000).rounded()))
+                    try? await Task.sleep(nanoseconds: nanos)
+                    gate.finish(())
+                }
+                gate.attach(timer: timer)
+                cancelGroup.notify(queue: queue) {
+                    gate.finish(())
+                }
+            }
+        }
+        await withCheckedContinuation { done in
+            queue.async { done.resume() }
+        }
     }
     
     struct SendDiagnostics {

@@ -75,6 +75,7 @@ class LocalCastService: ObservableObject {
     @Published private(set) var isApplyingSettings = false
     @Published var hostingError: String?
     private var pendingSettingsApply: Task<Void, Never>?
+    private var settingsApplyGeneration: UInt64 = 0
     private var hostingGeneration: UInt64 = 0
     @Published var activeConnections: [LocalCastConnection] = []
     @Published var currentStats: LocalCastStats?
@@ -382,6 +383,12 @@ class LocalCastService: ObservableObject {
             await session.stop()
             throw CancellationError()
         }
+        guard !session.isListenerDead else {
+            await session.stop()
+            throw LocalCastError.connectionFailed(
+                "LocalCast UDP listener could not stay ready on port \(LocalCastConfiguration.hostPort)."
+            )
+        }
         session.updateStreamingQuality(streamingTuning)
         advertiseLocalCast(port: LocalCastConfiguration.hostPort, authEnabled: true)
 
@@ -450,12 +457,20 @@ class LocalCastService: ObservableObject {
     /// transport, and in-flight clipboard transfers.
     func scheduleStreamingSettingsApply() {
         guard isHosting else { return }
+        hostSession?.cancelDimensionUpdate()
         pendingSettingsApply?.cancel()
+        settingsApplyGeneration &+= 1
+        let applyGeneration = settingsApplyGeneration
         pendingSettingsApply = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 600_000_000) } catch { return }
-            guard let self, self.isHosting, let session = self.hostSession else { return }
+            guard let self, self.isHosting, let session = self.hostSession,
+                  applyGeneration == self.settingsApplyGeneration else { return }
             self.isApplyingSettings = true
-            defer { self.isApplyingSettings = false }
+            defer {
+                if applyGeneration == self.settingsApplyGeneration {
+                    self.isApplyingSettings = false
+                }
+            }
             self.reloadConfigurationFromDefaults()
             await session.updateRuntimeConfiguration(self.configuration)
         }
@@ -481,6 +496,11 @@ class LocalCastService: ObservableObject {
         // port (5904). If the old listener is still closing, clients see a
         // transient "host can't be reached".
         let oldSession = hostSession
+        let previousStop = stopTask
+        pendingSettingsApply?.cancel()
+        pendingSettingsApply = nil
+        settingsApplyGeneration &+= 1
+        isApplyingSettings = false
         isHosting = false
         viewerState = .waiting
         isAuthEnabled = false
@@ -488,7 +508,10 @@ class LocalCastService: ObservableObject {
         hostSession = nil
         hostingGeneration &+= 1
         let generation = hostingGeneration
-        stopTask = Task { await oldSession?.stop() }
+        stopTask = Task {
+            await previousStop?.value
+            await oldSession?.stop()
+        }
         await stopTask?.value
         guard generation == hostingGeneration else { return }
         delegate?.localCastDidStopHosting()
@@ -520,6 +543,8 @@ class LocalCastService: ObservableObject {
         hostingGeneration &+= 1
         pendingSettingsApply?.cancel()
         pendingSettingsApply = nil
+        settingsApplyGeneration &+= 1
+        isApplyingSettings = false
         releaseWakeGraceAssertion()
         guard isHosting || isStartingHosting else { return }
         self.isHosting = false
@@ -528,9 +553,11 @@ class LocalCastService: ObservableObject {
         self.shareTargetName = "Entire Desktop"
         stopAdvertisement()
 
+        let previousStop = stopTask
         let session = self.hostSession
         self.hostSession = nil
         stopTask = Task {
+            await previousStop?.value
             await session?.stop()
         }
 

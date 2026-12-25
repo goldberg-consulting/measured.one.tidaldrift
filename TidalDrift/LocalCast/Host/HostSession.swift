@@ -527,21 +527,26 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         if rebuild, isCaptureActive {
             settingsRecovery.remember(configuration: previous, parameters: streamingParameters)
         }
+        if rebuild { cancelDimensionUpdate() }
         var updated = newConfig
         updated.requireAuthentication = previous.requireAuthentication
         updated.inputRateLimit = previous.inputRateLimit
         // Pacing is a session-level choice so switching it never reorders queued frames.
         updated.networkTuning = previous.networkTuning
-        if previous.codec != newConfig.codec {
+        let clearFallback = previous.codec != newConfig.codec
+            || (newConfig.codec == .hevc && (
+                previous.colorMode != newConfig.colorMode
+                    || previous.colorSpaceMode != newConfig.colorSpaceMode
+                    || previous.maxDimensionOverride != newConfig.maxDimensionOverride
+            ))
+        if clearFallback {
             sessionStateLock.withLock { fallbackActive = false; fallbackRequested = false }
         }
         configuration = updated
         if previous.transportProfile != newConfig.transportProfile {
             applyConfiguredTransportProfile()
         } else {
-            profileLock.lock()
-            let autoFastLAN = _fastLANActive && updated.transportProfile == .auto
-            profileLock.unlock()
+            let autoFastLAN = profileLock.withLock { _fastLANActive && updated.transportProfile == .auto }
             transport.fecEnabled = updated.forwardErrorCorrection && !autoFastLAN
         }
         if previous.thermalThrottle != newConfig.thermalThrottle {
@@ -836,9 +841,9 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             // User can manually grant permission via System Settings
         }
 
-        // Start UDP transport first
+        // Start UDP transport first and wait for the primary listener to become ready
         do {
-            try transport.startListening(port: LocalCastConfiguration.hostPort)
+            try await transport.startListeningAndWait(port: LocalCastConfiguration.hostPort)
             logger.info("✅ UDP transport listening on port \(LocalCastConfiguration.hostPort)")
         } catch {
             logger.error("❌ Failed to start UDP transport: \(error.localizedDescription)")
@@ -917,6 +922,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
                 self.logger.error("❌ Failed to start capture for client: \(error.localizedDescription)")
                 guard await self.finishFailedStart(error, claim: claim) else { return }
                 if self.restorePreviousCaptureSettings(after: error) {
+                    self.withCaptureState { self.captureFailurePolicy.allowImmediateRollbackRetry() }
                     self.beginCaptureForClient()
                     return
                 }
@@ -1069,6 +1075,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         restored.maxDimensionOverride = previous.configuration.maxDimensionOverride
         restored.qualityPreset = previous.configuration.qualityPreset
         restored.regionAware = previous.configuration.regionAware
+        restored.matchViewerDisplay = previous.configuration.matchViewerDisplay
         sessionStateLock.withLock {
             storedConfiguration = restored
             fallbackActive = false
@@ -1098,7 +1105,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         }
     }
 
-    private func cancelDimensionUpdate() {
+    func cancelDimensionUpdate() {
         sessionStateLock.lock()
         dimensionUpdateTask?.cancel()
         dimensionUpdateTask = nil
@@ -1128,19 +1135,19 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         stopWindowTracking()
         releaseUserActivityAssertion()
         resetAdaptiveBitrate()
+        resetAuthForNewClient()
+        clearActiveClient()
+
+        // Release port 5904 before awaiting ScreenCaptureKit teardown so a slow
+        // capture stop never leaves a dead session silently swallowing packets.
+        await transport.stopListeningAndWait()
 
         await captureTransitions.run { [weak self] in
             await self?.captureManager.stopCapture()
             self?.virtualDisplay.destroy()
         }
         encoder.invalidate()
-        transport.stopListening()
-        resetAuthForNewClient()
-
-        // Clear input bounds
         inputInjector.captureBounds = nil
-
-        clearActiveClient()
         isRunning = false
         logger.info("Host session stopped")
     }
@@ -1938,26 +1945,34 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
 
         await captureTransitions.run { [weak self] in
             guard let self, self.isRunning, !self.isCapturePaused else { return }
-            let hadCapture = self.withCaptureState { () -> Bool in
-                let had = self.captureActive
-                self.captureActive = false
-                return had
-            }
-            if hadCapture {
+            let state = self.withCaptureState { (hadCapture: self.captureActive, viewerEpoch: self.captureViewerEpoch) }
+            if state.hadCapture {
                 self.stopWindowTracking()
+                self.refiner.cancel()
                 await self.captureManager.stopCapture()
                 self.encoder.invalidate()
+                self.transport.resetMediaPacing()
+                self.pictureHealth.reset()
             }
 
             self.captureTarget = target
             self.logger.info("🎯 Host retargeted capture to: \(String(describing: target))")
+
+            if state.hadCapture {
+                self.withCaptureState {
+                    if self.captureViewerEpoch == state.viewerEpoch {
+                        self.captureActive = false
+                    }
+                }
+            }
+
+            if self.isRunning, self.hasActiveClient, self.authState == .authenticated, !self.isCapturePaused {
+                self.beginCaptureForClient()
+            }
         }
 
-        // Start the new capture now only if a client is actually connected and
-        // authenticated; otherwise beginCaptureForClient runs on next connect
-        // (it enqueues its own transition, so ordering after the stop holds).
-        if hasActiveClient, authState == .authenticated {
-            beginCaptureForClient()
+        if isRunning, hasActiveClient, authState == .authenticated, !isCapturePaused {
+            await captureTransitions.run {}
         }
     }
 

@@ -136,9 +136,11 @@ extension HostSession {
                   usable.contains(where: { $0.displayID != existingVirtual }) {
             // Viewer-matching was turned off while a physical display is present;
             // release the temporary virtual display and return to the physical one.
+            lastVirtualDisplayAttachUptime = ProcessInfo.processInfo.systemUptime
             virtualDisplay.destroy()
+            try await Task.sleep(for: .milliseconds(350))
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            usable = Self.usableDisplays(in: content)
+            usable = Self.usableDisplays(in: content).filter { $0.displayID != existingVirtual }
         }
 
         if usable.isEmpty, allowHeadlessDisplay, virtualDisplay.mayAttemptCreation {

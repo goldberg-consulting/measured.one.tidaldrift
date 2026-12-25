@@ -40,9 +40,31 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     private var appControlPanel: AppControlPanelController?
     var deviceIdentity: String { device.identityKey }
     var canResumeViewing: Bool {
-        !didCleanup && clientSession.connectionPhase != .disconnected && clientSession.authError == nil
-            && clientSession.capturePauseMessage == nil && !clientSession.canRetryPicture
-            && clientSession.connectionPhase != .videoTimeout
+        Self.canResumeViewing(
+            didCleanup: didCleanup,
+            connectionPhase: clientSession.connectionPhase,
+            authError: clientSession.authError,
+            capturePauseMessage: clientSession.capturePauseMessage,
+            canRetryPicture: clientSession.canRetryPicture
+        )
+    }
+
+    static func canResumeViewing(
+        didCleanup: Bool,
+        connectionPhase: ConnectionPhase,
+        authError: String?,
+        capturePauseMessage: String?,
+        canRetryPicture: Bool
+    ) -> Bool {
+        guard !didCleanup, authError == nil, capturePauseMessage == nil, !canRetryPicture else {
+            return false
+        }
+        switch connectionPhase {
+        case .disconnected, .videoTimeout, .firewallBlocked, .noRoute, .authFailed:
+            return false
+        default:
+            return true
+        }
     }
     private var localMonitors: [Any] = []
     private let keyboardTap = RemoteKeyboardTap()
