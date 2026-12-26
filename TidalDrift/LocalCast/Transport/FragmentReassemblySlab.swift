@@ -82,13 +82,19 @@ struct FragmentReassemblySlab {
     /// Store one incoming data fragment. Returns `(accepted, byteDelta)`.
     /// Rejects conflicting duplicates or out-of-range indices.
     mutating func insertData(index: UInt16, payload: Data.SubSequence) -> (accepted: Bool, byteDelta: Int) {
+        payload.withUnsafeBytes { insertData(index: index, bytes: $0) }
+    }
+
+    /// Store one incoming data fragment directly from a raw receive buffer
+    /// (e.g. BSD `recvmsg_x` slab) without allocating an intermediate `Data`.
+    mutating func insertData(index: UInt16, bytes payload: UnsafeRawBufferPointer) -> (accepted: Bool, byteDelta: Int) {
         guard index < totalFragments, !payload.isEmpty else { return (false, 0) }
         let lastIndex = totalFragments - 1
         let isLast = index == lastIndex
         let beforeBytes = storedBytes
 
         if hasFragment(index) {
-            let matches = equalsExisting(index: index, payload: payload)
+            let matches = equalsExisting(index: index, bytes: payload)
             return (matches, 0)
         }
 
@@ -109,10 +115,8 @@ struct FragmentReassemblySlab {
 
         let offset = Int(index) * stride
         slab.withUnsafeMutableBytes { dst in
-            payload.withUnsafeBytes { src in
-                guard let dstBase = dst.baseAddress, let srcBase = src.baseAddress else { return }
-                dstBase.advanced(by: offset).copyMemory(from: srcBase, byteCount: payload.count)
-            }
+            guard let dstBase = dst.baseAddress, let srcBase = payload.baseAddress else { return }
+            dstBase.advanced(by: offset).copyMemory(from: srcBase, byteCount: payload.count)
         }
         if isLast { finalFragmentLength = payload.count }
         markReceived(index)
@@ -186,13 +190,11 @@ struct FragmentReassemblySlab {
         return output
     }
 
-    private func equalsExisting(index: UInt16, payload: Data.SubSequence) -> Bool {
+    private func equalsExisting(index: UInt16, bytes payload: UnsafeRawBufferPointer) -> Bool {
         withFragmentBytes(index) { existing in
             guard existing.count == payload.count else { return false }
-            return payload.withUnsafeBytes { incoming in
-                guard let a = existing.baseAddress, let b = incoming.baseAddress else { return existing.isEmpty }
-                return memcmp(a, b, existing.count) == 0
-            }
+            guard let a = existing.baseAddress, let b = payload.baseAddress else { return existing.isEmpty }
+            return memcmp(a, b, existing.count) == 0
         } ?? false
     }
 }

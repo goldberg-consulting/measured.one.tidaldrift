@@ -47,54 +47,6 @@ extension UDPTransportDelegate {
     func udpTransport(_ transport: UDPTransport, didFailToConnect endpoint: NWEndpoint, message: String) {}
 }
 
-// Fragment header for large packets
-// Format: [frameId: UInt32][fragmentIndex: UInt16][totalFragments: UInt16][payloadLength: UInt16]
-private struct FragmentHeader {
-    static let size = 10  // 4 + 2 + 2 + 2
-    let frameId: UInt32
-    let fragmentIndex: UInt16
-    let totalFragments: UInt16
-    let payloadLength: UInt16
-
-    static func unfragmented(_ payload: Data) -> Data {
-        var datagram = Data(capacity: size + payload.count)
-        let header = FragmentHeader(frameId: 0, fragmentIndex: 0, totalFragments: 1,
-                                    payloadLength: UInt16(payload.count))
-        header.append(into: &datagram)
-        datagram.append(payload)
-        return datagram
-    }
-    
-    /// Append the 10 header bytes (big-endian) directly into `data`. Byte
-    /// appends avoid the four tiny `Data(bytes:)` heap objects the old
-    /// `serialize()` created; at ~10k fragments/sec those temporaries alone
-    /// were ~40k allocations/sec on the send path.
-    func append(into data: inout Data) {
-        data.append(UInt8(truncatingIfNeeded: frameId >> 24))
-        data.append(UInt8(truncatingIfNeeded: frameId >> 16))
-        data.append(UInt8(truncatingIfNeeded: frameId >> 8))
-        data.append(UInt8(truncatingIfNeeded: frameId))
-        data.append(UInt8(truncatingIfNeeded: fragmentIndex >> 8))
-        data.append(UInt8(truncatingIfNeeded: fragmentIndex))
-        data.append(UInt8(truncatingIfNeeded: totalFragments >> 8))
-        data.append(UInt8(truncatingIfNeeded: totalFragments))
-        data.append(UInt8(truncatingIfNeeded: payloadLength >> 8))
-        data.append(UInt8(truncatingIfNeeded: payloadLength))
-    }
-    
-    static func deserialize(_ data: Data) -> FragmentHeader? {
-        guard data.count >= size else { return nil }
-        return data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) -> FragmentHeader? in
-            guard let b = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
-            let fid = UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])
-            let fidx = UInt16(b[4]) << 8 | UInt16(b[5])
-            let ftotal = UInt16(b[6]) << 8 | UInt16(b[7])
-            let plen = UInt16(b[8]) << 8 | UInt16(b[9])
-            return FragmentHeader(frameId: fid, fragmentIndex: fidx, totalFragments: ftotal, payloadLength: plen)
-        }
-    }
-}
-
 /// Owns just the old viewer socket and one wire image during close. All calls,
 /// including completions, are serialized on the old transport's send queue.
 /// The deadline owns this object until it fires, even if the viewer deallocates.
@@ -154,13 +106,13 @@ final class ViewerDisconnectDrain {
 }
 
 class UDPTransport {
-    private let plaintextMode: LocalCastPlaintextMode
+    let plaintextMode: LocalCastPlaintextMode
 
     init(plaintextMode: LocalCastPlaintextMode = .viewer) {
         self.plaintextMode = plaintextMode
     }
 
-    private let logger = Logger(subsystem: "com.tidaldrift", category: "UDPTransport")
+    let logger = Logger(subsystem: "com.tidaldrift", category: "UDPTransport")
     weak var delegate: UDPTransportDelegate?
 
     /// Fires when the listener dies underneath us (sleep tears the socket
@@ -171,13 +123,13 @@ class UDPTransport {
     /// NWListener exposes no public state getter, so the last state seen by
     /// each listener's update handler is tracked here (transport queue writes,
     /// any-thread reads). Guarded by `listenerStateLock`.
-    private var _listenerStates: [ObjectIdentifier: NWListener.State] = [:]
-    private var _listenerWasReady: Set<ObjectIdentifier> = []
-    private var listenerReadyWaiters: [ObjectIdentifier: (Result<Void, Error>) -> Void] = [:]
-    private var listenerCancelWaiters: [ObjectIdentifier: [() -> Void]] = [:]
-    private let listenerStateLock = NSLock()
+    var _listenerStates: [ObjectIdentifier: NWListener.State] = [:]
+    var _listenerWasReady: Set<ObjectIdentifier> = []
+    var listenerReadyWaiters: [ObjectIdentifier: (Result<Void, Error>) -> Void] = [:]
+    var listenerCancelWaiters: [ObjectIdentifier: [() -> Void]] = [:]
+    let listenerStateLock = NSLock()
 
-    private final class OneShotTimeoutGate<Value>: @unchecked Sendable {
+    final class OneShotTimeoutGate<Value>: @unchecked Sendable {
         private let lock = NSLock()
         private var resolved = false
         private var timer: Task<Void, Never>?
@@ -217,6 +169,12 @@ class UDPTransport {
     var isListenerDead: Bool {
         listenerStateLock.lock()
         defer { listenerStateLock.unlock() }
+        #if os(macOS)
+        if !bsdListeners.isEmpty {
+            if let primary = bsdListeners.first, primary.isClosed { return true }
+            return bsdListeners.allSatisfy(\.isClosed)
+        }
+        #endif
         guard !listeners.isEmpty else { return false }
         let isTerminal: (NWListener) -> Bool = { listener in
             let id = ObjectIdentifier(listener)
@@ -233,7 +191,11 @@ class UDPTransport {
     var boundListenerCount: Int {
         listenerStateLock.lock()
         defer { listenerStateLock.unlock() }
+        #if os(macOS)
+        return listeners.count + bsdListeners.count
+        #else
         return listeners.count
+        #endif
     }
     
     /// When set, all outgoing packets are encrypted and incoming packets are decrypted.
@@ -288,14 +250,21 @@ class UDPTransport {
         qParityBuffers.removeValue(forKey: frameId)
     }
     
-    private var listeners: [NWListener] = []
+    var listeners: [NWListener] = []
     private var connections: [String: NWConnection] = [:] // Key by endpoint description for reliable lookup
-    private var incomingConnections: [String: NWConnection] = [:] // Connections from clients (for host to reply on)
-    private let queue = DispatchQueue(label: "com.tidaldrift.localcast.udp", qos: .userInteractive)
-    private let connectionsLock = NSLock()
+    var incomingConnections: [String: NWConnection] = [:] // Connections from clients (for host to reply on)
+    #if os(macOS)
+    var bsdDataPlaneEnabled = true
+    var bsdListeners: [BSDUDPSocket] = []                // Guarded by listenerStateLock
+    var bsdOutgoingSockets: [String: BSDUDPSocket] = [:] // Guarded by connectionsLock
+    var bsdPeerSockets: [String: BSDUDPSocket] = [:]     // Guarded by connectionsLock
+    var bsdDestinations: [String: BSDDestination] = [:]  // Guarded by connectionsLock
+    #endif
+    let queue = DispatchQueue(label: "com.tidaldrift.localcast.udp", qos: .userInteractive)
+    let connectionsLock = NSLock()
     // Explicit viewer departure is terminal. stopListening alone also serves
     // transient address changes during initial connection and remains reusable.
-    private var viewerDeparted = false // connectionsLock
+    var viewerDeparted = false // connectionsLock
 
     /// Keep host idle expiry ordered with packet authentication and delivery.
     func makeReceiveTimer() -> DispatchSourceTimer {
@@ -308,15 +277,23 @@ class UDPTransport {
     /// Per-fragment payload ceiling. Read once per frame in sendFragmented so a
     /// live change only takes effect on the next frame boundary. Guarded by
     /// fragmentLock.
-    private var _maxPayloadSize = UDPTransport.defaultPayloadSize
-    private var maxPayloadSize: Int {
+    var _maxPayloadSize = UDPTransport.defaultPayloadSize
+    var currentMaxPayloadSize: Int {
         fragmentLock.lock(); defer { fragmentLock.unlock() }; return _maxPayloadSize
     }
-    private var frameCounter: UInt32 = 0 // Protected by fragmentLock
+    private var maxPayloadSize: Int { currentMaxPayloadSize }
+    var frameCounter: UInt32 = 0 // Protected by fragmentLock
+
+    func nextFrameId(droppable: Bool) -> UInt32 {
+        fragmentLock.withLock {
+            frameCounter &+= 1
+            return (frameCounter & ~Self.droppableFrameFlag) | (droppable ? Self.droppableFrameFlag : 0)
+        }
+    }
     
     // Fragment reassembly (flat single-allocation slab per in-flight frame)
     private var reassemblySlabs: [UInt32: FragmentReassemblySlab] = [:]
-    private let fragmentLock = NSLock()
+    let fragmentLock = NSLock()
     // Final FEC parity normally arrives *after* the last data fragment. Remember
     // delivered video within a bounded window so parity and duplicates cannot
     // create a second, empty frame that later reports a fictitious loss.
@@ -345,7 +322,7 @@ class UDPTransport {
     // Safety limits for fragment reassembly
     // Quality-focused encoding at 4K can produce keyframes of 2-5 MB.
     // At 1390 bytes/fragment, a 5 MB frame needs ~3,600 fragments.
-    private let maxTotalFragments: UInt16 = 5000  // ~7 MB max per frame
+    let maxTotalFragments: UInt16 = 5000  // ~7 MB max per frame
     private let maxBufferedFrames = 120           // Allow more in-flight frames for high-throughput
     /// Hard ceiling on bytes parked in reassembly across all frames. The
     /// per-frame and frame-count caps alone still allowed an unauthenticated
@@ -374,13 +351,13 @@ class UDPTransport {
     private let pacingFragmentThreshold = 12   // frames at/below this go out unpaced
     private let pacingBatchSize = 16           // fragments per paced burst
     private let pacingGapBaseMicros = 700      // base gap between bursts (~256 Mbps ceiling)
-    private let paceQueue = DispatchQueue(label: "com.tidaldrift.localcast.controlpace", qos: .userInteractive)
+    let paceQueue = DispatchQueue(label: "com.tidaldrift.localcast.controlpace", qos: .userInteractive)
 
     /// Serial queue for the entire outgoing pipeline (serialize, encrypt,
     /// fragment, hand to Network.framework). Keeps this work off callers'
     /// threads, most importantly the VideoToolbox output callback, which must
     /// return promptly for the hardware encoder to keep flowing.
-    private let sendQueue = DispatchQueue(label: "com.tidaldrift.localcast.send", qos: .userInteractive)
+    let sendQueue = DispatchQueue(label: "com.tidaldrift.localcast.send", qos: .userInteractive)
 
     // Adaptive pacing. The client reports drops once per second; drops mean
     // the uplink is shedding our bursts, so widen the inter-burst gap (slower,
@@ -389,9 +366,15 @@ class UDPTransport {
     // overrun, and the gaps only add latency).
     private var _pacingBypassed = false        // guarded by pacingLock
     private var _fastLANEnabled = false        // guarded by pacingLock
+    private var _activeBSDSendBufferBytes = 0  // guarded by pacingLock
     private var pacingGapScale = 1.0           // guarded by pacingLock
     private var pacingCleanTicks = 0           // guarded by pacingLock
-    private let pacingLock = NSLock()
+    let pacingLock = NSLock()
+
+    var activeBSDSendBufferBytes: Int {
+        get { pacingLock.withLock { _activeBSDSendBufferBytes } }
+        set { pacingLock.withLock { _activeBSDSendBufferBytes = max(0, newValue) } }
+    }
 
     var isFastLAN: Bool {
         pacingLock.lock(); defer { pacingLock.unlock() }; return _fastLANEnabled
@@ -476,7 +459,7 @@ class UDPTransport {
     // without a retransmit. Parity reuses the 10-byte fragment header: high bit
     // of `fragmentIndex` marks parity and the next bit marks Q parity, so the
     // base header stays unchanged.
-    private var _fecEnabled = LocalCastConfiguration.forwardErrorCorrectionEnabled()
+    var _fecEnabled = LocalCastConfiguration.forwardErrorCorrectionEnabled()
     var fecEnabled: Bool {
         get { fragmentLock.lock(); defer { fragmentLock.unlock() }; return _fecEnabled }
         set { fragmentLock.lock(); _fecEnabled = newValue; fragmentLock.unlock() }
@@ -497,6 +480,9 @@ class UDPTransport {
     var localPort: UInt16? {
         listenerStateLock.lock()
         defer { listenerStateLock.unlock() }
+        #if os(macOS)
+        if let port = bsdListeners.first?.localPort { return port }
+        #endif
         return listeners.first?.port?.rawValue
     }
     
@@ -521,6 +507,9 @@ class UDPTransport {
     func startListening(port: UInt16) throws {
         guard let route = MetalTrust.shared.current else {
             throw LocalCastError.connectionFailed("No trusted Metal network.")
+        }
+        if bsdDataPlaneEnabled, try startBSDListeners(port: port, route: route) {
+            return
         }
         let nwPort = port == 0 ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: port)!
         let sources = port == 0 ? [route.source] : route.listenerSources
@@ -559,12 +548,15 @@ class UDPTransport {
         var lastError: Error = LocalCastError.connectionFailed("UDP listener did not become ready on port \(port).")
         for attempt in 1...attempts {
             try Task.checkCancellation()
-            try startListening(port: port)
-            let primary: NWListener? = listenerStateLock.withLock { listeners.first }
-            guard let primary else {
-                throw LocalCastError.connectionFailed("No UDP listener could be created on port \(port).")
-            }
             do {
+                try startListening(port: port)
+                if listenerStateLock.withLock({ !bsdListeners.isEmpty }) {
+                    return
+                }
+                let primary: NWListener? = listenerStateLock.withLock { listeners.first }
+                guard let primary else {
+                    throw LocalCastError.connectionFailed("No UDP listener could be created on port \(port).")
+                }
                 try await waitForListenerReady(primary, timeout: timeout)
                 return
             } catch {
@@ -579,147 +571,6 @@ class UDPTransport {
         throw lastError
     }
 
-    private func waitForListenerReady(_ listener: NWListener, timeout: TimeInterval) async throws {
-        let id = ObjectIdentifier(listener)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let gate = OneShotTimeoutGate<Result<Void, Error>> { continuation.resume(with: $0) }
-            let immediate: Result<Void, Error>? = listenerStateLock.withLock {
-                guard listeners.contains(where: { $0 === listener }) else {
-                    return .failure(CancellationError())
-                }
-                switch _listenerStates[id] {
-                case .ready: return .success(())
-                case .failed(let error), .waiting(let error): return .failure(error)
-                case .cancelled: return .failure(CancellationError())
-                default:
-                    listenerReadyWaiters[id] = { result in gate.finish(result) }
-                    return nil
-                }
-            }
-            if let immediate {
-                gate.finish(immediate)
-                return
-            }
-
-            let timer = Task.detached { [weak self] in
-                let nanos = UInt64(max(1, (timeout * 1_000_000_000).rounded()))
-                try? await Task.sleep(nanoseconds: nanos)
-                self?.listenerStateLock.withLock {
-                    _ = self?.listenerReadyWaiters.removeValue(forKey: id)
-                }
-                gate.finish(.failure(LocalCastError.connectionFailed("Timed out waiting for UDP listener to become ready.")))
-            }
-            gate.attach(timer: timer)
-        }
-    }
-
-    private func attachListener(_ listener: NWListener, source: String, isPrimary: Bool) {
-        listener.stateUpdateHandler = { [weak self, weak listener] state in
-            guard let self, let listener else { return }
-            self.handleListenerStateUpdate(state, for: listener, source: source, isPrimary: isPrimary)
-        }
-        listener.newConnectionHandler = { [weak self] connection in
-            self?.handleIncomingConnection(connection)
-        }
-        listener.start(queue: queue)
-    }
-
-    private func handleListenerStateUpdate(_ state: NWListener.State, for listener: NWListener, source: String, isPrimary: Bool) {
-        let id = ObjectIdentifier(listener)
-        let transition = listenerStateLock.withLock { () -> (
-            isActive: Bool,
-            readyWaiter: ((Result<Void, Error>) -> Void)?,
-            cancelWaiters: [() -> Void],
-            notifyFailed: Bool
-        ) in
-            let isActive = listeners.contains(where: { $0 === listener })
-            if isActive { _listenerStates[id] = state }
-            switch state {
-            case .ready where isActive:
-                _listenerWasReady.insert(id)
-                return (true, listenerReadyWaiters.removeValue(forKey: id), [], false)
-            case .waiting where isActive:
-                return (true, listenerReadyWaiters.removeValue(forKey: id), [], _listenerWasReady.contains(id) && isPrimary)
-            case .failed where isActive:
-                let allDead = listeners.allSatisfy { item in
-                    switch _listenerStates[ObjectIdentifier(item)] {
-                    case .failed, .cancelled: return true
-                    default: return false
-                    }
-                }
-                return (true, listenerReadyWaiters.removeValue(forKey: id), [], isPrimary || allDead)
-            case .cancelled:
-                let ready = listenerReadyWaiters.removeValue(forKey: id)
-                let cancels = listenerCancelWaiters.removeValue(forKey: id) ?? []
-                _listenerWasReady.remove(id)
-                _listenerStates.removeValue(forKey: id)
-                return (isActive, ready, cancels, false)
-            default:
-                return (isActive, nil, [], false)
-            }
-        }
-
-        if let readyWaiter = transition.readyWaiter {
-            switch state {
-            case .ready: readyWaiter(.success(()))
-            case .waiting(let error), .failed(let error): readyWaiter(.failure(error))
-            default: readyWaiter(.failure(CancellationError()))
-            }
-        }
-        for waiter in transition.cancelWaiters { waiter() }
-        guard transition.isActive else { return }
-
-        switch state {
-        case .ready:
-            if let boundPort = listener.port {
-                logger.info("UDP transport listening on \(source):\(boundPort.rawValue)")
-            }
-        case .waiting(let error) where transition.notifyFailed:
-            logger.error("UDP listener on \(source) fell back to waiting (\(error.localizedDescription)) — notifying owner to rebind")
-            onListenerFailed?()
-        case .failed(let error):
-            if transition.notifyFailed {
-                logger.error("UDP listener on \(source) failed: \(error.localizedDescription) — notifying owner to rebind")
-                onListenerFailed?()
-            } else {
-                logger.warning("Secondary UDP listener on \(source) failed: \(error.localizedDescription)")
-            }
-        default:
-            break
-        }
-    }
-    
-    private func handleIncomingConnection(_ connection: NWConnection) {
-        guard let peer = ClipboardBulkPeerAddress.hostString(from: connection.endpoint),
-              !LocalLink.candidates([peer]).isEmpty else {
-            connection.cancel()
-            return
-        }
-        let endpointKey = describeEndpoint(connection.endpoint)
-        
-        connectionsLock.lock()
-        incomingConnections[endpointKey] = connection
-        connectionsLock.unlock()
-        
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                self.logger.info("Client connected: \(endpointKey)")
-                self.receive(on: connection, endpointKey: endpointKey)
-                self.delegate?.udpTransport(self, clientDidConnect: connection.endpoint, connection: connection)
-            case .failed(let error):
-                self.logger.error("UDP connection failed: \(error.localizedDescription)")
-                self.removeIncomingConnection(connection, endpointKey: endpointKey)
-            case .cancelled:
-                self.removeIncomingConnection(connection, endpointKey: endpointKey)
-            default:
-                break
-            }
-        }
-        connection.start(queue: queue)
-    }
-    
     #endif
 
     func stopListening() {
@@ -727,6 +578,10 @@ class UDPTransport {
         // close nor a second stop from deinit waits for Network.framework.
         if plaintextMode != .viewer { sendQueue.sync {} }
         scheduler()?.stop()
+
+        #if os(macOS)
+        detachAllBSDSockets().forEach { $0.close() }
+        #endif
 
         listenerStateLock.lock()
         let activeListeners = listeners
@@ -756,6 +611,16 @@ class UDPTransport {
         scheduler()?.stop()
 
         let cancelGroup = DispatchGroup()
+        var pendingCancels = 0
+        #if os(macOS)
+        let bsdToClose = detachAllBSDSockets()
+        for sock in bsdToClose {
+            pendingCancels += 1
+            cancelGroup.enter()
+            sock.close { cancelGroup.leave() }
+        }
+        #endif
+
         let snapshot = listenerStateLock.withLock { () -> (
             listeners: [NWListener],
             readyWaiters: [(Result<Void, Error>) -> Void],
@@ -786,6 +651,7 @@ class UDPTransport {
             _listenerWasReady.removeAll()
             return (activeListeners, readyWaiters, pending)
         }
+        pendingCancels += snapshot.pending
 
         for waiter in snapshot.readyWaiters { waiter(.failure(CancellationError())) }
         snapshot.listeners.forEach { $0.cancel() }
@@ -798,7 +664,7 @@ class UDPTransport {
         }
         resetReassemblyState()
 
-        if snapshot.pending > 0 {
+        if pendingCancels > 0 {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 let gate = OneShotTimeoutGate<Void> { continuation.resume() }
                 let timer = Task.detached {
@@ -835,13 +701,9 @@ class UDPTransport {
     /// Called before hosting starts. Keeping settings fixed for a session avoids
     /// flushing a queued keyframe as a burst when the user switches tuning off.
     func configureNetworkTuning(_ options: NetworkTuning) {
-        tuningLock.lock()
-        let old = mediaScheduler
-        collectSendDiagnostics = options.diagnostics
-        diagnostics = SendDiagnostics()
         // Even when custom tuning is off, one ordered queue keeps small deltas
         // and tiles behind a large keyframe still draining in paced bursts.
-        mediaScheduler = MediaSendScheduler(settings: options, send: { [weak self] batch, connection in
+        let next = MediaSendScheduler(settings: options, send: { [weak self] batch, connection in
             self?.sendBurst(batch[...], on: connection)
         }, dropped: { [weak self] in
             guard let self else { return }
@@ -852,21 +714,38 @@ class UDPTransport {
             guard let self else { return }
             self.delegate?.udpTransportNeedsMediaRefresh(self)
         })
+        #if os(macOS)
+        configureBSDSchedulerHandlers(on: next)
+        #endif
+        tuningLock.lock()
+        let old = mediaScheduler
+        collectSendDiagnostics = options.diagnostics
+        diagnostics = SendDiagnostics()
+        mediaScheduler = next
         tuningLock.unlock()
         old?.stop()
+    }
+
+    func recordSentDiagnostics(datagrams: Int, failures: Int) {
+        tuningLock.lock()
+        if collectSendDiagnostics {
+            diagnostics.datagrams += datagrams
+            diagnostics.localSendFailures += failures
+        }
+        tuningLock.unlock()
     }
 
     func resetMediaPacing() {
         sendQueue.async { [weak self] in self?.scheduler()?.reset() }
     }
 
-    private func scheduler() -> MediaSendScheduler? {
+    func scheduler() -> MediaSendScheduler? {
         tuningLock.lock(); defer { tuningLock.unlock() }
         return mediaScheduler
     }
 
-    private let statsLock = NSLock()
-    private var _sendCount = 0
+    let statsLock = NSLock()
+    var _sendCount = 0
     private var _receiveCount = 0
     
     /// Send packet using a specific connection (for replying on incoming connections).
@@ -904,23 +783,33 @@ class UDPTransport {
         }
     }
 
+    func mediaFrameKind(for type: LocalCastPacket.PacketType, isKeyFrame: Bool) -> MediaSendScheduler.FrameKind? {
+        switch type {
+        case .videoFrame: return isKeyFrame ? .keyFrame : .dependent
+        case .tileUpdate: return .dependent
+        case .refinement: return .refinement
+        default: return nil
+        }
+    }
+
     private func performSend(packet: LocalCastPacket, on connection: NWConnection, key: SymmetricKey?, isKeyFrame: Bool) {
-        let raw = packet.serialize()
+        let header = packet.serializeHeader()
         statsLock.lock()
         _sendCount += 1
         let count = _sendCount
         statsLock.unlock()
 
-        // Encrypt or wrap with plaintext flag
+        // Encrypt or wrap with plaintext flag directly from [header | payload]
+        // without materializing a concatenated plaintext frame copy first.
         let data: Data
         if let key {
-            guard let encrypted = SessionCrypto.encrypt(raw, using: key) else {
+            guard let encrypted = SessionCrypto.encrypt(header: header, payload: packet.payload, using: key) else {
                 logger.error("Failed to encrypt packet of type \(packet.type.rawValue)")
                 return
             }
             data = encrypted
         } else {
-            data = SessionCrypto.wrapPlaintext(raw)
+            data = SessionCrypto.wrapPlaintext(header: header, payload: packet.payload)
         }
         
         // Log non-video packets (input events, heartbeats, etc.)
@@ -938,13 +827,7 @@ class UDPTransport {
         // Check if we need to fragment. Only video frames are "droppable" by the
         // receiver's drop-to-newest reassembly; tiles and control packets must
         // be delivered whole (a lost tile is healed by periodic refresh instead).
-        let media: MediaSendScheduler.FrameKind?
-        switch packet.type {
-        case .videoFrame: media = isKeyFrame ? .keyFrame : .dependent
-        case .tileUpdate: media = .dependent
-        case .refinement: media = .refinement
-        default: media = nil
-        }
+        let media = mediaFrameKind(for: packet.type, isKeyFrame: isKeyFrame)
         if packet.type != .mtuProbe, data.count + FragmentHeader.size > maxPayloadSize {
             sendFragmented(data: data, on: connection, droppable: packet.type == .videoFrame,
                            media: media)
@@ -1104,16 +987,23 @@ class UDPTransport {
     ) -> Data {
         let start = fragmentIndex * payloadSize
         let end = min(start + payloadSize, data.count)
-        let fragmentPayload = data[start..<end]
+        let length = end - start
         let header = FragmentHeader(
             frameId: frameId,
             fragmentIndex: UInt16(fragmentIndex),
             totalFragments: totalFragments,
-            payloadLength: UInt16(fragmentPayload.count)
+            payloadLength: UInt16(length)
         )
-        var fragmentData = Data(capacity: FragmentHeader.size + fragmentPayload.count)
-        header.append(into: &fragmentData)
-        fragmentData.append(fragmentPayload)
+        var fragmentData = Data(count: FragmentHeader.size + length)
+        fragmentData.withUnsafeMutableBytes { dst in
+            guard let dstBase = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            header.write(into: dstBase)
+            data.withUnsafeBytes { src in
+                guard let srcBase = src.baseAddress, length > 0 else { return }
+                UnsafeMutableRawPointer(dstBase.advanced(by: FragmentHeader.size))
+                    .copyMemory(from: srcBase.advanced(by: start), byteCount: length)
+            }
+        }
         return fragmentData
     }
 
@@ -1160,43 +1050,50 @@ class UDPTransport {
         return (pData, qData)
     }
 
-    private func profilePacing(dataCount: Int, sendCount: Int, payloadSize: Int) -> MediaSendScheduler.ProfilePacing {
+    func profilePacing(dataCount: Int, sendCount: Int, payloadSize: Int) -> MediaSendScheduler.ProfilePacing {
         pacingLock.lock(); defer { pacingLock.unlock() }
         if _pacingBypassed { return .immediate }
         if _fastLANEnabled {
-            // Ordinary frames go out in one batch. For large keyframes keep
-            // bursts near 90 KB even if the validated MTU supports jumbo frames.
-            guard sendCount > Self.fastLANPacedThreshold else { return .immediate }
-            return .init(batchSize: max(8, Self.fastLANBatchBytes / payloadSize), gapMicros: Self.fastLANGapMicros)
+            return Self.fastLANPacing(
+                sendCount: sendCount,
+                payloadSize: payloadSize,
+                bsdSendBufferBytes: _activeBSDSendBufferBytes
+            )
         }
         guard dataCount > pacingFragmentThreshold else { return .immediate }
         return .init(batchSize: pacingBatchSize, gapMicros: Int(Double(pacingGapBaseMicros) * pacingGapScale))
     }
 
-    /// Hand a run of datagrams to Network.framework in one batch. `batch`
-    /// lets the framework coalesce the enqueues into fewer trips through the
-    /// socket layer, and `.idempotent` skips allocating and dispatching a
-    /// completion closure per fragment. At 200+ Mbps that is tens of
-    /// thousands of closures per second saved on the send path; a failed
-    /// datagram is indistinguishable from a lost one anyway, and the receiver
-    /// drives recovery.
-    private func sendBurst(_ fragments: ArraySlice<Data>, on connection: NWConnection) {
-        tuningLock.lock()
-        let observe = collectSendDiagnostics
-        if observe { diagnostics.datagrams += fragments.count }
-        tuningLock.unlock()
+    /// Compute Fast LAN burst pacing. When backed by a large BSD `SO_SNDBUF`
+    /// (>= 2 MB), lift the 90 KB / 250 µs software micro-pacing threshold so
+    /// 4K/5K keyframes transmit at wire speed without 6-10 ms `asyncAfter`
+    /// stalls, falling back to large ~1 MB bursts only if a frame exceeds half
+    /// the granted socket send buffer.
+    static func fastLANPacing(
+        sendCount: Int,
+        payloadSize: Int,
+        bsdSendBufferBytes: Int
+    ) -> MediaSendScheduler.ProfilePacing {
+        if bsdSendBufferBytes >= bsdLargeSendBufferMinBytes {
+            let frameBytes = sendCount * payloadSize
+            let immediateCeiling = min(bsdSendBufferBytes / 2, bsdFastLANImmediateCeilingBytes)
+            guard frameBytes > immediateCeiling else { return .immediate }
+            let batchBytes = max(fastLANBatchBytes, min(bsdSendBufferBytes / 4, bsdFastLANRelaxedBatchCapBytes))
+            return .init(batchSize: max(16, batchBytes / max(1, payloadSize)), gapMicros: bsdFastLANRelaxedGapMicros)
+        }
+        guard sendCount > fastLANPacedThreshold else { return .immediate }
+        return .init(batchSize: max(8, fastLANBatchBytes / max(1, payloadSize)), gapMicros: fastLANGapMicros)
+    }
+
+    /// Hand a run of datagrams to Network.framework in one batch. Always keep
+    /// `.idempotent` sends even when diagnostics are enabled so we count
+    /// datagrams once per batch instead of allocating 13k-36k `.contentProcessed`
+    /// closures/sec on the video hot path.
+    func sendBurst(_ fragments: ArraySlice<Data>, on connection: NWConnection) {
+        recordSentDiagnostics(datagrams: fragments.count, failures: 0)
         connection.batch {
             for fragment in fragments {
-                if observe {
-                    connection.send(content: fragment, completion: .contentProcessed { [weak self] error in
-                        guard error != nil, let self else { return }
-                        self.tuningLock.lock()
-                        self.diagnostics.localSendFailures += 1
-                        self.tuningLock.unlock()
-                    })
-                } else {
-                    connection.send(content: fragment, completion: .idempotent)
-                }
+                connection.send(content: fragment, completion: .idempotent)
             }
         }
     }
@@ -1204,15 +1101,20 @@ class UDPTransport {
     /// Fast LAN micro-pacing constants. Frames at or below the threshold are
     /// sent unpaced (lowest latency); larger frames drain in byte-budgeted
     /// bursts. 256 fragments ≈ 350 KB at the default payload size, comfortably
-    /// above any P-frame at 150-400 Mbps, so only keyframes are paced.
+    /// above any P-frame at 150-400 Mbps, so only keyframes are paced on
+    /// default-sized buffers; large BSD send buffers lift this ceiling to 4 MB.
     private static let fastLANPacedThreshold = 256
     private static let fastLANGapMicros = 250
     private static let fastLANBatchBytes = 90_000
+    static let bsdLargeSendBufferMinBytes = 2 * 1024 * 1024
+    static let bsdFastLANImmediateCeilingBytes = 4_000_000
+    static let bsdFastLANRelaxedBatchCapBytes = 1_000_000
+    static let bsdFastLANRelaxedGapMicros = 100
 
     /// Notify the host that a video frame exceeded the receiver's fragment cap,
     /// rate-limited so a run of oversized keyframes produces at most a few
     /// signals per second. Runs on the send queue.
-    private func signalOverCapacity(fragments: Int, limit: Int) {
+    func signalOverCapacity(fragments: Int, limit: Int) {
         overCapacityLock.lock()
         let now = Date()
         let shouldSignal = now.timeIntervalSince(lastOverCapacitySignal) >= Self.overCapacityMinInterval
@@ -1311,6 +1213,17 @@ class UDPTransport {
 
     func send(packet: LocalCastPacket, to endpoint: NWEndpoint, forcePlaintext: Bool = false, isKeyFrame: Bool = false) {
         let endpointKey = describeEndpoint(endpoint)
+        #if os(macOS)
+        if trySendViaBSD(
+            packet: packet,
+            to: endpoint,
+            endpointKey: endpointKey,
+            forcePlaintext: forcePlaintext,
+            isKeyFrame: isKeyFrame
+        ) {
+            return
+        }
+        #endif
         if plaintextMode == .viewer, packet.type == .disconnect {
             disconnectViewer(packet, endpointKey: endpointKey)
             return
@@ -1429,7 +1342,7 @@ class UDPTransport {
         connectionsLock.unlock()
     }
     
-    private func receive(on connection: NWConnection, endpointKey: String) {
+    func receive(on connection: NWConnection, endpointKey: String) {
         connection.receiveMessage { [weak self] data, context, isComplete, error in
             guard let self = self else { return }
             
@@ -1444,9 +1357,9 @@ class UDPTransport {
     }
     
     /// Decrypt, parse and hand a complete (unfragmented) datagram to the delegate.
-    private func deliverUnfragmented(_ data: Data, count: Int, from endpoint: NWEndpoint) {
-        guard let (packet, wasAuthenticated) = decryptAndParse(data) else {
-            lcDebug("⚠️ UDPTransport: Could not parse packet (\(data.count) bytes)")
+    private func deliverUnfragmented(_ bytes: UnsafeRawBufferPointer, count: Int, from endpoint: NWEndpoint) {
+        guard let (packet, wasAuthenticated) = decryptAndParse(bytes) else {
+            lcDebug("⚠️ UDPTransport: Could not parse packet (\(bytes.count) bytes)")
             return
         }
         if packet.type != .videoFrame {
@@ -1467,7 +1380,7 @@ class UDPTransport {
     /// a frame could "complete" with a real fragment missing and hand the
     /// decoder (keyless sessions) a corrupted access unit. A fragment whose
     /// totalFragments disagrees with the frame as first seen is stale or forged.
-    private func storeFragmentLocked(_ header: FragmentHeader, payload: Data.SubSequence,
+    private func storeFragmentLocked(_ header: FragmentHeader, bytes payload: UnsafeRawBufferPointer,
                                      realFrameId: UInt32, droppable: Bool) -> Bool {
         let isParity = (header.fragmentIndex & Self.fecParityFlag) != 0
         let blockCount = (Int(header.totalFragments) + Self.fecBlockSize - 1) / Self.fecBlockSize
@@ -1493,21 +1406,22 @@ class UDPTransport {
         // frame's flat reassembly slab.
         if isParity {
             let isQParity = (header.fragmentIndex & Self.fecQParityFlag) != 0
+            let copy = Data(payload)
             if isQParity {
                 if qParityBuffers[realFrameId] == nil { qParityBuffers[realFrameId] = [:] }
-                if let existing = qParityBuffers[realFrameId]?[blockIndex] { return existing == payload }
-                bufferedFragmentBytes += payload.count
-                qParityBuffers[realFrameId]?[blockIndex] = Data(payload)
+                if let existing = qParityBuffers[realFrameId]?[blockIndex] { return existing == copy }
+                bufferedFragmentBytes += copy.count
+                qParityBuffers[realFrameId]?[blockIndex] = copy
             } else {
                 if parityBuffers[realFrameId] == nil { parityBuffers[realFrameId] = [:] }
-                if let existing = parityBuffers[realFrameId]?[blockIndex] { return existing == payload }
-                bufferedFragmentBytes += payload.count
-                parityBuffers[realFrameId]?[blockIndex] = Data(payload)
+                if let existing = parityBuffers[realFrameId]?[blockIndex] { return existing == copy }
+                bufferedFragmentBytes += copy.count
+                parityBuffers[realFrameId]?[blockIndex] = copy
             }
             recoverBlock(realFrameId, blockIndex: blockIndex, totalFragments: Int(header.totalFragments))
         } else {
             guard var slab = reassemblySlabs[realFrameId] else { return false }
-            let result = slab.insertData(index: header.fragmentIndex, payload: payload)
+            let result = slab.insertData(index: header.fragmentIndex, bytes: payload)
             guard result.accepted else { return false }
             reassemblySlabs[realFrameId] = slab
             bufferedFragmentBytes += result.byteDelta
@@ -1519,23 +1433,30 @@ class UDPTransport {
     /// Serialized by the transport queue. Tests replay complete datagrams here
     /// to exercise reassembly, authentication and delivery together.
     func handleReceivedData(_ data: Data, from endpoint: NWEndpoint) {
+        data.withUnsafeBytes { handleReceivedDatagram($0, from: endpoint) }
+    }
+
+    /// Zero-copy datagram ingress shared by `NWConnection` and BSD `recvmsg_x`.
+    /// Data fragments copy directly from the receive buffer into the frame's
+    /// flat `FragmentReassemblySlab` with zero per-fragment `Data` allocation.
+    func handleReceivedDatagram(_ bytes: UnsafeRawBufferPointer, from endpoint: NWEndpoint) {
         statsLock.lock()
         _receiveCount += 1
         let count = _receiveCount
         statsLock.unlock()
         
         if count <= 10 || count % 500 == 0 {
-            lcDebug("📨 UDPTransport: handleReceivedData #\(count), \(data.count) bytes from \(describeEndpoint(endpoint))")
+            lcDebug("📨 UDPTransport: handleReceivedData #\(count), \(bytes.count) bytes from \(describeEndpoint(endpoint))")
         }
         
         // Parse fragment header. A payload without one is a raw packet from an
         // older build.
-        guard let header = FragmentHeader.deserialize(data) else {
-            deliverUnfragmented(data, count: count, from: endpoint)
+        guard let header = FragmentHeader.deserialize(bytes) else {
+            deliverUnfragmented(bytes, count: count, from: endpoint)
             return
         }
         
-        let payload = data.dropFirst(FragmentHeader.size)
+        let payload = UnsafeRawBufferPointer(rebasing: bytes[FragmentHeader.size...])
         guard !payload.isEmpty, payload.count == Int(header.payloadLength),
               payload.count <= Self.jumboPayloadSize - FragmentHeader.size else { return }
 
@@ -1593,7 +1514,7 @@ class UDPTransport {
             return
         }
 
-        guard storeFragmentLocked(header, payload: payload, realFrameId: realFrameId, droppable: droppable) else {
+        guard storeFragmentLocked(header, bytes: payload, realFrameId: realFrameId, droppable: droppable) else {
             fragmentLock.unlock()
             return
         }
@@ -1879,34 +1800,39 @@ class UDPTransport {
     /// plaintext is accepted only before key establishment (the auth handshake
     /// phase, or sessions that never set a key).
     private func decryptAndParse(_ data: Data) -> (packet: LocalCastPacket, wasAuthenticated: Bool)? {
-        guard !data.isEmpty else { return nil }
+        data.withUnsafeBytes { decryptAndParse($0) }
+    }
+
+    private func decryptAndParse(_ bytes: UnsafeRawBufferPointer) -> (packet: LocalCastPacket, wasAuthenticated: Bool)? {
+        guard !bytes.isEmpty else { return nil }
         let key = sessionKey
-        
-        if data[data.startIndex] == SessionCrypto.encryptedFlag {
-            // Encrypted payload — need session key
-            guard let key = key else {
+
+        if bytes[0] == SessionCrypto.encryptedFlag {
+            guard let key else {
                 logger.warning("Received encrypted packet but no session key set")
                 return nil
             }
-            guard let decrypted = SessionCrypto.decrypt(data, using: key) else {
-                logger.warning("Failed to decrypt packet (\(data.count) bytes)")
+            guard let decrypted = SessionCrypto.decrypt(bytes, using: key) else {
+                logger.warning("Failed to decrypt packet (\(bytes.count) bytes)")
                 return nil
             }
             guard let packet = LocalCastPacket.deserialize(decrypted) else { return nil }
             return (packet, true)
         }
-        
+
         guard key == nil else {
             logger.warning("Rejected non-encrypted packet after session key establishment")
             return nil
         }
-        guard data[data.startIndex] == SessionCrypto.plaintextFlag,
-              let unwrapped = SessionCrypto.unwrapPlaintext(data),
-              let packet = LocalCastPacket.deserialize(unwrapped) else { return nil }
+        guard bytes[0] == SessionCrypto.plaintextFlag, bytes.count > 1 else { return nil }
+        // Copy plaintext payloads out of the temporary receive buffer so
+        // `LocalCastPacket.payload` owns its memory past `recvmsg_x` reuse.
+        let owned = Data(UnsafeRawBufferPointer(rebasing: bytes[1...]))
+        guard let packet = LocalCastPacket.deserialize(owned) else { return nil }
         return (packet, false)
     }
     
-    private func removeIncomingConnection(_ connection: NWConnection, endpointKey: String) {
+    func removeIncomingConnection(_ connection: NWConnection, endpointKey: String) {
         connectionsLock.lock()
         if incomingConnections[endpointKey] === connection {
             incomingConnections.removeValue(forKey: endpointKey)
@@ -1914,7 +1840,7 @@ class UDPTransport {
         connectionsLock.unlock()
     }
     
-    private func describeEndpoint(_ endpoint: NWEndpoint) -> String {
+    func describeEndpoint(_ endpoint: NWEndpoint) -> String {
         switch endpoint {
         case .hostPort(let host, let port):
             return "\(host):\(port)"
