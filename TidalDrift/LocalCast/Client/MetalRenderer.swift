@@ -99,21 +99,70 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private var playback = VideoPlaybackClock()
     private var frameCount = 0
 
+    private var _explicitLatencyMode: LocalCastConfiguration.LatencyMode? =
+        LocalCastConfiguration.explicitLatencyMode()
+    private var _fastLANActive = false
     private var _latencyMode: LocalCastConfiguration.LatencyMode =
-        LocalCastConfiguration.latencyMode()
+        LocalCastConfiguration.effectiveLatencyMode(fastLANActive: false)
     var latencyMode: LocalCastConfiguration.LatencyMode {
         get { frameQueueLock.lock(); defer { frameQueueLock.unlock() }; return _latencyMode }
         set {
             frameQueueLock.lock()
-            _latencyMode = newValue
-            playback = VideoPlaybackClock()
-            let cap = VideoPlaybackClock.capacity(newValue)
-            if frameQueue.count > cap {
-                if collectNetworkDetails { presentationSkips += frameQueue.count - cap }
-                frameQueue.removeFirst(frameQueue.count - cap)
-            }
+            _explicitLatencyMode = newValue
+            applyLatencyModeLocked(newValue)
             frameQueueLock.unlock()
         }
+    }
+
+    var isFastLANActive: Bool {
+        frameQueueLock.withLock { _fastLANActive }
+    }
+
+    /// Update whether Fast LAN transport mode is active. When the user has not
+    /// explicitly overridden the latency mode, Fast LAN auto-selects `.low`
+    /// pacing and Wi-Fi / resilient links return to `.balanced`.
+    func setFastLANActive(_ active: Bool) {
+        frameQueueLock.lock()
+        defer { frameQueueLock.unlock() }
+        guard _fastLANActive != active else { return }
+        _fastLANActive = active
+        let resolved = LocalCastConfiguration.effectiveLatencyMode(
+            fastLANActive: active,
+            explicitChoice: _explicitLatencyMode
+        )
+        applyLatencyModeLocked(resolved)
+    }
+
+    /// Set an explicit user latency mode override, or `nil` for Auto (Fast LAN `.low`).
+    func setExplicitLatencyMode(_ mode: LocalCastConfiguration.LatencyMode?) {
+        frameQueueLock.lock()
+        defer { frameQueueLock.unlock() }
+        _explicitLatencyMode = mode
+        let resolved = LocalCastConfiguration.effectiveLatencyMode(
+            fastLANActive: _fastLANActive,
+            explicitChoice: mode
+        )
+        applyLatencyModeLocked(resolved)
+    }
+
+    /// Caller holds `frameQueueLock`.
+    private func applyLatencyModeLocked(_ newValue: LocalCastConfiguration.LatencyMode) {
+        guard _latencyMode != newValue else { return }
+        _latencyMode = newValue
+        playback = VideoPlaybackClock()
+        let cap = VideoPlaybackClock.capacity(newValue)
+        if frameQueue.count > cap {
+            if collectNetworkDetails { presentationSkips += frameQueue.count - cap }
+            frameQueue.removeFirst(frameQueue.count - cap)
+        }
+    }
+
+    var playbackPhaseError: TimeInterval {
+        frameQueueLock.withLock { playback.phaseError }
+    }
+
+    var measuredDisplayInterval: TimeInterval? {
+        frameQueueLock.withLock { playback.displayInterval }
     }
 
     // MARK: - Presentation & off-main-thread state
@@ -132,9 +181,15 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private var _sourceWidth: Int = 0
     private var _sourceHeight: Int = 0
     private var _currentDrawableSize: CGSize = .zero
+    private var _immediatePresentRequested: Bool = LocalCastConfiguration.immediatePresentEnabled()
+    private var _effectiveDisplaySyncEnabled = true
 
     var lastPresentationTime: TimeInterval? {
         presentationLock.withLock { _lastPresentationTime }
+    }
+
+    var lastPresentationTimingError: TimeInterval? {
+        presentationLock.withLock { presentation.lastPresentationTimingError }
     }
 
     var displayedSequence: UInt32? {
@@ -145,7 +200,57 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         presentationLock.withLock { _activeColorSpace }
     }
 
+    var immediatePresentRequested: Bool {
+        presentationLock.withLock { _immediatePresentRequested }
+    }
+
+    var isImmediatePresentActive: Bool {
+        presentationLock.withLock { !_effectiveDisplaySyncEnabled }
+    }
+
     var usesDedicatedRenderThread: Bool { displayDriver != nil }
+
+    func setImmediatePresent(_ enabled: Bool, displayCapabilities: DisplayRefreshCapabilities? = nil) {
+        presentationLock.withLock { _immediatePresentRequested = enabled }
+        if let displayCapabilities {
+            applyDisplaySyncPolicy(for: displayCapabilities)
+        } else {
+            applyDisplaySyncPolicyForCurrentScreen()
+        }
+    }
+
+    func applyDisplaySyncPolicy(for capabilities: DisplayRefreshCapabilities) {
+        let syncEnabled: Bool = presentationLock.withLock {
+            let resolved = capabilities.displaySyncEnabled(immediatePresentRequested: _immediatePresentRequested)
+            _effectiveDisplaySyncEnabled = resolved
+            return resolved
+        }
+        let applyLayer = { [weak self] in
+            guard let self else { return }
+            let layer = self.metalLayer ?? (self.mtkView?.layer as? CAMetalLayer)
+            if let layer, layer.displaySyncEnabled != syncEnabled {
+                layer.displaySyncEnabled = syncEnabled
+            }
+        }
+        if Thread.isMainThread {
+            applyLayer()
+        } else {
+            DispatchQueue.main.async(execute: applyLayer)
+        }
+    }
+
+    private func applyDisplaySyncPolicyForCurrentScreen() {
+        let apply = { [weak self] in
+            guard let self else { return }
+            let capabilities = DisplayRefreshCapabilities(screen: self.hostView.window?.screen ?? NSScreen.main)
+            self.applyDisplaySyncPolicy(for: capabilities)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
 
     /// Serializes GPU encoding resources (`commandQueue`, `canvasTexture`,
     /// `vertices`, `lastDrawableSize`) between the dedicated render thread and
@@ -332,13 +437,14 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         return CGRect(x: (view.width - width) / 2, y: 0, width: width, height: view.height)
     }
 
-    /// Re-read the refresh rate of the screen the view is on.
+    /// Re-read the refresh rate and VRR capabilities of the screen the view is on.
     func refreshDisplayLink() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let maxFPS = Self.displayMaxFPS(for: self.hostView)
-            self.displayDriver?.updateMaxFPS(maxFPS)
-            self.mtkView?.preferredFramesPerSecond = maxFPS
+            let capabilities = DisplayRefreshCapabilities(screen: self.hostView.window?.screen ?? NSScreen.main)
+            self.displayDriver?.updateMaxFPS(capabilities.maximumFramesPerSecond)
+            self.mtkView?.preferredFramesPerSecond = capabilities.maximumFramesPerSecond
+            self.applyDisplaySyncPolicy(for: capabilities)
             self.metalView?.updateDrawableSize()
         }
     }
@@ -684,17 +790,29 @@ class MetalRenderer: NSObject, MTKViewDelegate {
                 layer.wantsExtendedDynamicRangeContent = false
             }
             presentationLock.withLock { _currentDrawableSize = mtkView.drawableSize }
+            applyDisplaySyncPolicyForCurrentScreen()
         } else if let metalView {
             let maxFPS = Self.displayMaxFPS(for: metalView)
             presentationLock.withLock { _currentDrawableSize = metalView.metalLayer.drawableSize }
+            applyDisplaySyncPolicy(for: metalView.displayCapabilities)
             metalView.onDrawableSizeChanged = { [weak self] size in
                 self?.drawableSizeDidChange(size)
+            }
+            metalView.onScreenChanged = { [weak self] in
+                guard let self, let view = self.metalView else { return }
+                let capabilities = view.displayCapabilities
+                self.displayDriver?.updateMaxFPS(capabilities.maximumFramesPerSecond)
+                self.applyDisplaySyncPolicy(for: capabilities)
             }
             displayDriver = MetalDisplayDriver(
                 metalLayer: metalView.metalLayer,
                 maxFPS: maxFPS
-            ) { [weak self] drawable, _, _ in
-                self?.renderTick(suppliedDrawable: drawable)
+            ) { [weak self] drawable, targetTimestamp, targetPresentationTimestamp in
+                self?.renderTick(
+                    suppliedDrawable: drawable,
+                    targetTimestamp: targetTimestamp,
+                    targetPresentationTimestamp: targetPresentationTimestamp
+                )
             }
         }
 
@@ -822,9 +940,32 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
     // MARK: - Unified off-main-thread / MTKView render tick
 
+    private struct PresentationSource {
+        let texture: MTLTexture
+        let chroma: MTLTexture?
+        let srcWidth: Int
+        let srcHeight: Int
+        let retain: DecodedFrame?
+        let colorConversion: VideoColorConversion?
+        let colorSpace: MetalColorSpaceSelection
+    }
+
+    private struct PresentationTarget {
+        let drawableSize: CGSize
+        let suppliedDrawable: CAMetalDrawable?
+        let mtkView: MTKView?
+        let targetPresentationTimestamp: CFTimeInterval?
+    }
+
     /// Execute one presentation step. Runs on the dedicated render thread when
     /// driven by `MetalDisplayDriver`, or on main when called via `MTKView`.
-    func renderTick(suppliedDrawable: CAMetalDrawable?, mtkView: MTKView? = nil) {
+    func renderTick(
+        suppliedDrawable: CAMetalDrawable?,
+        targetTimestamp: CFTimeInterval? = nil,
+        targetPresentationTimestamp: CFTimeInterval? = nil,
+        mtkView: MTKView? = nil
+    ) {
+        _ = targetTimestamp
         let now = CACurrentMediaTime()
         frameQueueLock.lock()
         guard pauseReasons.isEmpty else { frameQueueLock.unlock(); return }
@@ -832,7 +973,11 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         pendingTiles = PendingCanvasTiles()
         let hasCanvas = renderLock.withLock { canvasTexture != nil }
         let newest = !patches.tiles.isEmpty || hasCanvas
-        let dequeued = dequeueFrame(now: now, newest: newest)
+        let dequeued = dequeueFrame(
+            now: now,
+            targetPresentationTimestamp: targetPresentationTimestamp,
+            newest: newest
+        )
         let frame = lastPresentedFrame
         frameQueueLock.unlock()
 
@@ -866,29 +1011,47 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         guard dirty || currentSize != lastDrawableSize else { return }
         guard currentSize.width > 0, currentSize.height > 0 else { return }
 
-        let presented: Bool
-        if let canvas = canvasTexture {
-            presented = presentTextureLocked(
-                canvas, chroma: nil, srcWidth: canvas.width, srcHeight: canvas.height,
-                drawableSize: currentSize, suppliedDrawable: suppliedDrawable,
-                mtkView: mtkView, retain: nil, colorSpace: frame.colorSpace
-            )
-        } else {
-            presented = presentTextureLocked(
-                frame.texture, chroma: frame.chromaTexture,
-                srcWidth: frame.width, srcHeight: frame.height,
-                drawableSize: currentSize, suppliedDrawable: suppliedDrawable,
-                mtkView: mtkView, retain: frame, colorConversion: frame.colorConversion,
-                colorSpace: frame.colorSpace
-            )
-        }
+        let target = PresentationTarget(
+            drawableSize: currentSize,
+            suppliedDrawable: suppliedDrawable,
+            mtkView: mtkView,
+            targetPresentationTimestamp: targetPresentationTimestamp
+        )
+        let source = makePresentationSourceLocked(for: frame)
+        let presented = presentTextureLocked(source: source, target: target)
         presentationLock.withLock { _presentationDirty = !presented }
     }
 
+    /// Caller holds `renderLock`.
+    private func makePresentationSourceLocked(for frame: DecodedFrame) -> PresentationSource {
+        if let canvas = canvasTexture {
+            return PresentationSource(
+                texture: canvas, chroma: nil,
+                srcWidth: canvas.width, srcHeight: canvas.height,
+                retain: nil, colorConversion: nil, colorSpace: frame.colorSpace
+            )
+        }
+        return PresentationSource(
+            texture: frame.texture, chroma: frame.chromaTexture,
+            srcWidth: frame.width, srcHeight: frame.height,
+            retain: frame, colorConversion: frame.colorConversion, colorSpace: frame.colorSpace
+        )
+    }
+
     /// Caller holds frameQueueLock.
-    private func dequeueFrame(now: CFTimeInterval, newest: Bool) -> Bool {
-        let count = playback.consume(at: now, queued: frameQueue.count, mode: _latencyMode,
-                                     newest: newest, first: lastPresentedFrame == nil)
+    private func dequeueFrame(
+        now: CFTimeInterval,
+        targetPresentationTimestamp: CFTimeInterval?,
+        newest: Bool
+    ) -> Bool {
+        let count = playback.consume(
+            at: now,
+            queued: frameQueue.count,
+            mode: _latencyMode,
+            newest: newest,
+            first: lastPresentedFrame == nil,
+            targetPresentationTimestamp: targetPresentationTimestamp
+        )
         guard count > 0 else { return false }
         if collectNetworkDetails { presentationSkips += count - 1 }
         lastPresentedFrame = frameQueue[count - 1]
@@ -921,27 +1084,22 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
     /// Caller holds `renderLock`.
     private func presentTextureLocked(
-        _ texture: MTLTexture, chroma: MTLTexture?, srcWidth: Int, srcHeight: Int,
-        drawableSize currentSize: CGSize,
-        suppliedDrawable: CAMetalDrawable?,
-        mtkView: MTKView?,
-        retain: DecodedFrame?,
-        colorConversion: VideoColorConversion? = nil,
-        colorSpace: MetalColorSpaceSelection = .srgb
+        source: PresentationSource,
+        target: PresentationTarget
     ) -> Bool {
-        applyColorSpaceIfNeeded(colorSpace)
-        let pipeline = chroma != nil ? nv12PipelineState : pipelineState
+        applyColorSpaceIfNeeded(source.colorSpace)
+        let pipeline = source.chroma != nil ? nv12PipelineState : pipelineState
         guard let pipeline else { return false }
 
         let drawable: CAMetalDrawable
         let renderPassDescriptor: MTLRenderPassDescriptor
-        if let suppliedDrawable {
+        if let suppliedDrawable = target.suppliedDrawable {
             drawable = suppliedDrawable
             let desc = MTLRenderPassDescriptor()
             desc.colorAttachments[0].texture = drawable.texture
             desc.colorAttachments[0].storeAction = .store
             renderPassDescriptor = desc
-        } else if let mtkView {
+        } else if let mtkView = target.mtkView {
             guard let viewDrawable = mtkView.currentDrawable,
                   let viewPass = mtkView.currentRenderPassDescriptor else { return false }
             drawable = viewDrawable
@@ -958,16 +1116,16 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
         let resolvedSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         let previousSource = presentationLock.withLock { (_sourceWidth, _sourceHeight) }
-        if srcWidth != previousSource.0 || srcHeight != previousSource.1 {
+        if source.srcWidth != previousSource.0 || source.srcHeight != previousSource.1 {
             presentationLock.withLock {
-                _sourceWidth = srcWidth
-                _sourceHeight = srcHeight
+                _sourceWidth = source.srcWidth
+                _sourceHeight = source.srcHeight
             }
             lastDrawableSize = .zero
-            logger.info("🖥️ MetalRenderer: Source resolution changed to \(srcWidth)x\(srcHeight)")
+            logger.info("🖥️ MetalRenderer: Source resolution changed to \(source.srcWidth)x\(source.srcHeight)")
         }
         if resolvedSize != lastDrawableSize || vertices == nil {
-            updateVertexBufferLocked(sourceWidth: srcWidth, sourceHeight: srcHeight, viewSize: resolvedSize)
+            updateVertexBufferLocked(sourceWidth: source.srcWidth, sourceHeight: source.srcHeight, viewSize: resolvedSize)
         }
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(), let vertices else {
@@ -975,7 +1133,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             return false
         }
 
-        let sourceSize = CGSize(width: srcWidth, height: srcHeight)
+        let sourceSize = CGSize(width: source.srcWidth, height: source.srcHeight)
         let fittedDest = Self.aspectFitRect(source: sourceSize, in: resolvedSize).size
         let fillsDrawable = abs(fittedDest.width - resolvedSize.width) <= 0.5
             && abs(fittedDest.height - resolvedSize.height) <= 0.5
@@ -994,9 +1152,9 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         renderEncoder.setRenderPipelineState(pipeline)
         renderEncoder.setVertexBuffer(vertices, offset: 0, index: 0)
         renderEncoder.setVertexBuffer(texCoords, offset: 0, index: 1)
-        renderEncoder.setFragmentTexture(texture, index: 0)
+        renderEncoder.setFragmentTexture(source.texture, index: 0)
         var scaling = MetalScalingUniforms(source: sourceSize, fittedDest: fittedDest)
-        if let chroma, var conversion = colorConversion {
+        if let chroma = source.chroma, var conversion = source.colorConversion {
             renderEncoder.setFragmentTexture(chroma, index: 1)
             renderEncoder.setFragmentBytes(&conversion, length: MemoryLayout<VideoColorConversion>.stride, index: 0)
             renderEncoder.setFragmentBytes(&scaling, length: MemoryLayout<MetalScalingUniforms>.stride, index: 1)
@@ -1006,7 +1164,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         renderEncoder.endEncoding()
 
-        observePresentation(commandBuffer, drawable: drawable, retaining: retain)
+        observePresentation(
+            commandBuffer,
+            drawable: drawable,
+            retaining: source.retain,
+            targetPresentationTimestamp: target.targetPresentationTimestamp
+        )
         commandBuffer.present(drawable)
         commandBuffer.commit()
         return true
@@ -1014,9 +1177,14 @@ class MetalRenderer: NSObject, MTKViewDelegate {
 
     /// Lock-based presentation tracking with ZERO per-frame `DispatchQueue.main.async`
     /// dispatches on the hot path. Errors hop to main via `reportFailure`.
-    private func observePresentation(_ commandBuffer: MTLCommandBuffer, drawable: MTLDrawable, retaining frame: DecodedFrame?) {
+    private func observePresentation(
+        _ commandBuffer: MTLCommandBuffer,
+        drawable: MTLDrawable,
+        retaining frame: DecodedFrame?,
+        targetPresentationTimestamp: CFTimeInterval?
+    ) {
         let ticket = presentationLock.withLock { presentation.current }
-        let receipt = MetalPresentation.Receipt()
+        let receipt = MetalPresentation.Receipt(targetPresentationTime: targetPresentationTimestamp)
         commandBuffer.addCompletedHandler { [weak self] buffer in
             withExtendedLifetime(frame) {}
             guard let self else { return }
@@ -1043,7 +1211,12 @@ class MetalRenderer: NSObject, MTKViewDelegate {
             if case .presented(let time) = event, time == 0, ticket == presentation.current {
                 _presentationDirty = true
             }
-            guard receipt.record(event), presentation.confirm(ticket) else { return false }
+            guard receipt.record(event),
+                  presentation.confirm(
+                    ticket,
+                    targetPresentationTime: receipt.targetPresentationTime,
+                    presentedTime: receipt.presentedTime
+                  ) else { return false }
             _lastPresentationTime = receipt.presentedTime
             return true
         }

@@ -18,7 +18,8 @@ struct LocalCastSettingsView: View {
     @AppStorage(Keys.regionAware) var regionAware = Self.defaults.regionAware
     @AppStorage(Keys.refineEdges) var refineEdges = Self.defaults.refineEdges ?? true
     @AppStorage(Keys.forwardErrorCorrection) var forwardErrorCorrection = Self.defaults.forwardErrorCorrection
-    @AppStorage(Keys.latencyMode) var latencyMode = Self.defaults.latencyMode
+    @AppStorage(Keys.latencyMode) private var latencyModeOverride = ""
+    @AppStorage(Keys.immediatePresent) var immediatePresent = Self.defaults.immediatePresent
     @AppStorage(Keys.captureCursor) var captureCursor = Self.defaults.captureCursor
     @AppStorage(Keys.transportProfile) var transportProfile = Self.defaults.transportProfile
     @AppStorage(Keys.thermalThrottle) var thermalThrottle = Self.defaults.thermalThrottle
@@ -247,11 +248,21 @@ struct LocalCastSettingsView: View {
                             settingToggle("Loss-triggered recovery", isOn: $lossRecovery, lifecycle: "Applies on reconnect",
                                           help: "Request a fresh keyframe immediately on frame loss (viewer-side).")
 
-                            Picker("Latency mode (applies on reconnect)", selection: $latencyMode) {
+                            Picker("Latency mode (applies on reconnect)", selection: $latencyModeOverride) {
+                                Text("Auto (Low on Fast LAN)").tag("")
                                 ForEach(LocalCastConfiguration.LatencyMode.allCases, id: \.self) { mode in
-                                    Text(mode.displayName).tag(mode)
+                                    Text(mode.displayName).tag(mode.rawValue)
                                 }
                             }
+                            .help("Auto selects Low Latency when Fast LAN is active and Balanced on Wi-Fi. Choose a mode to override.")
+
+                            settingToggle(
+                                "Immediate Present (120 Hz+)",
+                                isOn: $immediatePresent,
+                                lifecycle: "Applies on reconnect",
+                                help: "Disables V-Sync wait (displaySyncEnabled = false) on 120 Hz+ or VRR displays "
+                                    + "to shave 4–8 ms of presentation latency. Stays V-Synced on fixed 60 Hz panels."
+                            )
 
                             Divider()
 
