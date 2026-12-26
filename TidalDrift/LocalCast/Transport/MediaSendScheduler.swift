@@ -34,8 +34,18 @@ final class MediaSendScheduler {
         case normal, draining, waitingForKeyFrame
     }
 
+    private enum StreamKey: Hashable {
+        case connection(ObjectIdentifier)
+        case endpoint(String)
+    }
+
+    private enum StreamTarget {
+        case connection(NWConnection)
+        case endpoint(String)
+    }
+
     private final class Stream {
-        let connection: NWConnection
+        let target: StreamTarget
         var budget: MediaPacingBudget
         var frames: [Frame] = []
         var refinement: Frame?
@@ -43,17 +53,19 @@ final class MediaSendScheduler {
         var queuedBytes = 0
         var recovery = Recovery.normal
         let generation = UUID()
-        init(connection: NWConnection, settings: NetworkTuning) {
-            self.connection = connection
+        init(target: StreamTarget, settings: NetworkTuning) {
+            self.target = target
             budget = MediaPacingBudget(settings: settings)
         }
     }
 
     private let queue = DispatchQueue(label: "com.tidaldrift.localcast.shared-pacing", qos: .userInteractive)
-    private var streams: [ObjectIdentifier: Stream] = [:]
+    private var streams: [StreamKey: Stream] = [:]
     private let settings: NetworkTuning
     private let isReady: (NWConnection) -> Bool
     private let send: ([Data], NWConnection) -> Void
+    private var isEndpointReady: (String) -> Bool = { _ in false }
+    private var sendEndpoint: ([Data], String) -> Void = { _, _ in }
     private let dropped: () -> Void
     private let recover: () -> Void
     private var stopped = false
@@ -62,14 +74,18 @@ final class MediaSendScheduler {
     /// and custom `NetworkTuning` is off, while still preserving strict FIFO order
     /// behind any paced frame still draining.
     private let idleLock = NSLock()
-    private var pendingPerConnection: [ObjectIdentifier: Int] = [:]
+    private var pendingPerStream: [StreamKey: Int] = [:]
     private var schedulerStopped = false
     static let maximumQueuedBytes = 8_000_000
     private static let maximumRefinementBytes = 256 * 1024
 
-    init(settings: NetworkTuning, isReady: @escaping (NWConnection) -> Bool = { $0.state == .ready },
-         send: @escaping ([Data], NWConnection) -> Void,
-         dropped: @escaping () -> Void, recover: @escaping () -> Void) {
+    init(
+        settings: NetworkTuning,
+        isReady: @escaping (NWConnection) -> Bool = { $0.state == .ready },
+        send: @escaping ([Data], NWConnection) -> Void,
+        dropped: @escaping () -> Void,
+        recover: @escaping () -> Void
+    ) {
         self.settings = settings.validated
         self.isReady = isReady
         self.send = send
@@ -77,24 +93,84 @@ final class MediaSendScheduler {
         self.recover = recover
     }
 
+    /// Install readiness and burst-send callbacks for endpoint-keyed BSD UDP
+    /// streams before any media is enqueued.
+    func configureEndpointHandlers(
+        isReady: @escaping (String) -> Bool,
+        send: @escaping ([Data], String) -> Void
+    ) {
+        queue.sync {
+            self.isEndpointReady = isReady
+            self.sendEndpoint = send
+        }
+    }
+
     /// True when custom NetworkTuning is off and `connection` has zero queued or
     /// draining frames, allowing the caller on `sendQueue` to transmit an
     /// immediate frame directly with no extra queue hop or reordering.
     func canBypassIfIdle(for connection: NWConnection, kind: FrameKind, pacing: ProfilePacing) -> Bool {
+        canBypassIfIdle(key: .connection(ObjectIdentifier(connection)), kind: kind, pacing: pacing)
+    }
+
+    /// Endpoint-keyed overload for the BSD UDP socket data plane.
+    func canBypassIfIdle(forEndpoint endpointKey: String, kind: FrameKind, pacing: ProfilePacing) -> Bool {
+        canBypassIfIdle(key: .endpoint(endpointKey), kind: kind, pacing: pacing)
+    }
+
+    private func canBypassIfIdle(key: StreamKey, kind: FrameKind, pacing: ProfilePacing) -> Bool {
         guard !settings.enabled, kind != .refinement, pacing == .immediate else { return false }
-        let key = ObjectIdentifier(connection)
         idleLock.lock()
         defer { idleLock.unlock() }
-        return !schedulerStopped && (pendingPerConnection[key] ?? 0) == 0
+        return !schedulerStopped && (pendingPerStream[key] ?? 0) == 0
     }
 
     func enqueue(_ fragments: [Data], on connection: NWConnection, kind: FrameKind = .dependent,
                  pacing: ProfilePacing = .immediate) {
+        enqueue(
+            fragments,
+            key: .connection(ObjectIdentifier(connection)),
+            target: .connection(connection),
+            kind: kind,
+            pacing: pacing
+        )
+    }
+
+    func enqueue(_ fragments: [Data], forEndpoint endpointKey: String, kind: FrameKind = .dependent,
+                 pacing: ProfilePacing = .immediate) {
+        enqueue(
+            fragments,
+            key: .endpoint(endpointKey),
+            target: .endpoint(endpointKey),
+            kind: kind,
+            pacing: pacing
+        )
+    }
+
+    private func targetReady(_ target: StreamTarget) -> Bool {
+        switch target {
+        case .connection(let connection): return isReady(connection)
+        case .endpoint(let endpointKey): return isEndpointReady(endpointKey)
+        }
+    }
+
+    private func dispatchSend(_ batch: [Data], to target: StreamTarget) {
+        switch target {
+        case .connection(let connection): send(batch, connection)
+        case .endpoint(let endpointKey): sendEndpoint(batch, endpointKey)
+        }
+    }
+
+    private func enqueue(
+        _ fragments: [Data],
+        key: StreamKey,
+        target: StreamTarget,
+        kind: FrameKind,
+        pacing: ProfilePacing
+    ) {
         guard !fragments.isEmpty else { return }
-        let key = ObjectIdentifier(connection)
         let admitted: Bool = idleLock.withLock {
             guard !schedulerStopped else { return false }
-            pendingPerConnection[key, default: 0] += 1
+            pendingPerStream[key, default: 0] += 1
             return true
         }
         guard admitted else { return }
@@ -104,8 +180,8 @@ final class MediaSendScheduler {
                 if !keptInStream { decrementPending(for: key) }
             }
             guard !stopped else { return }
-            streams = streams.filter { isReady($0.value.connection) }
-            let stream = streams[key] ?? Stream(connection: connection, settings: settings)
+            streams = streams.filter { targetReady($0.value.target) }
+            let stream = streams[key] ?? Stream(target: target, settings: settings)
             streams[key] = stream
             if stream.recovery != .normal && kind != .keyFrame {
                 dropped()
@@ -149,14 +225,14 @@ final class MediaSendScheduler {
         }
     }
 
-    private func decrementPending(for key: ObjectIdentifier, by count: Int = 1) {
+    private func decrementPending(for key: StreamKey, by count: Int = 1) {
         guard count > 0 else { return }
         idleLock.lock()
-        let next = (pendingPerConnection[key] ?? 0) - count
+        let next = (pendingPerStream[key] ?? 0) - count
         if next > 0 {
-            pendingPerConnection[key] = next
+            pendingPerStream[key] = next
         } else {
-            pendingPerConnection.removeValue(forKey: key)
+            pendingPerStream.removeValue(forKey: key)
         }
         idleLock.unlock()
     }
@@ -164,7 +240,7 @@ final class MediaSendScheduler {
     /// A sync picture can replace an unsent backlog even while draining. Finish
     /// any picture already on the wire. If the two cannot fit together, leave
     /// the FIFO intact and request another keyframe once it drains.
-    private func replaceUnstartedFrames(in stream: Stream, key: ObjectIdentifier, keyFrameBytes: Int, limit: Int) {
+    private func replaceUnstartedFrames(in stream: Stream, key: StreamKey, keyFrameBytes: Int, limit: Int) {
         var keep = 0
         var remaining = 0
         if let head = stream.frames.first, head.index > 0 {
@@ -189,7 +265,7 @@ final class MediaSendScheduler {
     func reset() {
         queue.async { [self] in
             streams.removeAll()
-            idleLock.withLock { pendingPerConnection.removeAll() }
+            idleLock.withLock { pendingPerStream.removeAll() }
         }
     }
 
@@ -207,13 +283,13 @@ final class MediaSendScheduler {
         queue.sync {
             stopped = true
             streams.removeAll()
-            idleLock.withLock { pendingPerConnection.removeAll() }
+            idleLock.withLock { pendingPerStream.removeAll() }
         }
     }
 
-    private func drain(_ key: ObjectIdentifier, generation: UUID) {
+    private func drain(_ key: StreamKey, generation: UUID) {
         guard !stopped, let stream = streams[key], stream.generation == generation else { return }
-        guard isReady(stream.connection) else {
+        guard targetReady(stream.target) else {
             let orphaned = stream.frames.count + (stream.refinement == nil ? 0 : 1)
             streams.removeValue(forKey: key)
             decrementPending(for: key, by: orphaned)
@@ -242,7 +318,7 @@ final class MediaSendScheduler {
             bytes += fragment.count
             frame.index += 1
         }
-        send(batch, stream.connection)
+        dispatchSend(batch, to: stream.target)
         if !refinement { stream.queuedBytes -= bytes }
         if settings.enabled { stream.budget.sent(bytes: bytes, at: now) }
         let finished = frame.index == frame.fragments.count

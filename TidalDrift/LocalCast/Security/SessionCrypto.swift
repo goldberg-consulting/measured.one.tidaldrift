@@ -120,10 +120,73 @@ enum SessionCrypto {
     /// Encrypted prefix byte (used for all post-auth traffic).
     static let encryptedFlag: UInt8 = 0x01
     
+    /// Zero-copy two-region `DataProtocol` view so CryptoKit can stream
+    /// `[packet header | video payload]` straight into AES-256-GCM without
+    /// allocating and copying a concatenated plaintext frame buffer first.
+    struct TwoRegionData: DataProtocol {
+        let head: Data
+        let tail: Data
+
+        var regions: [Data] {
+            if head.isEmpty { return tail.isEmpty ? [] : [tail] }
+            if tail.isEmpty { return [head] }
+            return [head, tail]
+        }
+
+        var startIndex: Int { 0 }
+        var endIndex: Int { head.count + tail.count }
+
+        subscript(position: Int) -> UInt8 {
+            if position < head.count {
+                return head[head.startIndex + position]
+            }
+            return tail[tail.startIndex + (position - head.count)]
+        }
+
+        subscript(bounds: Range<Int>) -> TwoRegionData {
+            let headLen = head.count
+            let headStart = min(bounds.lowerBound, headLen)
+            let headEnd = min(bounds.upperBound, headLen)
+            let tailStart = max(0, bounds.lowerBound - headLen)
+            let tailEnd = max(0, bounds.upperBound - headLen)
+            let subHead = headStart < headEnd
+                ? head[(head.startIndex + headStart)..<(head.startIndex + headEnd)]
+                : Data()
+            let subTail = tailStart < tailEnd
+                ? tail[(tail.startIndex + tailStart)..<(tail.startIndex + tailEnd)]
+                : Data()
+            return TwoRegionData(head: subHead, tail: subTail)
+        }
+    }
+
     /// Encrypt data with AES-256-GCM. Returns `[0x01] + nonce + ciphertext + tag`
     /// assembled directly into one pre-sized buffer without allocating `combined`
     /// or copying the frame a second time.
     static func encrypt(_ plaintext: Data, using key: SymmetricKey) -> Data? {
+        sealPrefixed(plaintext, using: key)
+    }
+
+    /// Encrypt a split `[header | payload]` pair directly into
+    /// `[0x01] + nonce + ciphertext + tag` without materializing a concatenated
+    /// plaintext buffer first.
+    static func encrypt(header: Data, payload: Data, using key: SymmetricKey) -> Data? {
+        sealPrefixed(TwoRegionData(head: header, tail: payload), using: key)
+    }
+
+    /// Seal a split `[header | payload]` pair and return the raw AES-GCM
+    /// `combined` (`nonce + ciphertext + tag`) buffer with zero post-seal copy.
+    /// Scatter-gather senders prepend `encryptedFlag` via an `iovec` entry.
+    static func sealCombined(header: Data, payload: Data, using key: SymmetricKey) -> Data? {
+        do {
+            let sealed = try AES.GCM.seal(TwoRegionData(head: header, tail: payload), using: key)
+            return sealed.combined
+        } catch {
+            logger.error("Encryption failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private static func sealPrefixed<Plaintext: DataProtocol>(_ plaintext: Plaintext, using key: SymmetricKey) -> Data? {
         do {
             let sealed = try AES.GCM.seal(plaintext, using: key)
             let ciphertext = sealed.ciphertext
@@ -152,6 +215,20 @@ enum SessionCrypto {
             return nil
         }
     }
+
+    /// Decrypt directly from a raw receive buffer without copying the ciphertext
+    /// into an intermediate `Data` first.
+    static func decrypt(_ bytes: UnsafeRawBufferPointer, using key: SymmetricKey) -> Data? {
+        guard bytes.count > 1, bytes[0] == encryptedFlag else { return nil }
+        do {
+            let combined = UnsafeRawBufferPointer(rebasing: bytes[1...])
+            let box = try AES.GCM.SealedBox(combined: combined)
+            return try AES.GCM.open(box, using: key)
+        } catch {
+            logger.error("Decryption failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
     
     /// Wrap raw data with the plaintext flag (no encryption).
     static func wrapPlaintext(_ data: Data) -> Data {
@@ -160,11 +237,20 @@ enum SessionCrypto {
         output.append(data)
         return output
     }
+
+    /// Wrap a split `[header | payload]` pair with the plaintext flag in one allocation.
+    static func wrapPlaintext(header: Data, payload: Data) -> Data {
+        var output = Data(capacity: 1 + header.count + payload.count)
+        output.append(plaintextFlag)
+        output.append(header)
+        output.append(payload)
+        return output
+    }
     
-    /// Unwrap plaintext-flagged data (strip the leading 0x00 byte).
+    /// Unwrap plaintext-flagged data (strip the leading 0x00 byte) as a zero-copy slice.
     static func unwrapPlaintext(_ data: Data) -> Data? {
         guard data.count > 1, data[data.startIndex] == plaintextFlag else { return nil }
-        return Data(data.dropFirst())
+        return data.dropFirst()
     }
     
     /// Export a SymmetricKey to raw bytes.

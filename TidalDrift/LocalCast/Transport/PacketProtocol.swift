@@ -42,18 +42,47 @@ struct LocalCastPacket {
     let timestamp: TimeInterval
     let payload: Data
     
+    /// Serialize only the 13-byte wire header without copying `payload`.
+    func serializeHeader() -> Data {
+        var header = Data(count: Self.headerSize)
+        writeHeader(into: &header)
+        return header
+    }
+
     func serialize() -> Data {
-        var data = Data(capacity: Self.headerSize + payload.count)
-        data.append(type.rawValue)
-        
-        var seq = sequenceNumber.bigEndian
-        data.append(Data(bytes: &seq, count: 4))
-        
-        var ts = timestamp.bitPattern.bigEndian
-        data.append(Data(bytes: &ts, count: 8))
-        
-        data.append(payload)
+        var data = Data(count: Self.headerSize + payload.count)
+        writeHeader(into: &data)
+        if !payload.isEmpty {
+            data.withUnsafeMutableBytes { dst in
+                payload.withUnsafeBytes { src in
+                    guard let dstBase = dst.baseAddress, let srcBase = src.baseAddress else { return }
+                    dstBase.advanced(by: Self.headerSize).copyMemory(from: srcBase, byteCount: payload.count)
+                }
+            }
+        }
         return data
+    }
+
+    private func writeHeader(into data: inout Data) {
+        let typeByte = type.rawValue
+        let seq = sequenceNumber
+        let tsBits = timestamp.bitPattern
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count >= Self.headerSize else { return }
+            base[0] = typeByte
+            base[1] = UInt8(truncatingIfNeeded: seq >> 24)
+            base[2] = UInt8(truncatingIfNeeded: seq >> 16)
+            base[3] = UInt8(truncatingIfNeeded: seq >> 8)
+            base[4] = UInt8(truncatingIfNeeded: seq)
+            base[5] = UInt8(truncatingIfNeeded: tsBits >> 56)
+            base[6] = UInt8(truncatingIfNeeded: tsBits >> 48)
+            base[7] = UInt8(truncatingIfNeeded: tsBits >> 40)
+            base[8] = UInt8(truncatingIfNeeded: tsBits >> 32)
+            base[9] = UInt8(truncatingIfNeeded: tsBits >> 24)
+            base[10] = UInt8(truncatingIfNeeded: tsBits >> 16)
+            base[11] = UInt8(truncatingIfNeeded: tsBits >> 8)
+            base[12] = UInt8(truncatingIfNeeded: tsBits)
+        }
     }
     
     static func deserialize(_ data: Data) -> LocalCastPacket? {
@@ -143,5 +172,68 @@ struct ViewerDisplayProfile: Codable, Equatable, Sendable {
             supportsHEVCMain10: supportsHEVCMain10,
             supportsHEVCMain42210: supportsHEVCMain42210
         )
+    }
+}
+
+/// 10-byte wire framing header prepended to every LocalCast UDP datagram:
+/// `[frameId: UInt32 BE][fragmentIndex: UInt16 BE][totalFragments: UInt16 BE][payloadLength: UInt16 BE]`
+struct FragmentHeader {
+    static let size = 10  // 4 + 2 + 2 + 2
+    let frameId: UInt32
+    let fragmentIndex: UInt16
+    let totalFragments: UInt16
+    let payloadLength: UInt16
+
+    static func unfragmented(_ payload: Data) -> Data {
+        var datagram = Data(count: size + payload.count)
+        let header = FragmentHeader(
+            frameId: 0,
+            fragmentIndex: 0,
+            totalFragments: 1,
+            payloadLength: UInt16(payload.count)
+        )
+        datagram.withUnsafeMutableBytes { dst in
+            guard let dstBase = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            header.write(into: dstBase)
+            payload.withUnsafeBytes { src in
+                guard let srcBase = src.baseAddress, !payload.isEmpty else { return }
+                UnsafeMutableRawPointer(dstBase.advanced(by: size)).copyMemory(from: srcBase, byteCount: payload.count)
+            }
+        }
+        return datagram
+    }
+
+    func write(into b: UnsafeMutablePointer<UInt8>) {
+        b[0] = UInt8(truncatingIfNeeded: frameId >> 24)
+        b[1] = UInt8(truncatingIfNeeded: frameId >> 16)
+        b[2] = UInt8(truncatingIfNeeded: frameId >> 8)
+        b[3] = UInt8(truncatingIfNeeded: frameId)
+        b[4] = UInt8(truncatingIfNeeded: fragmentIndex >> 8)
+        b[5] = UInt8(truncatingIfNeeded: fragmentIndex)
+        b[6] = UInt8(truncatingIfNeeded: totalFragments >> 8)
+        b[7] = UInt8(truncatingIfNeeded: totalFragments)
+        b[8] = UInt8(truncatingIfNeeded: payloadLength >> 8)
+        b[9] = UInt8(truncatingIfNeeded: payloadLength)
+    }
+
+    func append(into data: inout Data) {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Self.size) { buf in
+            guard let ptr = buf.baseAddress else { return }
+            write(into: ptr)
+            data.append(ptr, count: Self.size)
+        }
+    }
+
+    static func deserialize(_ data: Data) -> FragmentHeader? {
+        data.withUnsafeBytes { deserialize($0) }
+    }
+
+    static func deserialize(_ buf: UnsafeRawBufferPointer) -> FragmentHeader? {
+        guard buf.count >= size, let b = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let fid = UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])
+        let fidx = UInt16(b[4]) << 8 | UInt16(b[5])
+        let ftotal = UInt16(b[6]) << 8 | UInt16(b[7])
+        let plen = UInt16(b[8]) << 8 | UInt16(b[9])
+        return FragmentHeader(frameId: fid, fragmentIndex: fidx, totalFragments: ftotal, payloadLength: plen)
     }
 }

@@ -179,12 +179,22 @@ struct VideoAccessUnit {
         }
     }
 
-    /// Write all slices directly into a single Core Media-owned allocation.
-    /// Never lend a pointer into a temporary Data value to VideoToolbox.
+    /// Write all slices into a single Core Media block buffer. For contiguous
+    /// native length-prefixed pictures (the common TDV1 path), wrap the
+    /// retained `NSData` directly via `CMBlockBufferCustomBlockSource` to avoid
+    /// copying the full compressed frame a second time before VideoToolbox.
     func pictureBlock(codec: Codec) -> CMBlockBuffer? {
         let picture = pictureRanges(codec: codec)
         guard let first = picture.first, let last = picture.last else { return nil }
         let count = picture.reduce(0) { $0 + 4 + $1.count }
+
+        if hasLengthPrefixes, last.upperBound - first.lowerBound + 4 == count {
+            let startOffset = first.lowerBound - 4
+            if let zeroCopy = makeRetainedBlock(offset: startOffset, length: count) {
+                return zeroCopy
+            }
+        }
+
         var block: CMBlockBuffer?
         let status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: count,
@@ -199,12 +209,6 @@ struct VideoAccessUnit {
         return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> CMBlockBuffer? in
             guard let base = bytes.baseAddress else { return nil }
             var destination = UnsafeMutableRawPointer(pointer)
-            // Native pictures normally contain one contiguous run of slices.
-            // Copy the run intact, including the original length prefixes.
-            if hasLengthPrefixes, last.upperBound - first.lowerBound + 4 == count {
-                destination.copyMemory(from: base + (first.lowerBound - 4), byteCount: count)
-                return block
-            }
             for nal in picture {
                 var length = UInt32(nal.count).bigEndian
                 destination.copyMemory(from: &length, byteCount: 4)
@@ -214,6 +218,38 @@ struct VideoAccessUnit {
             }
             return block
         }
+    }
+
+    private func makeRetainedBlock(offset: Int, length: Int) -> CMBlockBuffer? {
+        let retained = data as NSData
+        guard offset >= 0, length > 0, offset + length <= retained.length else { return nil }
+        let refCon = Unmanaged.passRetained(retained).toOpaque()
+        var source = CMBlockBufferCustomBlockSource(
+            version: UInt32(kCMBlockBufferCustomBlockSourceVersion),
+            AllocateBlock: nil,
+            FreeBlock: { refCon, _, _ in
+                guard let refCon else { return }
+                Unmanaged<NSData>.fromOpaque(refCon).release()
+            },
+            refCon: refCon
+        )
+        var block: CMBlockBuffer?
+        let status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: UnsafeMutableRawPointer(mutating: retained.bytes.advanced(by: offset)),
+            blockLength: length,
+            blockAllocator: nil,
+            customBlockSource: &source,
+            offsetToData: 0,
+            dataLength: length,
+            flags: 0,
+            blockBufferOut: &block
+        )
+        guard status == noErr, let block else {
+            Unmanaged<NSData>.fromOpaque(refCon).release()
+            return nil
+        }
+        return block
     }
 
     // Convenience helpers for inspecting access units outside the decode loop.
