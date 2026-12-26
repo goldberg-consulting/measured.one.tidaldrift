@@ -145,10 +145,10 @@ enum SessionCrypto {
 
         subscript(bounds: Range<Int>) -> TwoRegionData {
             let headLen = head.count
-            let headStart = min(bounds.lowerBound, headLen)
-            let headEnd = min(bounds.upperBound, headLen)
-            let tailStart = max(0, bounds.lowerBound - headLen)
-            let tailEnd = max(0, bounds.upperBound - headLen)
+            let headStart = Swift.min(bounds.lowerBound, headLen)
+            let headEnd = Swift.min(bounds.upperBound, headLen)
+            let tailStart = Swift.max(0, bounds.lowerBound - headLen)
+            let tailEnd = Swift.max(0, bounds.upperBound - headLen)
             let subHead = headStart < headEnd
                 ? head[(head.startIndex + headStart)..<(head.startIndex + headEnd)]
                 : Data()

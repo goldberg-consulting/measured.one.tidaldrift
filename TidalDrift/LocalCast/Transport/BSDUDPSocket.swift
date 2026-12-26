@@ -405,7 +405,7 @@ private extension BSDUDPSocket {
         return populateAndSend(offset: 0, destPtr: nil)
     }
 
-    func populateScatterChunkLocked(
+    private func populateScatterChunkLocked(
         frame: ScatterFrame,
         startIndex: Int,
         count: Int,
@@ -535,7 +535,7 @@ private extension BSDUDPSocket {
         }
     }
 
-    func resolvePeer(_ addr: sockaddr_in) -> CachedPeer? {
+    private func resolvePeer(_ addr: sockaddr_in) -> CachedPeer? {
         if let cached = cachedPeer,
            cached.addr == addr.sin_addr.s_addr,
            cached.port == addr.sin_port {
