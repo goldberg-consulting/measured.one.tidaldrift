@@ -45,6 +45,20 @@ struct ViewerInputRouting {
         }
     }
 
+    /// Whether `type` continues or finishes a pointer gesture that began on
+    /// remote video (so dragging across edges or local chrome clamps to the
+    /// video bounds instead of stalling mid-highlight).
+    func continuesRemoteDrag(for type: NSEvent.EventType) -> Bool {
+        switch type {
+        case .leftMouseDragged, .leftMouseUp:
+            return buttons.contains(0)
+        case .rightMouseDragged, .rightMouseUp:
+            return buttons.contains(1)
+        default:
+            return false
+        }
+    }
+
     mutating func key(_ code: UInt16, modifiers: UInt64, down: Bool) -> InputInjector.RemoteInput? {
         if down {
             keys.insert(code)

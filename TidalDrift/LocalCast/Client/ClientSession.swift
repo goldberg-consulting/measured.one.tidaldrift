@@ -740,12 +740,17 @@ class ClientSession: ObservableObject {
         }
 
         guard canControl else { return }
-        inputSendCount += 1
+        inputSendCount &+= 1
+        var seq = UInt32(truncatingIfNeeded: inputSendCount)
+        if seq == 0 {
+            inputSendCount &+= 1
+            seq = 1
+        }
 
         let payload = input.serialize()
         let packet = LocalCastPacket(
             type: .inputEvent,
-            sequenceNumber: UInt32(inputSendCount),
+            sequenceNumber: seq,
             timestamp: CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970,
             payload: payload
         )

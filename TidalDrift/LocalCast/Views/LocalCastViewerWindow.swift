@@ -37,6 +37,18 @@ enum LocalCastDropCoordinates {
         let y = (point.y - videoRect.minY) / videoRect.height
         return ClipboardDropPoint(x: x, y: flipped ? y : 1 - y)
     }
+
+    /// Clamp an out-of-bounds point (e.g. an active remote drag pulled past a
+    /// window/video edge or across overlay chrome) onto the nearest video edge.
+    static func clampedNormalized(_ point: CGPoint, videoRect: CGRect, flipped: Bool) -> ClipboardDropPoint? {
+        guard videoRect.width > 0, videoRect.height > 0,
+              point.x.isFinite, point.y.isFinite else { return nil }
+        let clampedX = min(max(point.x, videoRect.minX), videoRect.maxX)
+        let clampedY = min(max(point.y, videoRect.minY), videoRect.maxY)
+        let x = (clampedX - videoRect.minX) / videoRect.width
+        let y = (clampedY - videoRect.minY) / videoRect.height
+        return ClipboardDropPoint(x: x, y: flipped ? y : 1 - y)
+    }
 }
 
 class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate {
@@ -274,24 +286,25 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 }
                 return event
             }
-            let point = self.videoPoint(for: event.locationInWindow).map { CGPoint(x: $0.x, y: $0.y) }
-            let inside = point != nil
+            let rawVideoPoint = self.videoPoint(for: event.locationInWindow)
+            let inside = rawVideoPoint != nil
             if inside != self.pointerInsideVideo || (inside && self.remoteCursor != nil) {
                 self.pointerInsideVideo = inside
                 self.applyEffectiveCursor()
             }
             if event.type == .scrollWheel {
-                guard let point else { return event }
+                guard let rawVideoPoint else { return event }
                 let scrollInput = InputInjector.RemoteInput.scroll(
                     deltaX: event.scrollingDeltaX,
                     deltaY: event.scrollingDeltaY,
                     precise: event.hasPreciseScrollingDeltas,
-                    position: point,
+                    position: CGPoint(x: rawVideoPoint.x, y: rawVideoPoint.y),
                     phase: RemoteScrollPhase.encode(event.phase),
                     momentumPhase: RemoteScrollPhase.encode(event.momentumPhase)
                 )
                 self.sendCoalescedInput(scrollInput)
             } else {
+                let point = self.resolvePointerPoint(for: event, rawVideoPoint: rawVideoPoint)
                 guard let input = self.inputRouting.pointer(event.type, at: point) else { return event }
                 self.sendCoalescedInput(input)
             }
@@ -311,11 +324,15 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     }
 
     private func applyEffectiveCursor() {
-        guard let window, window.isKeyWindow, capturesRemoteInput, pointerInsideVideo else {
-            NSCursor.arrow.set()
-            return
+        let target: NSCursor
+        if let window, window.isKeyWindow, capturesRemoteInput, pointerInsideVideo {
+            target = remoteCursor ?? .arrow
+        } else {
+            target = .arrow
         }
-        (remoteCursor ?? .arrow).set()
+        if NSCursor.current !== target {
+            target.set()
+        }
     }
 
     /// Keyboard: prefer a CGEventTap so system shortcuts (Cmd+Space, Cmd+Tab,
@@ -542,6 +559,32 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
         return LocalCastDropCoordinates.normalized(
             renderer.viewPoint(fromWindowPoint: windowPoint),
             videoRect: renderer.videoRect, flipped: renderer.isViewFlipped)
+    }
+
+    /// Map an active remote drag onto `[0, 1] x [0, 1]` even when the pointer
+    /// crosses past a window/video edge or across local overlay chrome.
+    static func clampedVideoPoint(
+        for windowPoint: CGPoint,
+        renderer: MetalRenderer
+    ) -> ClipboardDropPoint? {
+        LocalCastDropCoordinates.clampedNormalized(
+            renderer.viewPoint(fromWindowPoint: windowPoint),
+            videoRect: renderer.videoRect,
+            flipped: renderer.isViewFlipped
+        )
+    }
+
+    func resolvePointerPoint(for event: NSEvent, rawVideoPoint: ClipboardDropPoint?) -> CGPoint? {
+        let resolved: ClipboardDropPoint?
+        if let rawVideoPoint {
+            resolved = rawVideoPoint
+        } else if inputRouting.continuesRemoteDrag(for: event.type),
+                  let renderer = clientSession.renderer {
+            resolved = Self.clampedVideoPoint(for: event.locationInWindow, renderer: renderer)
+        } else {
+            resolved = nil
+        }
+        return resolved.map { CGPoint(x: $0.x, y: $0.y) }
     }
 
     func windowWillClose(_ notification: Notification) {

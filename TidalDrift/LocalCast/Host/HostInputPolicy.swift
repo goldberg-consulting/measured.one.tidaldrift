@@ -86,3 +86,39 @@ extension InputRateLimiter {
         }
     }
 }
+
+/// Drops stale out-of-order `.mouseMove` datagrams so a delayed pre-click or
+/// mid-drag move can never yank the host cursor backward or turn into a
+/// spurious drag after a triple-sent `mouseDown` or `mouseUp` already landed.
+/// Discrete button/key events are never dropped; `mouseDown`/`mouseUp` advance
+/// the pointer watermark because they carry authoritative pointer coordinates.
+struct HostPointerSequencer {
+    private var lastPointerSequence: UInt32?
+
+    mutating func shouldAccept(_ input: InputInjector.RemoteInput, sequenceNumber: UInt32) -> Bool {
+        guard sequenceNumber != 0 else { return true }
+        switch input {
+        case .mouseMove:
+            if let last = lastPointerSequence, Int32(bitPattern: sequenceNumber &- last) <= 0 {
+                return false
+            }
+            lastPointerSequence = sequenceNumber
+            return true
+        case .mouseDown, .mouseUp:
+            if let last = lastPointerSequence {
+                if Int32(bitPattern: sequenceNumber &- last) > 0 {
+                    lastPointerSequence = sequenceNumber
+                }
+            } else {
+                lastPointerSequence = sequenceNumber
+            }
+            return true
+        case .keyDown, .keyUp, .scroll:
+            return true
+        }
+    }
+
+    mutating func reset() {
+        lastPointerSequence = nil
+    }
+}
