@@ -205,6 +205,17 @@ struct Compatibility {
         precondition(Pairing.mouseMove(x: 0.5, y: 0.25).count == 17)
         precondition(Pairing.scroll(deltaX: 2, deltaY: -4, x: 0.5, y: 0.5, phase: Pairing.ScrollPhase.changed).count == 36)
 
+        // Deserialized LocalCastPacket.payload is a zero-copy Data slice starting at headerSize (13)
+        let heartbeatWire = LocalCastPacket(
+            type: .heartbeat,
+            sequenceNumber: 1,
+            timestamp: 1_700_000_000,
+            payload: Data([0x01, 0x01])
+        ).serialize()
+        let heartbeatPacket = LocalCastPacket.deserialize(heartbeatWire)!
+        precondition(heartbeatPacket.payload.startIndex == LocalCastPacket.headerSize)
+        precondition(Pairing.parseHeartbeat(heartbeatPacket.payload) == Pairing.HeartbeatStatus(fastLAN: true, controlEnabled: true))
+
         print("Pairing, subnet, VPN, Bonjour, search, keyboard and viewport tests passed")
     }
 }
