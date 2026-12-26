@@ -72,6 +72,7 @@ final class LocalCastSettingsTests: XCTestCase {
             // Transport & Latency
             XCTAssertEqual(config.transportProfile, .auto)
             XCTAssertEqual(config.latencyMode, .balanced)
+            XCTAssertFalse(config.immediatePresent)
             XCTAssertFalse(config.regionAware)
         }
 
@@ -82,6 +83,8 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertTrue(LocalCastConfiguration.dropToNewestEnabled(in: defaults))
         XCTAssertTrue(LocalCastConfiguration.lossRecoveryEnabled(in: defaults))
         XCTAssertEqual(LocalCastConfiguration.latencyMode(in: defaults), .balanced)
+        XCTAssertNil(LocalCastConfiguration.explicitLatencyMode(in: defaults))
+        XCTAssertFalse(LocalCastConfiguration.immediatePresentEnabled(in: defaults))
 
         // Network tuning
         let tuning = try XCTUnwrap(loaded.networkTuning)
@@ -111,6 +114,7 @@ final class LocalCastSettingsTests: XCTestCase {
         defaults.set(false, forKey: keys.dropToNewest)
         defaults.set(false, forKey: keys.lossRecovery)
         defaults.set(LocalCastConfiguration.LatencyMode.low.rawValue, forKey: keys.latencyMode)
+        defaults.set(true, forKey: keys.immediatePresent)
         defaults.set(true, forKey: keys.regionAware)
         defaults.set(true, forKey: NetworkTuning.PreferenceKey.enabled)
         defaults.set(false, forKey: NetworkTuning.PreferenceKey.diagnostics)
@@ -131,6 +135,7 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertFalse(LocalCastConfiguration.dropToNewestEnabled(in: defaults))
         XCTAssertFalse(LocalCastConfiguration.lossRecoveryEnabled(in: defaults))
         XCTAssertEqual(overridden.latencyMode, .low)
+        XCTAssertTrue(overridden.immediatePresent)
         XCTAssertTrue(overridden.regionAware)
         XCTAssertEqual(overridden.networkTuning?.enabled, true)
         XCTAssertEqual(overridden.networkTuning?.diagnostics, false)
@@ -153,9 +158,48 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertTrue(LocalCastConfiguration.dropToNewestEnabled(in: defaults))
         XCTAssertTrue(LocalCastConfiguration.lossRecoveryEnabled(in: defaults))
         XCTAssertEqual(restored.latencyMode, .balanced)
+        XCTAssertFalse(restored.immediatePresent)
         XCTAssertFalse(restored.regionAware)
         XCTAssertEqual(restored.networkTuning?.enabled, false)
         XCTAssertEqual(restored.networkTuning?.diagnostics, true)
+    }
+
+    func test_effectiveLatencyMode_autoSelectsLowOnFastLANAndRespectsExplicitChoice() throws {
+        let suite = "LocalCastSettingsTests.latencyAuto.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Fresh defaults: Auto selects .low on Fast LAN and preserves .balanced on Wi-Fi.
+        XCTAssertNil(LocalCastConfiguration.explicitLatencyMode(in: defaults))
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: false, in: defaults), .balanced)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: true, in: defaults), .low)
+
+        // Settings UI "Auto (Low on Fast LAN)" writes empty string sentinel.
+        defaults.set("", forKey: LocalCastConfiguration.PreferenceKey.latencyMode)
+        XCTAssertNil(LocalCastConfiguration.explicitLatencyMode(in: defaults))
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: false, in: defaults), .balanced)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: true, in: defaults), .low)
+
+        // Explicit user choice overrides Fast LAN auto-selection.
+        defaults.set(LocalCastConfiguration.LatencyMode.balanced.rawValue,
+                     forKey: LocalCastConfiguration.PreferenceKey.latencyMode)
+        XCTAssertEqual(LocalCastConfiguration.explicitLatencyMode(in: defaults), .balanced)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: true, in: defaults), .balanced)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: false, in: defaults), .balanced)
+
+        defaults.set(LocalCastConfiguration.LatencyMode.smooth.rawValue,
+                     forKey: LocalCastConfiguration.PreferenceKey.latencyMode)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: true, in: defaults), .smooth)
+
+        defaults.set(LocalCastConfiguration.LatencyMode.low.rawValue,
+                     forKey: LocalCastConfiguration.PreferenceKey.latencyMode)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: false, in: defaults), .low)
+
+        // Reset restores Auto behavior.
+        LocalCastConfiguration.resetDefaults(in: defaults)
+        XCTAssertNil(LocalCastConfiguration.explicitLatencyMode(in: defaults))
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: true, in: defaults), .low)
+        XCTAssertEqual(LocalCastConfiguration.effectiveLatencyMode(fastLANActive: false, in: defaults), .balanced)
     }
 
     func test_runtimeSettingsPreserveAuthenticationAndSession() async {

@@ -142,8 +142,13 @@ struct LocalCastConfiguration: Codable {
     /// Client-side presentation policy. Balanced (default) measures arriving
     /// frame cadence and recovers cleanly after display stalls; Low Latency
     /// shows the newest picture immediately; Smooth adds extra cushion for
-    /// jittery links.
+    /// jittery links. When unset in defaults, Fast LAN auto-selects `.low`.
     var latencyMode: LatencyMode = .balanced
+
+    /// Opt-in viewer-side presentation mode that disables V-Sync waiting
+    /// (`displaySyncEnabled = false`) on >=120 Hz or VRR displays to shave
+    /// 4-8 ms of presentation latency. Stays V-Synced on fixed <120 Hz panels.
+    var immediatePresent: Bool = false
 
     /// Transport tuning profile. Defaults to Auto, which selects Fast LAN
     /// behavior on a measured fast wired link and Resilient otherwise.
@@ -244,6 +249,7 @@ struct LocalCastConfiguration: Codable {
         static let dropToNewest = "localCastDropToNewest"
         static let lossRecovery = "localCastLossRecovery"
         static let latencyMode = "localCastLatencyMode"
+        static let immediatePresent = "localCastImmediatePresent"
         static let regionAware = "localCastRegionAware"
         static let refineEdges = "localCastRefineEdges"
     }
@@ -251,25 +257,34 @@ struct LocalCastConfiguration: Codable {
     static let defaultAutoHost = true
     static let defaultDropToNewest = true
     static let defaultLossRecovery = true
+    static let defaultImmediatePresent = false
 
     static func autoHostEnabled(in defaults: UserDefaults = .standard) -> Bool {
         loadBool(PreferenceKey.autoHost, default: defaultAutoHost, from: defaults)
     }
-
     static func dropToNewestEnabled(in defaults: UserDefaults = .standard) -> Bool {
         loadBool(PreferenceKey.dropToNewest, default: defaultDropToNewest, from: defaults)
     }
-
     static func lossRecoveryEnabled(in defaults: UserDefaults = .standard) -> Bool {
         loadBool(PreferenceKey.lossRecovery, default: defaultLossRecovery, from: defaults)
     }
-
     static func forwardErrorCorrectionEnabled(in defaults: UserDefaults = .standard) -> Bool {
         loadBool(PreferenceKey.forwardErrorCorrection, default: Self.default.forwardErrorCorrection, from: defaults)
     }
-
+    static func immediatePresentEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        loadBool(PreferenceKey.immediatePresent, default: defaultImmediatePresent, from: defaults)
+    }
     static func latencyMode(in defaults: UserDefaults = .standard) -> LatencyMode {
         loadEnum(PreferenceKey.latencyMode, default: Self.default.latencyMode, from: defaults)
+    }
+    static func explicitLatencyMode(in defaults: UserDefaults = .standard) -> LatencyMode? {
+        defaults.string(forKey: PreferenceKey.latencyMode).flatMap(LatencyMode.init(rawValue:))
+    }
+    static func effectiveLatencyMode(fastLANActive: Bool, explicitChoice: LatencyMode?) -> LatencyMode {
+        explicitChoice ?? (fastLANActive ? .low : Self.default.latencyMode)
+    }
+    static func effectiveLatencyMode(fastLANActive: Bool, in defaults: UserDefaults = .standard) -> LatencyMode {
+        effectiveLatencyMode(fastLANActive: fastLANActive, explicitChoice: explicitLatencyMode(in: defaults))
     }
 
     static func load(from defaults: UserDefaults = .standard) -> Self {
@@ -291,6 +306,7 @@ struct LocalCastConfiguration: Codable {
         config.networkTuning = NetworkTuning.load(from: defaults)
         config.thermalThrottle = loadBool(PreferenceKey.thermalThrottle, default: base.thermalThrottle, from: defaults)
         config.latencyMode = latencyMode(in: defaults)
+        config.immediatePresent = immediatePresentEnabled(in: defaults)
         config.transportProfile = loadEnum(PreferenceKey.transportProfile, default: base.transportProfile, from: defaults)
         return config
     }
@@ -302,7 +318,8 @@ struct LocalCastConfiguration: Codable {
             PreferenceKey.matchViewerDisplay, PreferenceKey.inputRateLimit, PreferenceKey.adaptive,
             PreferenceKey.forwardErrorCorrection, PreferenceKey.thermalThrottle, PreferenceKey.captureCursor,
             PreferenceKey.transportProfile, PreferenceKey.dropToNewest, PreferenceKey.lossRecovery,
-            PreferenceKey.latencyMode, PreferenceKey.regionAware, PreferenceKey.refineEdges
+            PreferenceKey.latencyMode, PreferenceKey.immediatePresent, PreferenceKey.regionAware,
+            PreferenceKey.refineEdges
         ]
         keys.forEach { defaults.removeObject(forKey: $0) }
         NetworkTuning.resetDefaults(in: defaults)

@@ -4,6 +4,21 @@ import Metal
 import OSLog
 import QuartzCore
 
+extension DisplayRefreshCapabilities {
+    init(screen: NSScreen?) {
+        guard let screen else {
+            self.init(maximumFramesPerSecond: 60, minimumRefreshInterval: 0, maximumRefreshInterval: 0)
+            return
+        }
+        let fps = screen.maximumFramesPerSecond
+        self.init(
+            maximumFramesPerSecond: fps > 0 ? fps : 60,
+            minimumRefreshInterval: screen.minimumRefreshInterval,
+            maximumRefreshInterval: screen.maximumRefreshInterval
+        )
+    }
+}
+
 /// Dedicated `NSView` backed directly by a `CAMetalLayer` so `MetalRenderer`
 /// can drive presentation from an off-main-thread render thread (`CAMetalDisplayLink`
 /// on macOS 14+, `CVDisplayLink` + render queue on macOS 13) with zero main-thread
@@ -11,7 +26,12 @@ import QuartzCore
 final class LocalCastMetalView: NSView {
     let metalLayer: CAMetalLayer
     var onDrawableSizeChanged: ((CGSize) -> Void)?
+    var onScreenChanged: (() -> Void)?
     private var lastReportedDrawableSize: CGSize = .zero
+
+    var displayCapabilities: DisplayRefreshCapabilities {
+        DisplayRefreshCapabilities(screen: window?.screen ?? NSScreen.main)
+    }
 
     init(frame: NSRect = .zero, device: MTLDevice, pixelFormat: MTLPixelFormat = .bgr10a2Unorm) {
         let layer = CAMetalLayer()
@@ -55,11 +75,13 @@ final class LocalCastMetalView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         updateDrawableSize()
+        onScreenChanged?()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateDrawableSize()
+        onScreenChanged?()
     }
 
     func updateDrawableSize() {

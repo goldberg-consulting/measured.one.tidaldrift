@@ -65,6 +65,7 @@ class ClientSession: ObservableObject {
             previous?.onRenderError = nil
             newValue?.onFramePresented = { [weak self] in self?.picturePresented() }
             newValue?.onRenderError = { [weak self] message in self?.renderFailed(message) }
+            newValue?.setFastLANActive(transport.isFastLAN)
         }
     }
     private var pictureWatchdog = PictureWatchdog() // guarded by mediaClockLock
@@ -1726,6 +1727,7 @@ extension ClientSession: UDPTransportDelegate {
                 transport.setFastLAN(hostFastLAN, jumbo: false)
                 logger.info("⚡️ Host Fast LAN \(hostFastLAN ? "on" : "off"); updated reassembly window and reorder timeout")
             }
+            renderer?.setFastLANActive(hostFastLAN)
             let reorderMs = MediaReorderBuffer.reorderTimeoutMs(rttMs: lastRTTms, fastLAN: transport.isFastLAN)
             decodeQueue.async { [weak self] in
                 self?.mediaReorder.setTimeoutMilliseconds(reorderMs)
