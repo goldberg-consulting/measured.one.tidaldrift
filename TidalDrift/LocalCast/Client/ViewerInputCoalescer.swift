@@ -7,6 +7,20 @@ import Foundation
 /// before any discrete click, key, or scroll phase boundary so ordering and
 /// responsiveness stay exact.
 final class ViewerInputCoalescer {
+    struct PendingPointer: Equatable {
+        var dragButton: Int?
+        var x: Double
+        var y: Double
+        var modifiers: UInt64
+
+        func toRemoteInput() -> InputInjector.RemoteInput {
+            if let dragButton {
+                return .mouseDragged(button: dragButton, x: x, y: y, modifiers: modifiers)
+            }
+            return .mouseMove(x: x, y: y, modifiers: modifiers)
+        }
+    }
+
     struct PendingScroll: Equatable {
         var deltaX: Double
         var deltaY: Double
@@ -31,7 +45,7 @@ final class ViewerInputCoalescer {
     private let emit: (InputInjector.RemoteInput) -> Void
     private let queue: DispatchQueue
 
-    private var pendingMove: (x: Double, y: Double)?
+    private var pendingPointer: PendingPointer?
     private var pendingScroll: PendingScroll?
     private var flushTimer: DispatchSourceTimer?
 
@@ -51,13 +65,11 @@ final class ViewerInputCoalescer {
 
     func enqueue(_ input: InputInjector.RemoteInput) {
         switch input {
-        case .mouseMove(let x, let y):
-            pendingMove = (x, y)
-            if flushIntervalSeconds == 0 {
-                flush()
-            } else {
-                scheduleFlushIfNeeded()
-            }
+        case .mouseMove(let x, let y, let modifiers):
+            enqueuePointer(dragButton: nil, x: x, y: y, modifiers: modifiers)
+
+        case .mouseDragged(let button, let x, let y, let modifiers):
+            enqueuePointer(dragButton: button, x: x, y: y, modifiers: modifiers)
 
         case .scroll(let deltaX, let deltaY, let precise, let position, let phase, let momentumPhase):
             let isBoundary = RemoteScrollPhase.isBoundary(phase) || RemoteScrollPhase.isBoundary(momentumPhase)
@@ -101,20 +113,34 @@ final class ViewerInputCoalescer {
 
     func flush() {
         cancelTimer()
-        flushMove()
+        flushPointer()
         flushScroll()
     }
 
     func reset() {
         cancelTimer()
-        pendingMove = nil
+        pendingPointer = nil
         pendingScroll = nil
     }
 
-    private func flushMove() {
-        guard let move = pendingMove else { return }
-        pendingMove = nil
-        emit(.mouseMove(x: move.x, y: move.y))
+    private func enqueuePointer(dragButton: Int?, x: Double, y: Double, modifiers: UInt64) {
+        // Flush before switching between plain move and drag, or between
+        // different dragged buttons, so drag buttonNumber is never lost.
+        if let existing = pendingPointer, existing.dragButton != dragButton {
+            flushPointer()
+        }
+        pendingPointer = PendingPointer(dragButton: dragButton, x: x, y: y, modifiers: modifiers)
+        if flushIntervalSeconds == 0 {
+            flush()
+        } else {
+            scheduleFlushIfNeeded()
+        }
+    }
+
+    private func flushPointer() {
+        guard let pointer = pendingPointer else { return }
+        pendingPointer = nil
+        emit(pointer.toRemoteInput())
     }
 
     private func flushScroll() {

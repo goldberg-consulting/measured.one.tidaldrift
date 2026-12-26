@@ -81,7 +81,7 @@ extension InputRateLimiter {
             return shouldAllowDiscrete(isRelease: true, at: time)
         case .mouseDown, .keyDown:
             return shouldAllowDiscrete(isRelease: false, at: time)
-        case .mouseMove, .scroll, nil:
+        case .mouseMove, .mouseDragged, .scroll, nil:
             return shouldAllowContinuous(at: time)
         }
     }

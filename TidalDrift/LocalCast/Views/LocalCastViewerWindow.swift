@@ -243,6 +243,13 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         return Self.videoPoint(for: windowPoint, in: window, overlayFrames: overlayFrameStore, renderer: renderer)
     }
     
+    static let capturedMouseEventMask: NSEvent.EventTypeMask = [
+        .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+        .otherMouseDown, .otherMouseUp,
+        .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+        .scrollWheel
+    ]
+
     private func setupInputCapture() {
         if Self.openViewerCount == 0 {
             Self.previousActivationPolicy = NSApp.activationPolicy()
@@ -253,12 +260,8 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(window?.contentView)
-        
-        let mouseEvents: NSEvent.EventTypeMask = [
-            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel
-        ]
-        let mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self] event in
+
+        let mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.capturedMouseEventMask) { [weak self] event in
             guard let self, let window = self.window, event.window == window else { return event }
             guard window.isKeyWindow else {
                 if event.type == .leftMouseDown, window.contentLayoutRect.contains(event.locationInWindow) {
@@ -292,7 +295,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 )
                 self.sendCoalescedInput(scrollInput)
             } else {
-                guard let input = self.inputRouting.pointer(event.type, at: point) else { return event }
+                guard let input = self.inputRouting.pointer(event: event, at: point) else { return event }
                 self.sendCoalescedInput(input)
             }
             return nil

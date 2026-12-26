@@ -126,13 +126,18 @@ final class LocalCastPipelineTests: XCTestCase {
     func test_remoteInput_deserialize_rejectsOutOfRangeMouseButton() {
         var packet = InputInjector.RemoteInput.mouseDown(button: 1, x: 0.5, y: 0.5).serialize()
         XCTAssertNotNil(InputInjector.RemoteInput.deserialize(packet))
-        packet[1] = 3
-        XCTAssertNil(InputInjector.RemoteInput.deserialize(packet), "button 3 has no CGMouseButton and must be rejected")
+        // Extra mouse buttons (middle=2, back=3, forward=4, up to maxMouseButton=31) are valid.
+        for validButton: UInt8 in [2, 3, 4, 5, UInt8(InputInjector.RemoteInput.maxMouseButton)] {
+            packet[1] = validButton
+            XCTAssertNotNil(InputInjector.RemoteInput.deserialize(packet), "button \(validButton) must be accepted")
+        }
+        packet[1] = UInt8(InputInjector.RemoteInput.maxMouseButton + 1)
+        XCTAssertNil(InputInjector.RemoteInput.deserialize(packet), "buttons above maxMouseButton must be rejected")
         packet[1] = 255
         XCTAssertNil(InputInjector.RemoteInput.deserialize(packet))
-        var up = InputInjector.RemoteInput.mouseUp(button: 2, x: 0, y: 0).serialize()
+        var up = InputInjector.RemoteInput.mouseUp(button: 4, x: 0, y: 0).serialize()
         XCTAssertNotNil(InputInjector.RemoteInput.deserialize(up))
-        up[1] = 7
+        up[1] = UInt8(InputInjector.RemoteInput.maxMouseButton + 1)
         XCTAssertNil(InputInjector.RemoteInput.deserialize(up))
     }
 

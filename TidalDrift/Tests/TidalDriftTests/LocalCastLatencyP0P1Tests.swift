@@ -29,13 +29,13 @@ final class LocalCastLatencyP0P1Tests: XCTestCase {
         // Discrete click flushes the coalesced move FIRST, then emits mouseDown immediately.
         coalescer.enqueue(.mouseDown(button: 0, x: 0.5, y: 0.25))
         XCTAssertEqual(emitted.count, 2)
-        if case .mouseMove(let x, let y) = emitted[0] {
+        if case .mouseMove(let x, let y, _) = emitted[0] {
             XCTAssertEqual(x, 0.5, accuracy: 1e-9)
             XCTAssertEqual(y, 0.25, accuracy: 1e-9)
         } else {
             XCTFail("Expected coalesced mouseMove before mouseDown")
         }
-        if case .mouseDown(let button, _, _) = emitted[1] {
+        if case .mouseDown(let button, _, _, _, _) = emitted[1] {
             XCTAssertEqual(button, 0)
         } else {
             XCTFail("Expected mouseDown second")
