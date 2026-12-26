@@ -37,6 +37,9 @@ final class LocalCastSettingsTests: XCTestCase {
         let tuning = StreamingTuning()
         var config = LocalCastConfiguration()
         let parameters = StreamingParameters(tuning)
+        XCTAssertEqual(config.maxDimensionOverride, 5120)
+        XCTAssertEqual(parameters.captureDimension(configuration: config), 5120)
+        config.maxDimensionOverride = 0
         XCTAssertEqual(parameters.captureDimension(configuration: config), tuning.effectiveMaxDimension)
         config.maxDimensionOverride = -1
         XCTAssertEqual(parameters.captureDimension(configuration: config), Int.max)
@@ -44,6 +47,115 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertEqual(parameters.captureDimension(configuration: config), 1920)
         tuning.maxDimensionOverride = 1280
         XCTAssertEqual(StreamingParameters(tuning).captureDimension(configuration: config), 1280)
+    }
+
+    func test_defaultConfigurationAndFreshDefaultsMatchRecommendedLocalCastSettings() throws {
+        let suite = "LocalCastSettingsTests.defaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let loaded = LocalCastConfiguration.load(from: defaults)
+        for config in [LocalCastConfiguration.default, loaded] {
+            // Basics
+            XCTAssertEqual(config.codec, .hevc)
+            XCTAssertEqual(config.colorMode, .chroma42210Bit)
+            XCTAssertEqual(config.colorSpaceMode, .srgb)
+            XCTAssertEqual(config.maxDimensionOverride, 5120)
+            XCTAssertFalse(config.matchViewerDisplay)
+
+            // Resilience & Presentation
+            XCTAssertTrue(config.adaptiveQuality)
+            XCTAssertTrue(config.forwardErrorCorrection)
+            XCTAssertTrue(config.thermalThrottle)
+            XCTAssertFalse(config.captureCursor)
+
+            // Transport & Latency
+            XCTAssertEqual(config.transportProfile, .auto)
+            XCTAssertEqual(config.latencyMode, .balanced)
+            XCTAssertFalse(config.regionAware)
+        }
+
+        // UserDefaults-backed preferences outside LocalCastConfiguration properties
+        XCTAssertTrue(ClipboardSyncPreferences.isEnabledSnapshot(in: defaults))
+        XCTAssertTrue(LocalCastConfiguration.autoHostEnabled(in: defaults))
+        XCTAssertTrue(HeadlessDisplayPolicy.isEnabled(in: defaults))
+        XCTAssertTrue(LocalCastConfiguration.dropToNewestEnabled(in: defaults))
+        XCTAssertTrue(LocalCastConfiguration.lossRecoveryEnabled(in: defaults))
+        XCTAssertEqual(LocalCastConfiguration.latencyMode(in: defaults), .balanced)
+
+        // Network tuning
+        let tuning = try XCTUnwrap(loaded.networkTuning)
+        XCTAssertFalse(tuning.enabled)
+        XCTAssertTrue(tuning.diagnostics)
+        XCTAssertTrue(NetworkTuning.collectDiagnostics(in: defaults))
+    }
+
+    func test_resetDefaultsRestoresAllLocalCastSettingsAfterCustomOverrides() throws {
+        let suite = "LocalCastSettingsTests.reset.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let keys = LocalCastConfiguration.PreferenceKey.self
+        defaults.set(LocalCastConfiguration.Codec.h264.rawValue, forKey: keys.codec)
+        defaults.set(LocalCastConfiguration.ColorMode.standard8Bit.rawValue, forKey: keys.colorMode)
+        defaults.set(LocalCastConfiguration.ColorSpaceMode.displayP3.rawValue, forKey: keys.colorSpaceMode)
+        defaults.set(1920, forKey: keys.maxDimension)
+        defaults.set(false, forKey: keys.autoHost)
+        defaults.set(false, forKey: HeadlessDisplayPolicy.preferenceKey)
+        defaults.set(true, forKey: keys.matchViewerDisplay)
+        defaults.set(false, forKey: keys.adaptive)
+        defaults.set(false, forKey: keys.forwardErrorCorrection)
+        defaults.set(false, forKey: keys.thermalThrottle)
+        defaults.set(true, forKey: keys.captureCursor)
+        defaults.set(LocalCastConfiguration.TransportProfile.fastLAN.rawValue, forKey: keys.transportProfile)
+        defaults.set(false, forKey: keys.dropToNewest)
+        defaults.set(false, forKey: keys.lossRecovery)
+        defaults.set(LocalCastConfiguration.LatencyMode.low.rawValue, forKey: keys.latencyMode)
+        defaults.set(true, forKey: keys.regionAware)
+        defaults.set(true, forKey: NetworkTuning.PreferenceKey.enabled)
+        defaults.set(false, forKey: NetworkTuning.PreferenceKey.diagnostics)
+
+        let overridden = LocalCastConfiguration.load(from: defaults)
+        XCTAssertEqual(overridden.codec, .h264)
+        XCTAssertEqual(overridden.colorMode, .standard8Bit)
+        XCTAssertEqual(overridden.colorSpaceMode, .displayP3)
+        XCTAssertEqual(overridden.maxDimensionOverride, 1920)
+        XCTAssertFalse(LocalCastConfiguration.autoHostEnabled(in: defaults))
+        XCTAssertFalse(HeadlessDisplayPolicy.isEnabled(in: defaults))
+        XCTAssertTrue(overridden.matchViewerDisplay)
+        XCTAssertFalse(overridden.adaptiveQuality)
+        XCTAssertFalse(overridden.forwardErrorCorrection)
+        XCTAssertFalse(overridden.thermalThrottle)
+        XCTAssertTrue(overridden.captureCursor)
+        XCTAssertEqual(overridden.transportProfile, .fastLAN)
+        XCTAssertFalse(LocalCastConfiguration.dropToNewestEnabled(in: defaults))
+        XCTAssertFalse(LocalCastConfiguration.lossRecoveryEnabled(in: defaults))
+        XCTAssertEqual(overridden.latencyMode, .low)
+        XCTAssertTrue(overridden.regionAware)
+        XCTAssertEqual(overridden.networkTuning?.enabled, true)
+        XCTAssertEqual(overridden.networkTuning?.diagnostics, false)
+
+        LocalCastConfiguration.resetDefaults(in: defaults)
+
+        let restored = LocalCastConfiguration.load(from: defaults)
+        XCTAssertEqual(restored.codec, .hevc)
+        XCTAssertEqual(restored.colorMode, .chroma42210Bit)
+        XCTAssertEqual(restored.colorSpaceMode, .srgb)
+        XCTAssertEqual(restored.maxDimensionOverride, 5120)
+        XCTAssertTrue(LocalCastConfiguration.autoHostEnabled(in: defaults))
+        XCTAssertTrue(HeadlessDisplayPolicy.isEnabled(in: defaults))
+        XCTAssertFalse(restored.matchViewerDisplay)
+        XCTAssertTrue(restored.adaptiveQuality)
+        XCTAssertTrue(restored.forwardErrorCorrection)
+        XCTAssertTrue(restored.thermalThrottle)
+        XCTAssertFalse(restored.captureCursor)
+        XCTAssertEqual(restored.transportProfile, .auto)
+        XCTAssertTrue(LocalCastConfiguration.dropToNewestEnabled(in: defaults))
+        XCTAssertTrue(LocalCastConfiguration.lossRecoveryEnabled(in: defaults))
+        XCTAssertEqual(restored.latencyMode, .balanced)
+        XCTAssertFalse(restored.regionAware)
+        XCTAssertEqual(restored.networkTuning?.enabled, false)
+        XCTAssertEqual(restored.networkTuning?.diagnostics, true)
     }
 
     func test_runtimeSettingsPreserveAuthenticationAndSession() async {

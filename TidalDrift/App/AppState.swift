@@ -152,6 +152,8 @@ class AppState: ObservableObject {
         hasCompletedOnboarding = false
         saveTrustedDevices()
         UserDefaults.standard.removeObject(forKey: "connectionHistory")
+        LocalCastConfiguration.resetDefaults()
+        ClipboardSyncPreferences.shared.resetToDefault()
         SettingsService.shared.resetToDefaults()
         Task { @MainActor in
             KeepAwakeService.shared.reset()

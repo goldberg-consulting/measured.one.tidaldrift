@@ -1,24 +1,27 @@
 import SwiftUI
 
 struct LocalCastSettingsView: View {
-    @AppStorage("localCastCodec") var codec: LocalCastConfiguration.Codec = .hevc
-    @AppStorage("localCastColorMode") var colorMode: LocalCastConfiguration.ColorMode = .auto
-    @AppStorage("localCastColorSpaceMode") var colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
-    @AppStorage("localCastAdaptive") var adaptiveQuality = true
-    @AppStorage("localCastAutoHost") var autoHost = false
-    @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = false
-    @AppStorage("localCastMatchViewerDisplay") var matchViewerDisplay = false
-    @AppStorage("localCastInputRateLimit") var inputRateLimit = 0
-    @AppStorage("localCastMaxDimension") var maxDimension = 0
-    @AppStorage("localCastDropToNewest") var dropToNewest = true
-    @AppStorage("localCastLossRecovery") var lossRecovery = true
-    @AppStorage("localCastRegionAware") var regionAware = false
-    @AppStorage("localCastRefineEdges") var refineEdges = true
-    @AppStorage("localCastFEC") var forwardErrorCorrection = true
-    @AppStorage("localCastLatencyMode") var latencyMode: LocalCastConfiguration.LatencyMode = .low
-    @AppStorage("localCastCaptureCursor") var captureCursor = false
-    @AppStorage("localCastTransportProfile") var transportProfile: LocalCastConfiguration.TransportProfile = .auto
-    @AppStorage("localCastThermalThrottle") var thermalThrottle = true
+    private typealias Keys = LocalCastConfiguration.PreferenceKey
+    private static let defaults = LocalCastConfiguration.default
+
+    @AppStorage(Keys.codec) var codec = Self.defaults.codec
+    @AppStorage(Keys.colorMode) var colorMode = Self.defaults.colorMode
+    @AppStorage(Keys.colorSpaceMode) var colorSpaceMode = Self.defaults.colorSpaceMode
+    @AppStorage(Keys.adaptive) var adaptiveQuality = Self.defaults.adaptiveQuality
+    @AppStorage(Keys.autoHost) var autoHost = LocalCastConfiguration.defaultAutoHost
+    @AppStorage(HeadlessDisplayPolicy.preferenceKey) var allowHeadlessDisplay = HeadlessDisplayPolicy.defaultEnabled
+    @AppStorage(Keys.matchViewerDisplay) var matchViewerDisplay = Self.defaults.matchViewerDisplay
+    @AppStorage(Keys.inputRateLimit) var inputRateLimit = Self.defaults.inputRateLimit
+    @AppStorage(Keys.maxDimension) var maxDimension = Self.defaults.maxDimensionOverride
+    @AppStorage(Keys.dropToNewest) var dropToNewest = LocalCastConfiguration.defaultDropToNewest
+    @AppStorage(Keys.lossRecovery) var lossRecovery = LocalCastConfiguration.defaultLossRecovery
+    @AppStorage(Keys.regionAware) var regionAware = Self.defaults.regionAware
+    @AppStorage(Keys.refineEdges) var refineEdges = Self.defaults.refineEdges ?? true
+    @AppStorage(Keys.forwardErrorCorrection) var forwardErrorCorrection = Self.defaults.forwardErrorCorrection
+    @AppStorage(Keys.latencyMode) var latencyMode = Self.defaults.latencyMode
+    @AppStorage(Keys.captureCursor) var captureCursor = Self.defaults.captureCursor
+    @AppStorage(Keys.transportProfile) var transportProfile = Self.defaults.transportProfile
+    @AppStorage(Keys.thermalThrottle) var thermalThrottle = Self.defaults.thermalThrottle
     @AppStorage("settingsSelectedTab") private var storedTab: String = SettingsTab.streaming.rawValue
 
     @State private var showAdvancedTuning = false

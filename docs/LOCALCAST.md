@@ -224,7 +224,7 @@ For the wake regressions, enable auto-wake in TidalDrift and network wake on the
 1. Sleep the host and launch **Screen Share** while its Bonjour entry still looks online. Repeat after it looks offline, with a saved MAC address and with only the sleep-proxy path available. Verify the Screen Sharing service becomes usable, not merely discoverable.
 2. Leave a stale Wi-Fi address among the device's candidates while Ethernet remains reachable. Repeat Screen Share and Start Cast using the hostname and alternate adapter. Record timeouts and the address that succeeds.
 3. Disable macOS Screen Sharing, leave LocalCast hosting enabled, and sleep the host. **Start Cast** must attempt its UDP handshake without waiting for TCP 5900. Verify authentication, first video, and keyboard/mouse control.
-4. For closed-lid behavior, connect the host to AC power and test both with a connected display and with no display. With default settings LocalCast must never add a display during wake, a Screen Sharing connection, or a display mode switch. For deliberately headless hosting, enable **Allow a virtual display on a headless Mac** in Metal Streaming settings and restart hosting. Only when both ScreenCaptureKit and Core Graphics report zero displays twice may LocalCast attempt one temporary display for the viewer. Close the viewer and confirm its power assertions and any temporary display are released.
+4. For closed-lid behavior, connect the host to AC power and test both with a connected display and with no display. **Allow a virtual display on a headless Mac** is enabled by default in Metal Streaming settings; when a physical display is connected, LocalCast must never add a virtual display during wake, a Screen Sharing connection, or a display mode switch. Only when both ScreenCaptureKit and Core Graphics report zero usable displays twice may LocalCast attempt one temporary display for the viewer. Close the viewer and confirm its power assertions and any temporary display are released.
 
 Capture `pmset -g log` and TidalDrift log timestamps to distinguish network DarkWake, full wake, listener recovery, and first video; the system's full-wake notification alone does not identify every network wake ([Apple DTS explanation](https://developer.apple.com/forums/thread/770517)). These steps are a manual validation plan; they do not establish that hardware wake testing has passed.
 
@@ -251,17 +251,18 @@ setting off, the transport profile determines the spacing of each frame's bursts
   reports incomplete frames and restores it gradually during clean periods,
   within 25–100% of your chosen sending limit. This does not determine whether
   the cause was the network or either Mac.
-- **Collect connection details** is independently optional and off by default.
+- **Collect connection details** is independently optional and enabled by default.
   Host settings show cumulative observed sends, local send failures, and media
   skipped to keep the sending queue bounded. Viewer Stream Controls → Info adds
   decoding retries and deliberate playback skips. These counters have different
   meanings and are not combined into a packet-loss percentage. Diagnostics add
-  completion callbacks, so keep them off for ordinary use if they are not needed.
+  completion callbacks, so you can turn them off if you want to minimize
+  per-packet overhead.
 
 Restart hosting to apply sender settings; reconnect the viewer to apply its
-extra counters. **Reset network tuning** restores the default-off behavior for
-next start. No diagnostic pop-ups are added. Keyboard, mouse, and heartbeat
-messages retain their immediate send path.
+extra counters. **Reset network tuning** restores the defaults (traffic
+smoothing off, connection details on) for next start. No diagnostic pop-ups are
+added. Keyboard, mouse, and heartbeat messages retain their immediate send path.
 
 The optional scheduler preserves media order across frame boundaries, caps each
 connection's accepted media queue at 8 MB, and requests a fresh picture after

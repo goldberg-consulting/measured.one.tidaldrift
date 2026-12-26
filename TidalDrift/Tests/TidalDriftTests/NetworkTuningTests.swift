@@ -5,7 +5,24 @@ import Network
 final class NetworkTuningTests: XCTestCase {
     func testDefaultsLeaveExistingTransportUnchangedAndOldConfigsDecode() throws {
         XCTAssertFalse(NetworkTuning().enabled)
-        XCTAssertFalse(NetworkTuning().diagnostics)
+        XCTAssertTrue(NetworkTuning().diagnostics)
+        let suite = "NetworkTuningTests.defaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let fresh = NetworkTuning.load(from: defaults)
+        XCTAssertEqual(fresh, .default)
+        XCTAssertFalse(fresh.enabled)
+        XCTAssertTrue(fresh.diagnostics)
+
+        defaults.set(true, forKey: NetworkTuning.PreferenceKey.enabled)
+        defaults.set(false, forKey: NetworkTuning.PreferenceKey.diagnostics)
+        XCTAssertTrue(NetworkTuning.load(from: defaults).enabled)
+        XCTAssertFalse(NetworkTuning.load(from: defaults).diagnostics)
+
+        NetworkTuning.resetDefaults(in: defaults)
+        XCTAssertEqual(NetworkTuning.load(from: defaults), .default)
+
         let data = try JSONEncoder().encode(LocalCastConfiguration())
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         json.removeValue(forKey: "networkTuning")

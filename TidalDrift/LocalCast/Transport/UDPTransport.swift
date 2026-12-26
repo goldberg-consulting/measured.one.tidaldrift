@@ -328,7 +328,7 @@ class UDPTransport {
     // complete. Rather than buffer a long backlog (latency) or wait out the
     // straggler, abandon frames that fall behind the newest by more than this
     // window and treat any abandoned-incomplete frame as a loss.
-    var dropToNewestEnabled = UserDefaults.standard.object(forKey: "localCastDropToNewest") as? Bool ?? true
+    var dropToNewestEnabled = LocalCastConfiguration.dropToNewestEnabled()
     private var highestFrameId: UInt32 = 0
     static let defaultInFlightFrameWindow: UInt32 = 4
     static let fastLANInFlightFrameWindow: UInt32 = 4
@@ -476,7 +476,7 @@ class UDPTransport {
     // without a retransmit. Parity reuses the 10-byte fragment header: high bit
     // of `fragmentIndex` marks parity and the next bit marks Q parity, so the
     // base header stays unchanged.
-    private var _fecEnabled = UserDefaults.standard.object(forKey: "localCastFEC") as? Bool ?? true
+    private var _fecEnabled = LocalCastConfiguration.forwardErrorCorrectionEnabled()
     var fecEnabled: Bool {
         get { fragmentLock.lock(); defer { fragmentLock.unlock() }; return _fecEnabled }
         set { fragmentLock.lock(); _fecEnabled = newValue; fragmentLock.unlock() }
@@ -824,7 +824,7 @@ class UDPTransport {
     }
     private let tuningLock = NSLock()
     private var mediaScheduler: MediaSendScheduler?
-    private var collectSendDiagnostics = false
+    private var collectSendDiagnostics = NetworkTuning.default.diagnostics
     private var diagnostics = SendDiagnostics()
 
     var sendDiagnostics: SendDiagnostics? {

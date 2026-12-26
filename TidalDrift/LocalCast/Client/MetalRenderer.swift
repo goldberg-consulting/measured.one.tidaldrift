@@ -84,7 +84,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     // MARK: - Adaptive jitter buffer
     private let frameQueueLock = NSLock()
     private var frameQueue: [DecodedFrame] = []
-    private let collectNetworkDetails = UserDefaults.standard.bool(forKey: "localCastNetworkDiagnostics")
+    private let collectNetworkDetails = NetworkTuning.collectDiagnostics()
     private var presentationSkips = 0 // guarded by frameQueueLock
 
     func takePresentationSkips() -> Int {
@@ -100,8 +100,7 @@ class MetalRenderer: NSObject, MTKViewDelegate {
     private var frameCount = 0
 
     private var _latencyMode: LocalCastConfiguration.LatencyMode =
-        (UserDefaults.standard.string(forKey: "localCastLatencyMode")
-            .flatMap(LocalCastConfiguration.LatencyMode.init(rawValue:))) ?? .low
+        LocalCastConfiguration.latencyMode()
     var latencyMode: LocalCastConfiguration.LatencyMode {
         get { frameQueueLock.lock(); defer { frameQueueLock.unlock() }; return _latencyMode }
         set {
