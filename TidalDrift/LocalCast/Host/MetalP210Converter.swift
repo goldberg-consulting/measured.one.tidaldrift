@@ -276,7 +276,8 @@ final class MetalP210Converter: P210PixelBufferConverting {
         _ sourceBuffer: CVPixelBuffer,
         colorSpaceMode: LocalCastConfiguration.ColorSpaceMode = .srgb
     ) -> CVPixelBuffer? {
-        guard CVPixelBufferGetPixelFormatType(sourceBuffer) == kCVPixelFormatType_32BGRA else {
+        guard CVPixelBufferGetPixelFormatType(sourceBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetIOSurface(sourceBuffer) != nil else {
             return nil
         }
         let width = CVPixelBufferGetWidth(sourceBuffer)
