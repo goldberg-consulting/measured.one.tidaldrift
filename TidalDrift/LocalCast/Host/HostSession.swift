@@ -47,7 +47,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     /// display wakes.
     let virtualDisplay = VirtualDisplayController()
     var headlessDisplayPreference: () -> Bool = {
-        UserDefaults.standard.bool(forKey: HeadlessDisplayPolicy.preferenceKey)
+        HeadlessDisplayPolicy.isEnabled()
     }
     var allowHeadlessDisplay: Bool { headlessDisplayPreference() }
 

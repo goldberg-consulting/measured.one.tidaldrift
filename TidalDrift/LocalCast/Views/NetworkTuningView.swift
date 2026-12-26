@@ -2,12 +2,15 @@ import SwiftUI
 
 /// Saved settings are applied on host start, never by interrupting a live stream.
 struct NetworkTuningView: View {
-    @AppStorage("localCastNetworkTuning") private var enabled = false
-    @AppStorage("localCastNetworkAdaptive") private var adaptive = true
-    @AppStorage("localCastNetworkRate") private var rate = 500
-    @AppStorage("localCastNetworkBurst") private var burst = 16
-    @AppStorage("localCastNetworkQueue") private var queueMilliseconds = 100
-    @AppStorage("localCastNetworkDiagnostics") private var diagnostics = false
+    private typealias Keys = NetworkTuning.PreferenceKey
+    private static let defaults = NetworkTuning.default
+
+    @AppStorage(Keys.enabled) private var enabled = Self.defaults.enabled
+    @AppStorage(Keys.adaptive) private var adaptive = Self.defaults.adaptive
+    @AppStorage(Keys.rateMbps) private var rate = Self.defaults.rateMbps
+    @AppStorage(Keys.burstKB) private var burst = Self.defaults.burstKB
+    @AppStorage(Keys.queueMilliseconds) private var queueMilliseconds = Self.defaults.queueMilliseconds
+    @AppStorage(Keys.diagnostics) private var diagnostics = Self.defaults.diagnostics
     @ObservedObject private var service = LocalCastService.shared
 
     var body: some View {
@@ -60,12 +63,12 @@ struct NetworkTuningView: View {
             Text("Applies the next time hosting starts. On the viewer, reconnect to apply connection details.")
                 .font(.caption).foregroundStyle(.secondary)
             Button("Reset network tuning") {
-                enabled = false
-                adaptive = true
-                rate = 500
-                burst = 16
-                diagnostics = false
-                queueMilliseconds = 100
+                enabled = Self.defaults.enabled
+                adaptive = Self.defaults.adaptive
+                rate = Self.defaults.rateMbps
+                burst = Self.defaults.burstKB
+                diagnostics = Self.defaults.diagnostics
+                queueMilliseconds = Self.defaults.queueMilliseconds
             }
             .controlSize(.small)
         }

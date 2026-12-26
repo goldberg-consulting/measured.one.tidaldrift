@@ -817,7 +817,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             SpeedTestService.shared.startResponder()
             _ = TidalDropService.shared
 
-            if UserDefaults.standard.bool(forKey: "localCastAutoHost") {
+            if LocalCastConfiguration.autoHostEnabled() {
                 Task {
                     do {
                         try await LocalCastService.shared.startHosting()

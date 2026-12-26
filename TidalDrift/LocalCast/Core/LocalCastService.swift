@@ -503,44 +503,7 @@ class LocalCastService: ObservableObject {
     /// LocalCastSettingsView; keeping this in one place prevents "settings say
     /// 1080p/H.264 but the stream is still 4K/HEVC" mismatches.
     private func reloadConfigurationFromDefaults() {
-        let defaults = UserDefaults.standard
-
-        if let presetRaw = defaults.string(forKey: "localCastQuality"),
-           let preset = LocalCastConfiguration.QualityPreset(rawValue: presetRaw) {
-            configuration.qualityPreset = preset
-        }
-        if let codecRaw = defaults.string(forKey: "localCastCodec"),
-           let codec = LocalCastConfiguration.Codec(rawValue: codecRaw) {
-            configuration.codec = codec
-        }
-        if let colorRaw = defaults.string(forKey: "localCastColorMode"),
-           let colorMode = LocalCastConfiguration.ColorMode(rawValue: colorRaw) {
-            configuration.colorMode = colorMode
-        } else {
-            configuration.colorMode = .auto
-        }
-        if let spaceRaw = defaults.string(forKey: "localCastColorSpaceMode"),
-           let spaceMode = LocalCastConfiguration.ColorSpaceMode(rawValue: spaceRaw) {
-            configuration.colorSpaceMode = spaceMode
-        } else {
-            configuration.colorSpaceMode = .srgb
-        }
-
-        configuration.requireAuthentication = true
-        configuration.inputRateLimit = defaults.object(forKey: "localCastInputRateLimit") as? Int ?? 0
-        configuration.adaptiveQuality = defaults.object(forKey: "localCastAdaptive") as? Bool ?? true
-        configuration.maxDimensionOverride = defaults.object(forKey: "localCastMaxDimension") as? Int ?? 0
-        configuration.matchViewerDisplay = defaults.bool(forKey: "localCastMatchViewerDisplay")
-        configuration.regionAware = defaults.object(forKey: "localCastRegionAware") as? Bool ?? false
-        configuration.refineEdges = defaults.object(forKey: "localCastRefineEdges") as? Bool ?? true
-        configuration.forwardErrorCorrection = defaults.object(forKey: "localCastFEC") as? Bool ?? true
-        configuration.captureCursor = defaults.object(forKey: "localCastCaptureCursor") as? Bool ?? false
-        configuration.networkTuning = NetworkTuning.load(from: defaults)
-        configuration.thermalThrottle = defaults.object(forKey: "localCastThermalThrottle") as? Bool ?? true
-        if let profileRaw = defaults.string(forKey: "localCastTransportProfile"),
-           let profile = LocalCastConfiguration.TransportProfile(rawValue: profileRaw) {
-            configuration.transportProfile = profile
-        }
+        configuration = LocalCastConfiguration.load(from: .standard)
     }
 
     /// Coalesce settings edits independently of the settings view's lifetime.

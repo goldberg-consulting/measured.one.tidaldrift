@@ -3,11 +3,22 @@ import Foundation
 /// Opt-in sender tuning. Stored separately from quality: a pacing limit controls
 /// delivery, not the encoder's requested bitrate. Old configuration files omit it.
 struct NetworkTuning: Codable, Equatable {
+    enum PreferenceKey {
+        static let enabled = "localCastNetworkTuning"
+        static let adaptive = "localCastNetworkAdaptive"
+        static let rateMbps = "localCastNetworkRate"
+        static let burstKB = "localCastNetworkBurst"
+        static let queueMilliseconds = "localCastNetworkQueue"
+        static let diagnostics = "localCastNetworkDiagnostics"
+    }
+
+    static let `default` = Self()
+
     var enabled = false
     var adaptive = true
     var rateMbps = 500
     var burstKB = 16
-    var diagnostics = false
+    var diagnostics = true
     var queueMilliseconds = 100
 
     var validated: Self {
@@ -18,13 +29,34 @@ struct NetworkTuning: Codable, Equatable {
         return value
     }
 
+    static func collectDiagnostics(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: PreferenceKey.diagnostics) as? Bool ?? Self.default.diagnostics
+    }
+
     static func load(from defaults: UserDefaults = .standard) -> Self {
-        Self(enabled: defaults.bool(forKey: "localCastNetworkTuning"),
-             adaptive: defaults.object(forKey: "localCastNetworkAdaptive") as? Bool ?? true,
-             rateMbps: defaults.object(forKey: "localCastNetworkRate") as? Int ?? 500,
-             burstKB: defaults.object(forKey: "localCastNetworkBurst") as? Int ?? 16,
-             diagnostics: defaults.bool(forKey: "localCastNetworkDiagnostics"),
-             queueMilliseconds: defaults.object(forKey: "localCastNetworkQueue") as? Int ?? 100).validated
+        let base = Self.default
+        return Self(
+            enabled: defaults.object(forKey: PreferenceKey.enabled) as? Bool ?? base.enabled,
+            adaptive: defaults.object(forKey: PreferenceKey.adaptive) as? Bool ?? base.adaptive,
+            rateMbps: defaults.object(forKey: PreferenceKey.rateMbps) as? Int ?? base.rateMbps,
+            burstKB: defaults.object(forKey: PreferenceKey.burstKB) as? Int ?? base.burstKB,
+            diagnostics: collectDiagnostics(in: defaults),
+            queueMilliseconds: defaults.object(forKey: PreferenceKey.queueMilliseconds) as? Int ?? base.queueMilliseconds
+        ).validated
+    }
+
+    static func resetDefaults(in defaults: UserDefaults = .standard) {
+        let keys = [
+            PreferenceKey.enabled,
+            PreferenceKey.adaptive,
+            PreferenceKey.rateMbps,
+            PreferenceKey.burstKB,
+            PreferenceKey.queueMilliseconds,
+            PreferenceKey.diagnostics
+        ]
+        for key in keys {
+            defaults.removeObject(forKey: key)
+        }
     }
 }
 

@@ -8,6 +8,11 @@ import OSLog
 /// inventories reporting zero usable displays before attaching a virtual display.
 struct HeadlessDisplayPolicy {
     static let preferenceKey = "localCastAllowHeadlessDisplay"
+    static let defaultEnabled = true
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: preferenceKey) as? Bool ?? defaultEnabled
+    }
 
     struct Inventory: Equatable {
         /// Active, awake displays visible to ScreenCaptureKit.

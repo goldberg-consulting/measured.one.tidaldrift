@@ -804,7 +804,7 @@ class ClientSession: ObservableObject {
     /// ask the host for a keyframe so the picture heals in ~1 RTT instead of
     /// waiting for the scheduled IDR. Rate-limited so a burst of losses can't
     /// storm the host (which would worsen the congestion that caused them).
-    private let lossRecoveryEnabled = UserDefaults.standard.object(forKey: "localCastLossRecovery") as? Bool ?? true
+    private let lossRecoveryEnabled = LocalCastConfiguration.lossRecoveryEnabled()
     private var lastLossKeyframeRequest = Date.distantPast
     private static let lossKeyframeMinInterval: TimeInterval = 0.3
     private static let fastLANLossKeyframeMinInterval: TimeInterval = 0.08
@@ -1079,7 +1079,7 @@ class ClientSession: ObservableObject {
         mediaClockLock.unlock()
     }
 
-    private let collectNetworkDetails = UserDefaults.standard.bool(forKey: "localCastNetworkDiagnostics")
+    private let collectNetworkDetails = NetworkTuning.collectDiagnostics()
     private var decodeFailures = 0 // guarded by mediaClockLock
 
     private func noteLostFrame() {

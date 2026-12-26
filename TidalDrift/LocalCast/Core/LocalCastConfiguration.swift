@@ -84,12 +84,11 @@ struct LocalCastConfiguration: Codable {
     /// VideoToolbox on modern Macs and uses fewer bits than H.264 at similar
     /// visual quality. The encoder falls back to H.264 if HEVC setup fails.
     var codec: Codec = .hevc
-    /// Negotiated bit depth and chroma subsampling when streaming HEVC. Auto
-    /// selects 10-bit 4:2:0 (Main10) when both host encode and authenticated
-    /// viewer decode support it in hardware, preserving zero-copy YCbCr capture
-    /// and VideoToolbox low-latency rate control. 10-bit 4:2:2 (Main42210) is
-    /// available as an explicit opt-in for ultra-sharp chroma at higher latency.
-    var colorMode: ColorMode = .auto
+    /// Negotiated bit depth and chroma subsampling when streaming HEVC.
+    /// Defaults to `.chroma42210Bit` (10-bit 4:2:2 / Main42210) for sharp text
+    /// chroma, automatically stepping down to Main10 (10-bit 4:2:0) or 8-bit
+    /// 4:2:0 when either Mac lacks hardware support.
+    var colorMode: ColorMode = .chroma42210Bit
     /// Capture, encode, and presentation color gamut / dynamic range. Defaults
     /// to `.srgb` for exact backward compatibility; `.displayP3` enables wide
     /// gamut and `.hdr10` enables BT.2020 PQ on macOS 15+.
@@ -109,10 +108,10 @@ struct LocalCastConfiguration: Codable {
     var captureAudio: Bool = false  // Future
 
     /// User override for the capture's longest-edge dimension in pixels. 0 means
-    /// "use quality tuning"; -1 means native. A value at/above the display's longest edge
-    /// captures at native resolution, which is what large/ultrawide panels
-    /// (e.g. 5120x1440) need. Aspect ratio is always preserved.
-    var maxDimensionOverride: Int = 0
+    /// "use quality tuning"; -1 means native. Defaults to 5120 (5K / Ultrawide)
+    /// so large and ultrawide panels (e.g. 5120x1440 or 5120x2880) capture at
+    /// full detail without shrinking. Aspect ratio is always preserved.
+    var maxDimensionOverride: Int = 5120
 
     /// Opt-in: attach a temporary CGVirtualDisplay matching the viewer's native
     /// backing pixel resolution, HiDPI density, and refresh rate for 1:1 text
@@ -140,10 +139,11 @@ struct LocalCastConfiguration: Codable {
     /// Host-side and safe to update live.
     var thermalThrottle: Bool = true
 
-    /// Client-side presentation policy. Low Latency (default) keeps the buffer
-    /// minimal for the fastest cursor/control feedback; Balanced and Smooth add
-    /// cushion for jittery links.
-    var latencyMode: LatencyMode = .low
+    /// Client-side presentation policy. Balanced (default) measures arriving
+    /// frame cadence and recovers cleanly after display stalls; Low Latency
+    /// shows the newest picture immediately; Smooth adds extra cushion for
+    /// jittery links.
+    var latencyMode: LatencyMode = .balanced
 
     /// Transport tuning profile. Defaults to Auto, which selects Fast LAN
     /// behavior on a measured fast wired link and Resilient otherwise.
@@ -224,6 +224,101 @@ struct LocalCastConfiguration: Codable {
     static let inputRateLimitOptions: [Int] = [120, 240, 500, 1000, 0]
     
     static let `default` = LocalCastConfiguration()
+
+    // MARK: - UserDefaults preferences
+
+    enum PreferenceKey {
+        static let quality = "localCastQuality"
+        static let codec = "localCastCodec"
+        static let colorMode = "localCastColorMode"
+        static let colorSpaceMode = "localCastColorSpaceMode"
+        static let maxDimension = "localCastMaxDimension"
+        static let autoHost = "localCastAutoHost"
+        static let matchViewerDisplay = "localCastMatchViewerDisplay"
+        static let inputRateLimit = "localCastInputRateLimit"
+        static let adaptive = "localCastAdaptive"
+        static let forwardErrorCorrection = "localCastFEC"
+        static let thermalThrottle = "localCastThermalThrottle"
+        static let captureCursor = "localCastCaptureCursor"
+        static let transportProfile = "localCastTransportProfile"
+        static let dropToNewest = "localCastDropToNewest"
+        static let lossRecovery = "localCastLossRecovery"
+        static let latencyMode = "localCastLatencyMode"
+        static let regionAware = "localCastRegionAware"
+        static let refineEdges = "localCastRefineEdges"
+    }
+
+    static let defaultAutoHost = true
+    static let defaultDropToNewest = true
+    static let defaultLossRecovery = true
+
+    static func autoHostEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        loadBool(PreferenceKey.autoHost, default: defaultAutoHost, from: defaults)
+    }
+
+    static func dropToNewestEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        loadBool(PreferenceKey.dropToNewest, default: defaultDropToNewest, from: defaults)
+    }
+
+    static func lossRecoveryEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        loadBool(PreferenceKey.lossRecovery, default: defaultLossRecovery, from: defaults)
+    }
+
+    static func forwardErrorCorrectionEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        loadBool(PreferenceKey.forwardErrorCorrection, default: Self.default.forwardErrorCorrection, from: defaults)
+    }
+
+    static func latencyMode(in defaults: UserDefaults = .standard) -> LatencyMode {
+        loadEnum(PreferenceKey.latencyMode, default: Self.default.latencyMode, from: defaults)
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        let base = Self.default
+        var config = base
+        config.qualityPreset = loadEnum(PreferenceKey.quality, default: base.qualityPreset, from: defaults)
+        config.codec = loadEnum(PreferenceKey.codec, default: base.codec, from: defaults)
+        config.colorMode = loadEnum(PreferenceKey.colorMode, default: base.colorMode, from: defaults)
+        config.colorSpaceMode = loadEnum(PreferenceKey.colorSpaceMode, default: base.colorSpaceMode, from: defaults)
+        config.requireAuthentication = true
+        config.inputRateLimit = loadInt(PreferenceKey.inputRateLimit, default: base.inputRateLimit, from: defaults)
+        config.adaptiveQuality = loadBool(PreferenceKey.adaptive, default: base.adaptiveQuality, from: defaults)
+        config.maxDimensionOverride = loadInt(PreferenceKey.maxDimension, default: base.maxDimensionOverride, from: defaults)
+        config.matchViewerDisplay = loadBool(PreferenceKey.matchViewerDisplay, default: base.matchViewerDisplay, from: defaults)
+        config.regionAware = loadBool(PreferenceKey.regionAware, default: base.regionAware, from: defaults)
+        config.refineEdges = loadBool(PreferenceKey.refineEdges, default: base.refineEdges ?? true, from: defaults)
+        config.forwardErrorCorrection = forwardErrorCorrectionEnabled(in: defaults)
+        config.captureCursor = loadBool(PreferenceKey.captureCursor, default: base.captureCursor, from: defaults)
+        config.networkTuning = NetworkTuning.load(from: defaults)
+        config.thermalThrottle = loadBool(PreferenceKey.thermalThrottle, default: base.thermalThrottle, from: defaults)
+        config.latencyMode = latencyMode(in: defaults)
+        config.transportProfile = loadEnum(PreferenceKey.transportProfile, default: base.transportProfile, from: defaults)
+        return config
+    }
+
+    static func resetDefaults(in defaults: UserDefaults = .standard) {
+        let keys = [
+            PreferenceKey.quality, PreferenceKey.codec, PreferenceKey.colorMode, PreferenceKey.colorSpaceMode,
+            PreferenceKey.maxDimension, PreferenceKey.autoHost, HeadlessDisplayPolicy.preferenceKey,
+            PreferenceKey.matchViewerDisplay, PreferenceKey.inputRateLimit, PreferenceKey.adaptive,
+            PreferenceKey.forwardErrorCorrection, PreferenceKey.thermalThrottle, PreferenceKey.captureCursor,
+            PreferenceKey.transportProfile, PreferenceKey.dropToNewest, PreferenceKey.lossRecovery,
+            PreferenceKey.latencyMode, PreferenceKey.regionAware, PreferenceKey.refineEdges
+        ]
+        keys.forEach { defaults.removeObject(forKey: $0) }
+        NetworkTuning.resetDefaults(in: defaults)
+    }
+
+    private static func loadEnum<T: RawRepresentable>(_ key: String, default defaultValue: T, from defaults: UserDefaults) -> T where T.RawValue == String {
+        defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? defaultValue
+    }
+
+    private static func loadBool(_ key: String, default defaultValue: Bool, from defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? defaultValue
+    }
+
+    private static func loadInt(_ key: String, default defaultValue: Int, from defaults: UserDefaults) -> Int {
+        defaults.object(forKey: key) as? Int ?? defaultValue
+    }
     
     /// UDP port for the LocalCast control channel (app list, focus, isolate, stream requests).
     /// Host listens here; client connects here. If your firewall blocks 5904, change this and ensure

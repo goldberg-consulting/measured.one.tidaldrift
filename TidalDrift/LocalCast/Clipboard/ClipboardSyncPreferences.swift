@@ -14,22 +14,27 @@ final class ClipboardSyncPreferences: ObservableObject {
 
     nonisolated private static let key = "clipboardSyncEnabled"
 
+    nonisolated static let defaultEnabled = true
+
     @Published var isEnabled: Bool {
         didSet { UserDefaults.standard.set(isEnabled, forKey: Self.key) }
     }
 
     private init() {
         if UserDefaults.standard.object(forKey: Self.key) == nil {
-            UserDefaults.standard.set(true, forKey: Self.key)
+            UserDefaults.standard.set(Self.defaultEnabled, forKey: Self.key)
         }
         isEnabled = UserDefaults.standard.bool(forKey: Self.key)
+    }
+
+    func resetToDefault() {
+        isEnabled = Self.defaultEnabled
     }
 
     /// Read the preference without touching the main actor. The sessions check
     /// this from transport queues, where hopping to the main actor for a
     /// UserDefaults read is not worth the coordination.
-    nonisolated static func isEnabledSnapshot() -> Bool {
-        UserDefaults.standard.object(forKey: key) == nil
-            || UserDefaults.standard.bool(forKey: key)
+    nonisolated static func isEnabledSnapshot(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? defaultEnabled
     }
 }
