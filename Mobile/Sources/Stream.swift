@@ -415,11 +415,11 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
 
     private func handleHeartbeat(_ packet: LocalCastPacket) {
         rttMilliseconds = max(0, (Date().timeIntervalSince1970 - packet.timestamp) * 1_000)
-        if let flags = packet.payload.first { transport.setFastLAN(flags & 1 != 0, jumbo: false) }
-        let enabled = packet.payload.count >= 2 && packet.payload[1] & 1 != 0 && packet.payload[0] & 2 == 0
-        if enabled != canClick {
-            canClick = enabled
-            DispatchQueue.main.async { self.control = enabled }
+        let state = Pairing.parseHeartbeat(packet.payload)
+        if let fastLAN = state.fastLAN { transport.setFastLAN(fastLAN, jumbo: false) }
+        if state.controlEnabled != canClick {
+            canClick = state.controlEnabled
+            DispatchQueue.main.async { self.control = state.controlEnabled }
         }
     }
 

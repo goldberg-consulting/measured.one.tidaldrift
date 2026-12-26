@@ -3,6 +3,14 @@ import Network
 
 enum LocalCastConfiguration {
     enum Codec { case h264, hevc }
+
+    static func dropToNewestEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: "localCastDropToNewest") as? Bool ?? true
+    }
+
+    static func forwardErrorCorrectionEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: "localCastFEC") as? Bool ?? true
+    }
 }
 
 enum MobileLAN {
