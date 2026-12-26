@@ -35,7 +35,7 @@
 		<string>_ssh._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Find and connect to your Mac for encrypted Metal screen streaming.</string>
+	<string>Find and connect to your Mac for Metal streaming and Screen Sharing.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

@@ -3,19 +3,49 @@ import MetalKit
 import CoreImage
 import UIKit
 
+enum FrameImage {
+    case pixelBuffer(CVPixelBuffer)
+    case ciImage(CIImage, width: Int, height: Int)
+
+    var size: CGSize {
+        switch self {
+        case .pixelBuffer(let buffer):
+            return CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        case .ciImage(_, let width, let height):
+            return CGSize(width: width, height: height)
+        }
+    }
+
+    var ciImage: CIImage {
+        switch self {
+        case .pixelBuffer(let buffer):
+            return CIImage(cvPixelBuffer: buffer)
+        case .ciImage(let image, _, _):
+            return image
+        }
+    }
+}
+
 final class FrameStore {
     private let lock = NSLock()
-    private var frame: CVPixelBuffer?
+    private var frame: FrameImage?
     private var revision = 0
 
     func push(_ next: CVPixelBuffer) {
         lock.withLock {
-            frame = next
+            frame = .pixelBuffer(next)
             revision &+= 1
         }
     }
 
-    func latest() -> (CVPixelBuffer?, Int) {
+    func push(_ next: CIImage, width: Int, height: Int) {
+        lock.withLock {
+            frame = .ciImage(next, width: width, height: height)
+            revision &+= 1
+        }
+    }
+
+    func latest() -> (FrameImage?, Int) {
         lock.withLock { (frame, revision) }
     }
 }
@@ -101,7 +131,7 @@ final class ViewportController: ObservableObject {
 }
 
 struct MacScreen: UIViewRepresentable {
-    let stream: Stream
+    let stream: RemoteSession
     @ObservedObject var controller: ViewportController
     let onUserInteraction: () -> Void
 
@@ -115,7 +145,7 @@ struct MacScreen: UIViewRepresentable {
     }
 
     final class Display: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
-        let stream: Stream
+        let stream: RemoteSession
         private let controller: ViewportController
         var onUserInteraction: () -> Void
 
@@ -156,7 +186,7 @@ struct MacScreen: UIViewRepresentable {
             window?.screen.scale ?? contentScaleFactor
         }
 
-        init(stream: Stream, controller: ViewportController, onUserInteraction: @escaping () -> Void) {
+        init(stream: RemoteSession, controller: ViewportController, onUserInteraction: @escaping () -> Void) {
             self.stream = stream
             self.controller = controller
             self.onUserInteraction = onUserInteraction
@@ -710,10 +740,7 @@ struct MacScreen: UIViewRepresentable {
             guard let frame, bounds.width > 0, bounds.height > 0,
                   let graphics, let commands else { return }
 
-            let frameSize = CGSize(
-                width: CVPixelBufferGetWidth(frame),
-                height: CVPixelBufferGetHeight(frame)
-            )
+            let frameSize = frame.size
             if frameSize != viewport.contentSize || bounds.size != viewport.viewportSize {
                 viewport = viewport.updating(viewportSize: bounds.size, contentSize: frameSize)
                 viewportDirty = true
@@ -750,7 +777,7 @@ struct MacScreen: UIViewRepresentable {
             let targetRect = viewport.coreImageRenderRect(drawableSize: drawableSize)
             guard targetRect.width > 0, targetRect.height > 0 else { return }
 
-            let image = CIImage(cvPixelBuffer: frame)
+            let image = frame.ciImage
             let scaleX = targetRect.width / image.extent.width
             let scaleY = targetRect.height / image.extent.height
             let transformed = image

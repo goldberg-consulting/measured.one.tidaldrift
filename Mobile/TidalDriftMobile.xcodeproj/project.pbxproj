@@ -14,7 +14,9 @@
 		1E4762477C7F56FBD60B54C4 /* TidalDrift.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B10316907417672EF6C39C1 /* TidalDrift.swift */; };
 		1EC95A69DFD781B37F1932C2 /* MobileLAN.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC1E796713E48EEB4045F38 /* MobileLAN.swift */; };
 		2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */; };
+		2073705E85A442F189A0CCC4 /* RFBTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 175E597721F2D0CAC3602EFE /* RFBTests.swift */; };
 		215E1577E4C290AD8955EFB5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2941121A2C72A9C42CF5F490 /* Assets.xcassets */; };
+		2AFAF97B0A56A548147C9406 /* RFBProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01CF9ACE696B554C2AB01219 /* RFBProtocol.swift */; };
 		3AD8F3D5ECA4AD72BB270B5D /* ViewportTransform.swift in Sources */ = {isa = PBXBuildFile; fileRef = D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */; };
 		3BCB9B957C783DC66C4BAE5D /* ViewportTransformTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */; };
 		42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */; };
@@ -25,25 +27,36 @@
 		610D15BBFA51C23FA8CE0F56 /* UDPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A006CD29060EAED96A5FD46F /* UDPTransport.swift */; };
 		628521A5265B698F901FCAA2 /* FragmentReassemblySlab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3084EAE21B9498B5257A8D2F /* FragmentReassemblySlab.swift */; };
 		678A9F93F6E9F35C6B152190 /* BroadcastTicket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B625521525B811D6A80ADB75 /* BroadcastTicket.swift */; };
+		6A54841EDC95393747CE0AC8 /* RFBCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FEE0760369483BEB00CD726 /* RFBCrypto.swift */; };
 		6B90C18F5FE772D125017C2D /* MobileMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */; };
 		7984682877BD313AFE8561FC /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE6CDC7412F17E28BE92B58 /* Discovery.swift */; };
 		7B9A4B0B9272B7D57E9C990F /* SessionCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04709CAAB145ECF137C242E9 /* SessionCrypto.swift */; };
 		7D9BDAD91682D898844913D3 /* SessionCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04709CAAB145ECF137C242E9 /* SessionCrypto.swift */; };
+		8308A096FB03DBA59F6A90E5 /* RFBKeyMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 376685357A81F9039D5A29D1 /* RFBKeyMap.swift */; };
 		83EFE2A68AE2A487FE152922 /* ShareScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */; };
 		86036CBDF98CB254A6393845 /* MobileLAN.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC1E796713E48EEB4045F38 /* MobileLAN.swift */; };
+		88F6DD783C8BB9CBD9D89B07 /* RFBStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF9E230C55F3AE38CE06F780 /* RFBStream.swift */; };
 		894DFD68690CD961A18AC99C /* Screen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F6347CF2352DD7C6366F125 /* Screen.swift */; };
 		89CB99AAF814DDE982877C7B /* VideoAccessUnit.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B4152D6E09228181485943 /* VideoAccessUnit.swift */; };
 		946909FA58B6D9A8B6EEBC3E /* MacKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = E701835151641E61F0631320 /* MacKey.swift */; };
 		948B8A52520FD7B2BED1D0E1 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
 		9D29A9451FAD6F2BF369060D /* ViewerHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EB9814C9514016C10168191 /* ViewerHUD.swift */; };
 		A4965614D8F3E92089E67AAF /* PacketProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334052F84302D9574E058CFC /* PacketProtocol.swift */; };
+		AA93858600F71F1841627F4B /* MobileLAN.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC1E796713E48EEB4045F38 /* MobileLAN.swift */; };
+		AE75E62AE7724F308059A0D4 /* MacKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = E701835151641E61F0631320 /* MacKey.swift */; };
+		AEECB5AF92224F2D893EF3C5 /* RFBProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01CF9ACE696B554C2AB01219 /* RFBProtocol.swift */; };
 		B6D832AFCD283BD3C46DD94F /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
+		B9AF60C929C1D3AFA620952C /* RFBFramebuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */; };
 		BA10E8FFA2E04F8338FFAE54 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
+		BE2CF5ACA0E451CD53F97C41 /* RFBCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FEE0760369483BEB00CD726 /* RFBCrypto.swift */; };
 		C711F7CA3763029D51BD0EA6 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */; };
 		C96EB7F08B8E9C6FC92A9ADC /* Stream.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCDDB520AA4CBCA4687D85EC /* Stream.swift */; };
+		CCA79F132692FB1B55822774 /* RFBFramebuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */; };
 		D6A4113D0CEDFAB9DA7F789B /* TidalDriftBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		DD47DD84EC0AF010D08D02C5 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE6CDC7412F17E28BE92B58 /* Discovery.swift */; };
 		DEB3A135CE1E2A3342C0C9DF /* SessionCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04709CAAB145ECF137C242E9 /* SessionCrypto.swift */; };
 		E6080F8C184E95B2B6FA7121 /* MobileMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */; };
+		ECD04B2072E1978913F1877B /* RFBKeyMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 376685357A81F9039D5A29D1 /* RFBKeyMap.swift */; };
 		FA8320A2E460055D240755C2 /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E327DC5D80351824B2594337 /* Pairing.swift */; };
 /* End PBXBuildFile section */
 
@@ -72,18 +85,22 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		01CF9ACE696B554C2AB01219 /* RFBProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBProtocol.swift; sourceTree = "<group>"; };
 		04709CAAB145ECF137C242E9 /* SessionCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCrypto.swift; sourceTree = "<group>"; };
 		083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteKeyboard.swift; sourceTree = "<group>"; };
 		151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = TidalDriftBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		175E597721F2D0CAC3602EFE /* RFBTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBTests.swift; sourceTree = "<group>"; };
 		22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MirrorSender.swift; sourceTree = "<group>"; };
 		2941121A2C72A9C42CF5F490 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2EB9814C9514016C10168191 /* ViewerHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerHUD.swift; sourceTree = "<group>"; };
 		3084EAE21B9498B5257A8D2F /* FragmentReassemblySlab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FragmentReassemblySlab.swift; sourceTree = "<group>"; };
 		334052F84302D9574E058CFC /* PacketProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketProtocol.swift; sourceTree = "<group>"; };
+		376685357A81F9039D5A29D1 /* RFBKeyMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBKeyMap.swift; sourceTree = "<group>"; };
 		4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareScreen.swift; sourceTree = "<group>"; };
 		4F6347CF2352DD7C6366F125 /* Screen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screen.swift; sourceTree = "<group>"; };
 		52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
 		56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoColorProfile.swift; sourceTree = "<group>"; };
+		5FEE0760369483BEB00CD726 /* RFBCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBCrypto.swift; sourceTree = "<group>"; };
 		695FC6C04B0EC14DC7DC0DBF /* MediaReorderBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaReorderBuffer.swift; sourceTree = "<group>"; };
 		6E6FDF89A380919D993F7E2C /* MediaSendScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSendScheduler.swift; sourceTree = "<group>"; };
 		717C3E730ABA9575DDBB9C4A /* TidalDriftMobileTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = TidalDriftMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -97,6 +114,8 @@
 		B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TidalDriftMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B625521525B811D6A80ADB75 /* BroadcastTicket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastTicket.swift; sourceTree = "<group>"; };
 		BCDDB520AA4CBCA4687D85EC /* Stream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stream.swift; sourceTree = "<group>"; };
+		BF9E230C55F3AE38CE06F780 /* RFBStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBStream.swift; sourceTree = "<group>"; };
+		C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBFramebuffer.swift; sourceTree = "<group>"; };
 		D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportTransform.swift; sourceTree = "<group>"; };
 		DBC1E796713E48EEB4045F38 /* MobileLAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLAN.swift; sourceTree = "<group>"; };
 		E327DC5D80351824B2594337 /* Pairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pairing.swift; sourceTree = "<group>"; };
@@ -165,6 +184,7 @@
 		8B3D538AE0CE1E4730D6B6EA /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				175E597721F2D0CAC3602EFE /* RFBTests.swift */,
 				961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */,
 			);
 			path = Tests;
@@ -209,6 +229,11 @@
 				DBC1E796713E48EEB4045F38 /* MobileLAN.swift */,
 				E327DC5D80351824B2594337 /* Pairing.swift */,
 				083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */,
+				5FEE0760369483BEB00CD726 /* RFBCrypto.swift */,
+				C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */,
+				376685357A81F9039D5A29D1 /* RFBKeyMap.swift */,
+				01CF9ACE696B554C2AB01219 /* RFBProtocol.swift */,
+				BF9E230C55F3AE38CE06F780 /* RFBStream.swift */,
 				4F6347CF2352DD7C6366F125 /* Screen.swift */,
 				4A24B8B1B63C4B8236D92E28 /* ShareScreen.swift */,
 				BCDDB520AA4CBCA4687D85EC /* Stream.swift */,
@@ -336,7 +361,15 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				DD47DD84EC0AF010D08D02C5 /* Discovery.swift in Sources */,
+				AE75E62AE7724F308059A0D4 /* MacKey.swift in Sources */,
+				AA93858600F71F1841627F4B /* MobileLAN.swift in Sources */,
 				FA8320A2E460055D240755C2 /* Pairing.swift in Sources */,
+				6A54841EDC95393747CE0AC8 /* RFBCrypto.swift in Sources */,
+				CCA79F132692FB1B55822774 /* RFBFramebuffer.swift in Sources */,
+				8308A096FB03DBA59F6A90E5 /* RFBKeyMap.swift in Sources */,
+				AEECB5AF92224F2D893EF3C5 /* RFBProtocol.swift in Sources */,
+				2073705E85A442F189A0CCC4 /* RFBTests.swift in Sources */,
 				DEB3A135CE1E2A3342C0C9DF /* SessionCrypto.swift in Sources */,
 				3AD8F3D5ECA4AD72BB270B5D /* ViewportTransform.swift in Sources */,
 				3BCB9B957C783DC66C4BAE5D /* ViewportTransformTests.swift in Sources */,
@@ -360,6 +393,11 @@
 				5CD36745749451EA456667A3 /* NetworkTuning.swift in Sources */,
 				A4965614D8F3E92089E67AAF /* PacketProtocol.swift in Sources */,
 				1DAFA480E8C3F365D714F6F6 /* Pairing.swift in Sources */,
+				BE2CF5ACA0E451CD53F97C41 /* RFBCrypto.swift in Sources */,
+				B9AF60C929C1D3AFA620952C /* RFBFramebuffer.swift in Sources */,
+				ECD04B2072E1978913F1877B /* RFBKeyMap.swift in Sources */,
+				2AFAF97B0A56A548147C9406 /* RFBProtocol.swift in Sources */,
+				88F6DD783C8BB9CBD9D89B07 /* RFBStream.swift in Sources */,
 				42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */,
 				894DFD68690CD961A18AC99C /* Screen.swift in Sources */,
 				7B9A4B0B9272B7D57E9C990F /* SessionCrypto.swift in Sources */,
@@ -457,7 +495,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_ENTITLEMENTS = Sharing.entitlements;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -565,7 +603,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_ENTITLEMENTS = Sharing.entitlements;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;

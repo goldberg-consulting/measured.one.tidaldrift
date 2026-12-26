@@ -4,6 +4,41 @@ import CoreVideo
 import Combine
 import Security
 
+enum ConnectionMode: String, CaseIterable, Equatable, Codable, Identifiable {
+    case metal
+    case screenSharing
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .metal: return "Metal"
+        case .screenSharing: return "Screen Sharing"
+        }
+    }
+
+    var detailTitle: String {
+        switch self {
+        case .metal: return "Metal Streaming"
+        case .screenSharing: return "Screen Sharing (VNC)"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .metal: return "water.waves"
+        case .screenSharing: return "display"
+        }
+    }
+
+    var defaultPort: UInt16 {
+        switch self {
+        case .metal: return 5904
+        case .screenSharing: return 5900
+        }
+    }
+}
+
 enum Credentials {
     private static func query(_ address: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "TidalDrift.Mobile.Metal",
@@ -23,6 +58,58 @@ enum Credentials {
         let q = query(address)
         let attrs: [String: Any] = [kSecValueData as String: Data(password.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let result = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
+        if result == errSecItemNotFound {
+            return SecItemAdd(q.merging(attrs) { _, new in new } as CFDictionary, nil) == errSecSuccess
+        }
+        return result == errSecSuccess
+    }
+}
+
+struct ScreenShareCredential: Codable, Equatable {
+    let username: String
+    let password: String
+}
+
+/// Keychain storage for Screen Sharing (VNC / ARD) credentials, isolated from Metal credentials.
+enum ScreenShareCredentials {
+    private static let service = "TidalDrift.Mobile.ScreenSharing"
+
+    private static func accountKey(address: String, port: UInt16) -> String {
+        port == 5900 ? address : "\(address):\(port)"
+    }
+
+    private static func query(address: String, port: UInt16) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountKey(address: address, port: port)
+        ]
+    }
+
+    static func read(address: String, port: UInt16 = 5900) -> ScreenShareCredential? {
+        var q = query(address: address, port: port)
+        q[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let decoded = try? JSONDecoder().decode(ScreenShareCredential.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    static func forget(address: String, port: UInt16 = 5900) {
+        SecItemDelete(query(address: address, port: port) as CFDictionary)
+    }
+
+    static func save(_ credential: ScreenShareCredential, address: String, port: UInt16 = 5900) -> Bool {
+        guard let encoded = try? JSONEncoder().encode(credential) else { return false }
+        let q = query(address: address, port: port)
+        let attrs: [String: Any] = [
+            kSecValueData as String: encoded,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
         let result = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
         if result == errSecItemNotFound {
             return SecItemAdd(q.merging(attrs) { _, new in new } as CFDictionary, nil) == errSecSuccess
@@ -60,17 +147,60 @@ struct StreamStats: Equatable {
     }
 }
 
-final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate {
-    @Published private(set) var status = "Connecting…"
-    @Published private(set) var failed = false
-    @Published private(set) var control = false
-    @Published private(set) var live = false
-    @Published private(set) var viaVPN = false
-    @Published private(set) var warning: String?
-    @Published private(set) var stats = StreamStats()
+/// Shared observable base class for both Metal (`Stream`) and Screen Sharing (`RFBStream`) sessions.
+class RemoteSession: ObservableObject {
+    @Published var status = "Connecting…"
+    @Published var failed = false
+    @Published var control = false
+    @Published var live = false
+    @Published var viaVPN = false
+    @Published var warning: String?
+    @Published var stats = StreamStats()
+
     let frames = FrameStore()
     let address: String
+    let port: UInt16
     let hostName: String
+    let mode: ConnectionMode
+
+    init(address: String, port: UInt16, hostName: String, mode: ConnectionMode) {
+        self.address = address
+        self.port = port
+        self.hostName = hostName
+        self.mode = mode
+    }
+
+    func clampedNormalized(_ point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, 0), 1),
+            y: min(max(point.y, 0), 1)
+        )
+    }
+
+    func start() {}
+    func stop() {}
+    func requestPicture() {}
+    func typeKeys(_ keys: [MacKey]) {}
+    @discardableResult
+    func typeText(_ text: String, modifiers: UInt64) -> Bool {
+        guard let keys = MacKey.translate(text, modifiers: modifiers) else { return false }
+        typeKeys(keys)
+        return true
+    }
+    func moveMouse(to point: CGPoint) {}
+    func mouseDown(at point: CGPoint, right: Bool) {}
+    func mouseUp(at point: CGPoint, right: Bool) {}
+    func click(_ point: CGPoint, right: Bool) {}
+    func scroll(
+        deltaX: Double,
+        deltaY: Double,
+        at point: CGPoint,
+        precise: Bool = true,
+        phase scrollPhase: UInt8 = Pairing.ScrollPhase.none
+    ) {}
+}
+
+final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private let endpoint: NWEndpoint
     private let transport = UDPTransport()
     private let decoder = VideoDecoder()
@@ -116,14 +246,13 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
     private var vpnSource: String?
 
     init(address: String, hostName: String = "Mac", password: String, remember: Bool) {
-        self.address = address
-        self.hostName = hostName
         self.password = password
         self.remember = remember
-        endpoint = .hostPort(host: .init(address), port: 5904)
+        self.endpoint = .hostPort(host: .init(address), port: 5904)
+        super.init(address: address, port: 5904, hostName: hostName, mode: .metal)
     }
 
-    func start() {
+    override func start() {
         worker.async { [self] in
             guard phase == .idle else { return }
             guard let route = MobileLAN.route(for: address) else {
@@ -325,14 +454,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
-    private func clampedNormalized(_ point: CGPoint) -> CGPoint {
-        CGPoint(
-            x: min(max(point.x, 0), 1),
-            y: min(max(point.y, 0), 1)
-        )
-    }
-
-    func typeKeys(_ keys: [MacKey]) {
+    override func typeKeys(_ keys: [MacKey]) {
         worker.async { [weak self] in
             guard let self, self.phase == .watching, self.canClick,
                   Date().timeIntervalSince(self.lastFrame) < 3 else { return }
@@ -343,7 +465,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
-    func moveMouse(to point: CGPoint) {
+    override func moveMouse(to point: CGPoint) {
         let target = clampedNormalized(point)
         worker.async { [self] in
             guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
@@ -351,7 +473,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
-    func mouseDown(at point: CGPoint, right: Bool) {
+    override func mouseDown(at point: CGPoint, right: Bool) {
         let target = clampedNormalized(point)
         worker.async { [self] in
             guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
@@ -359,7 +481,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
-    func mouseUp(at point: CGPoint, right: Bool) {
+    override func mouseUp(at point: CGPoint, right: Bool) {
         let target = clampedNormalized(point)
         worker.async { [self] in
             guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
@@ -367,7 +489,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
-    func click(_ point: CGPoint, right: Bool) {
+    override func click(_ point: CGPoint, right: Bool) {
         let target = clampedNormalized(point)
         worker.async { [self] in
             guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
@@ -377,7 +499,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
         }
     }
 
-    func scroll(
+    override func scroll(
         deltaX: Double,
         deltaY: Double,
         at point: CGPoint,
@@ -400,6 +522,7 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
             )
         }
     }
+
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {
         worker.async { [weak self] in
             guard let self, self.phase == .watching else { return }
@@ -407,13 +530,14 @@ final class Stream: ObservableObject, UDPTransportDelegate, VideoDecoderDelegate
             self.recover()
         }
     }
-    func requestPicture() { worker.async { [weak self] in self?.recover() } }
+
+    override func requestPicture() { worker.async { [weak self] in self?.recover() } }
     private func recover() {
         guard phase == .watching, Date().timeIntervalSince(lastRequest) > 0.65 else { return }
         lastRequest = Date()
         send(.keyframeRequest)
     }
-    func stop() { worker.async { [self] in end(nil) } }
+    override func stop() { worker.async { [self] in end(nil) } }
     private func end(_ error: String?) {
         guard phase != .ended else { return }
         if phase == .watching { send(.disconnect) }

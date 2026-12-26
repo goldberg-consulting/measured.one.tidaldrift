@@ -31,8 +31,12 @@ struct Compatibility {
         let other = Discovery.Record(name: "Office", address: "192.168.1.3", type: "_rfb._tcp", ready: false)
         let rows = Discovery.computers([smb, other, metal])
         precondition(rows.count == 2 && rows[0].ready && rows[0].name == "Studio")
+        precondition(!rows[1].ready && rows[1].screenSharingReady && rows[1].isConnectable && rows[1].screenSharingPort == 5900)
         precondition(rows[0].matches("smb") && rows[1].matches("screen") && rows[0].matches(".2"))
-        precondition(!Discovery.computers([smb])[0].ready && !rows[1].matches("metal"))
+        precondition(!Discovery.computers([smb])[0].ready && !Discovery.computers([smb])[0].isConnectable && !rows[1].matches("metal"))
+        precondition(MobileLAN.parseHostPort("192.168.1.16:5901", defaultPort: 5900)?.port == 5901)
+        precondition(MobileLAN.parseHostPort("192.168.1.16", defaultPort: 5900)?.port == 5900)
+        precondition(MobileLAN.parseHostPort("192.168.1.16:0", defaultPort: 5900) == nil)
 
         // Multi-homed Mac coalescing (Ethernet Metal IP + Wi-Fi RFB/SMB/TidalDrift IP)
         let wifiRFB = Discovery.Record(

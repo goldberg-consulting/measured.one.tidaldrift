@@ -58,14 +58,21 @@ private struct KeyboardFocus: UIViewRepresentable {
 }
 
 struct RemoteKeyboard: View {
-    let stream: Stream
+    let stream: RemoteSession
     var onKeyboardVisibilityChanged: ((Bool) -> Void)?
     let close: () -> Void
 
     @State private var modifiers: UInt64 = 0
+    @State private var showFunctionKeys = false
     @State private var problem = false
     @State private var softwareKeyboardVisible = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private static let functionKeys: [(label: String, code: UInt16)] = [
+        ("F1", 122), ("F2", 120), ("F3", 99), ("F4", 118),
+        ("F5", 96), ("F6", 97), ("F7", 98), ("F8", 100),
+        ("F9", 101), ("F10", 109), ("F11", 103), ("F12", 111)
+    ]
 
     private var barHeight: CGFloat {
         verticalSizeClass == .compact ? 38 : 42
@@ -79,12 +86,11 @@ struct RemoteKeyboard: View {
 
     private func insert(_ text: String) {
         defer { modifiers = 0 }
-        guard let keys = MacKey.translate(text, modifiers: modifiers) else {
+        guard stream.typeText(text, modifiers: modifiers) else {
             problem = true
             return
         }
         problem = false
-        stream.typeKeys(keys)
     }
 
     private func specialKey(_ label: String, accessibility: String, code: UInt16, width: CGFloat = 42) -> some View {
@@ -144,6 +150,19 @@ struct RemoteKeyboard: View {
                         arrow("down", 125)
                         arrow("right", 124)
                         specialKey("⌦", accessibility: "Forward Delete", code: 117, width: 38)
+                        Button { showFunctionKeys.toggle() } label: {
+                            Text("Fn")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 36, height: barHeight - 8)
+                                .foregroundStyle(showFunctionKeys ? Color.black : .white)
+                                .background(showFunctionKeys ? Color.mint : Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .accessibilityLabel("Function keys")
+                        if showFunctionKeys {
+                            ForEach(Self.functionKeys, id: \.code) { fn in
+                                specialKey(fn.label, accessibility: fn.label, code: fn.code, width: 38)
+                            }
+                        }
                     }
                 }
                 .frame(height: barHeight)

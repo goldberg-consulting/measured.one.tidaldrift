@@ -1,7 +1,7 @@
 name: TidalDriftMobile
 settings:
   base:
-    CURRENT_PROJECT_VERSION: 7
+    CURRENT_PROJECT_VERSION: 8
     CODE_SIGN_ENTITLEMENTS: Sharing.entitlements
 targets:
   TidalDriftMobile:
@@ -75,8 +75,16 @@ targets:
         CODE_SIGN_STYLE: Automatic
     sources:
       - path: Tests/ViewportTransformTests.swift
+      - path: Tests/RFBTests.swift
       - path: Sources/ViewportTransform.swift
       - path: Sources/Pairing.swift
+      - path: Sources/MacKey.swift
+      - path: Sources/MobileLAN.swift
+      - path: Sources/Discovery.swift
+      - path: Sources/RFBCrypto.swift
+      - path: Sources/RFBProtocol.swift
+      - path: Sources/RFBFramebuffer.swift
+      - path: Sources/RFBKeyMap.swift
       - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
 schemes:
   TidalDriftMobile:
