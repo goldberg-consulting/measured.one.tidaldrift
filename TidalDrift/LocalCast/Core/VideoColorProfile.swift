@@ -19,6 +19,9 @@ enum VideoColorProfile: String, Codable, Equatable, CaseIterable, Sendable {
 
     var is10Bit: Bool { self != .sdr8Bit420 }
     var is422: Bool { self == .hevc10Bit422 }
+    /// Main42210 captures 32BGRA (ScreenCaptureKit has no native 4:2:2 output)
+    /// and pre-converts on the GPU into IOSurface-backed P210 before encode.
+    var usesMetalP210Preconversion: Bool { self == .hevc10Bit422 }
 
     var vtHEVCProfileLevel: CFString {
         switch self {

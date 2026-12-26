@@ -132,6 +132,8 @@ class VideoEncoder {
 
     private var hardwareAccelerated = false
     private var usingLowLatencyRateControl = false
+    private var prioritizingEncodingSpeed = false
+    private var dataRateLimitsApplied = false
     private var failedAutomaticDimensions: (width: Int, height: Int)?
     private var lastSubmissionFailure: OSStatus?
     /// Long safety-net GOP interval. Normal loss recovery is driven immediately
@@ -139,6 +141,16 @@ class VideoEncoder {
     /// visible quantization pumping and burst spikes on desktop text.
     private var keyframeIntervalSeconds = 30.0
     private var lastKeyframeTimestamp: CMTime = .invalid
+
+    private let p210ConverterFactory: () -> P210PixelBufferConverting?
+    private var p210Converter: P210PixelBufferConverting?
+    private var p210ConverterAttempted = false
+    private var p210ConvertedFrames = 0
+    private var p210FallbackFrames = 0
+
+    init(p210ConverterFactory: @escaping () -> P210PixelBufferConverting? = { MetalP210Converter() }) {
+        self.p210ConverterFactory = p210ConverterFactory
+    }
 
     /// Map normalized quality (0...1) to a VideoToolbox MaxAllowedFrameQP cap.
     /// EnableLowLatencyRateControl rejects kVTCompressionPropertyKey_Quality
@@ -151,20 +163,78 @@ class VideoEncoder {
         return Int((48.0 - clamped * (48.0 - floorQP)).rounded())
     }
 
+    /// Real-time interactive streaming prefers fast encode turnaround even when
+    /// `EnableLowLatencyRateControl` is disabled (HEVC Main42210).
+    static func shouldPrioritizeEncodingSpeed(
+        codec: LocalCastConfiguration.Codec,
+        colorProfile: VideoColorProfile,
+        lowLatency: Bool
+    ) -> Bool {
+        lowLatency || (codec == .hevc && colorProfile == .hevc10Bit422)
+    }
+
     /// Low-latency rate control manages per-frame HRD internally via
     /// AverageBitRate + MaxAllowedFrameQP; imposing DataRateLimits alongside
     /// EnableLowLatencyRateControl triggers encoder frame drops on complex
-    /// 4K/5K updates. Omit DataRateLimits whenever low-latency rate control
-    /// is active (especially on Fast LAN), keeping it only for standard
-    /// real-time mode (e.g. HEVC Main42210).
-    static func shouldApplyDataRateLimits(lowLatency: Bool, fastLAN: Bool) -> Bool {
-        if lowLatency && fastLAN { return false }
-        return !lowLatency
+    /// 4K/5K updates. On Fast LAN, omit DataRateLimits for HEVC Main42210 as
+    /// well so 5K 10-bit 4:2:2 bursts are not frame-dropped by a tight
+    /// VideoToolbox leaky bucket.
+    static func shouldApplyDataRateLimits(
+        lowLatency: Bool,
+        fastLAN: Bool,
+        colorProfile: VideoColorProfile = .sdr8Bit420
+    ) -> Bool {
+        if lowLatency { return false }
+        if fastLAN && colorProfile == .hevc10Bit422 { return false }
+        return true
+    }
+
+    /// Compute the VideoToolbox DataRateLimits `[bytes, seconds]` pair.
+    /// Main42210 carries 2x the chroma of 4:2:0 at 10-bit depth, so on
+    /// Resilient links it uses a wider 0.5s window and 2.5x burst headroom to
+    /// absorb 5K keyframes and scroll bursts without dropping frames.
+    static func dataRateLimitPair(
+        bitrateMbps: Int,
+        colorProfile: VideoColorProfile = .sdr8Bit420,
+        keyframeCeilingBytes: Int? = nil
+    ) -> (bytes: Int, windowSeconds: Double) {
+        if let ceiling = keyframeCeilingBytes {
+            return (ceiling, 0.1)
+        }
+        let bytesPerSecond = Double(max(1, bitrateMbps) * 1_000_000) / 8.0
+        if colorProfile == .hevc10Bit422 {
+            let windowSeconds = 0.5
+            let burstBytes = Int((bytesPerSecond * 2.5 * windowSeconds).rounded())
+            return (burstBytes, windowSeconds)
+        }
+        let windowSeconds = 0.1
+        let burstBytes = Int((bytesPerSecond * 1.5 * windowSeconds).rounded())
+        return (burstBytes, windowSeconds)
     }
 
     var isUsingLowLatencyRateControl: Bool {
         sessionLock.lock(); defer { sessionLock.unlock() }
         return usingLowLatencyRateControl
+    }
+
+    var isPrioritizingEncodingSpeed: Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return prioritizingEncodingSpeed
+    }
+
+    var hasActiveDataRateLimits: Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return dataRateLimitsApplied
+    }
+
+    var p210ConvertedFrameCount: Int {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return p210ConvertedFrames
+    }
+
+    var p210FallbackFrameCount: Int {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return p210FallbackFrames
     }
 
     var isHardwareAccelerated: Bool {
@@ -246,6 +316,31 @@ class VideoEncoder {
         )
     }
 
+    private struct SessionRequest {
+        let width: Int
+        let height: Int
+        let codec: LocalCastConfiguration.Codec
+        let bitrateMbps: Int
+        let fps: Int
+        let quality: Float
+        let colorProfile: VideoColorProfile
+        let colorSpaceMode: LocalCastConfiguration.ColorSpaceMode
+    }
+
+    private struct PreparedSession {
+        let session: VTCompressionSession
+        let lowLatency: Bool
+        let prioritizeSpeed: Bool
+        let dataRateLimitsApplied: Bool
+        let profile: VideoColorProfile
+        let space: LocalCastConfiguration.ColorSpaceMode
+    }
+
+    private struct SessionConfigResult {
+        let prioritizeSpeed: Bool
+        let dataRateLimitsApplied: Bool
+    }
+
     /// Creates a hardware session with an explicit negotiated color profile and
     /// color space, promoting HDR10 to HEVC Main10 and stepping down cleanly
     /// before falling back to H.264.
@@ -271,17 +366,17 @@ class VideoEncoder {
             ? .hevc10Bit420
             : colorProfile
         let candidates: [VideoColorProfile] = codec == .hevc ? requestedProfile.fallbackChain : [.sdr8Bit420]
-        var prepared: (session: VTCompressionSession, lowLatency: Bool,
-                       profile: VideoColorProfile, space: LocalCastConfiguration.ColorSpaceMode)?
+        var prepared: PreparedSession?
         for candidate in candidates {
             let candidateSpace: LocalCastConfiguration.ColorSpaceMode =
                 (colorSpaceMode == .hdr10 && (!candidate.is10Bit || codec != .hevc)) ? .displayP3 : colorSpaceMode
-            if let built = createConfiguredSession(
+            let request = SessionRequest(
                 width: width, height: height, codec: codec,
                 bitrateMbps: bitrateMbps, fps: fps, quality: quality,
                 colorProfile: candidate, colorSpaceMode: candidateSpace
-            ) {
-                prepared = (built.session, built.lowLatency, candidate, candidateSpace)
+            )
+            if let built = createConfiguredSession(request) {
+                prepared = built
                 break
             }
         }
@@ -302,6 +397,8 @@ class VideoEncoder {
         self.session = prepared.session
         hardwareAccelerated = true
         usingLowLatencyRateControl = prepared.lowLatency
+        prioritizingEncodingSpeed = prepared.prioritizeSpeed
+        dataRateLimitsApplied = prepared.dataRateLimitsApplied
         currentWidth = width
         currentHeight = height
         currentCodec = codec
@@ -312,31 +409,32 @@ class VideoEncoder {
         currentFps = fps
         currentQuality = quality
         lastKeyframeTimestamp = .invalid
+        if codec == .hevc && prepared.profile.usesMetalP210Preconversion {
+            ensureP210ConverterLocked()?.prewarm(width: width, height: height)
+        } else {
+            p210Converter?.flush()
+        }
         keyframeLock.withLock {
             outputRecovery = VideoOutputRecovery(awaitingSync: true)
             needsSessionRebuild = false
             rebuildNotified = false
         }
         let profileDesc = codec == .hevc ? "HEVC \(prepared.profile.displayName)" : "H.264 High"
-        logger.info("Video encoder setup complete: \(width)x\(height), \(bitrateMbps)Mbps, \(fps)fps, quality=\(quality), lowLatency=\(prepared.lowLatency), profile=\(profileDesc), space=\(prepared.space.rawValue)")
+        let flagsDesc = "lowLatency=\(prepared.lowLatency), speed=\(prepared.prioritizeSpeed), limits=\(prepared.dataRateLimitsApplied)"
+        logger.info("Video encoder setup: \(width)x\(height) \(bitrateMbps)Mbps \(fps)fps q=\(quality) \(flagsDesc) \(profileDesc) \(prepared.space.rawValue)")
         return true
     }
 
-    private func createConfiguredSession(
-        width: Int, height: Int, codec: LocalCastConfiguration.Codec,
-        bitrateMbps: Int, fps: Int, quality: Float,
-        colorProfile: VideoColorProfile,
-        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode
-    ) -> (session: VTCompressionSession, lowLatency: Bool)? {
-        let vtCodec: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+    private func createConfiguredSession(_ request: SessionRequest) -> PreparedSession? {
+        let vtCodec: CMVideoCodecType = request.codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         // Apple's low-latency rate controller silently downgrades HEVC Main42210
         // to 8-bit 4:2:0; standard real-time mode preserves true 10-bit 4:2:2.
-        let lowLatencyModes = (codec == .hevc && colorProfile == .hevc10Bit422) ? [false] : [true, false]
+        let lowLatencyModes = (request.codec == .hevc && request.colorProfile == .hevc10Bit422) ? [false] : [true, false]
         let sourceFormat: OSType?
-        if codec == .hevc && colorSpaceMode == .hdr10 && colorProfile == .hevc10Bit420 {
+        if request.codec == .hevc && request.colorSpaceMode == .hdr10 && request.colorProfile == .hevc10Bit420 {
             sourceFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-        } else if codec == .hevc {
-            sourceFormat = colorProfile.encoderSourcePixelFormat
+        } else if request.codec == .hevc {
+            sourceFormat = request.colorProfile.encoderSourcePixelFormat
         } else {
             sourceFormat = nil
         }
@@ -353,7 +451,7 @@ class VideoEncoder {
                 specification[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
             }
             status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault, width: Int32(width), height: Int32(height),
+                allocator: kCFAllocatorDefault, width: Int32(request.width), height: Int32(request.height),
                 codecType: vtCodec, encoderSpecification: specification as CFDictionary,
                 imageBufferAttributes: imageAttributes as CFDictionary?, compressedDataAllocator: nil,
                 outputCallback: compressionCallback,
@@ -368,27 +466,28 @@ class VideoEncoder {
             createdSession = nil
         }
         guard status == noErr, let session = createdSession else {
-            logger.error("Hardware encoder creation failed for \(width)x\(height) (\(colorProfile.rawValue)): \(status)")
+            logger.error("Hardware encoder creation failed for \(request.width)x\(request.height) (\(request.colorProfile.rawValue)): \(status)")
             return nil
         }
-        guard configureSession(
-            session, codec: codec, bitrateMbps: bitrateMbps, fps: fps,
-            quality: quality, colorProfile: colorProfile,
-            colorSpaceMode: colorSpaceMode, lowLatency: selectedLowLatency
-        ) else {
+        guard let config = configureSession(session, request: request, lowLatency: selectedLowLatency) else {
             VTCompressionSessionInvalidate(session)
             return nil
         }
-        return (session, selectedLowLatency)
+        return PreparedSession(
+            session: session,
+            lowLatency: selectedLowLatency,
+            prioritizeSpeed: config.prioritizeSpeed,
+            dataRateLimitsApplied: config.dataRateLimitsApplied,
+            profile: request.colorProfile,
+            space: request.colorSpaceMode
+        )
     }
 
     private func configureSession(
-        _ session: VTCompressionSession, codec: LocalCastConfiguration.Codec,
-        bitrateMbps: Int, fps: Int, quality: Float,
-        colorProfile: VideoColorProfile,
-        colorSpaceMode: LocalCastConfiguration.ColorSpaceMode,
+        _ session: VTCompressionSession,
+        request: SessionRequest,
         lowLatency: Bool
-    ) -> Bool {
+    ) -> SessionConfigResult? {
         var hardware: CFTypeRef?
         let hardwareStatus = VTSessionCopyProperty(
             session,
@@ -398,64 +497,116 @@ class VideoEncoder {
         guard (hardwareStatus == noErr && hardware as? Bool == true)
                 || hardwareStatus == kVTPropertyNotSupportedErr else {
             logger.error("VideoToolbox could not verify hardware encoding")
-            return false
+            return nil
         }
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (bitrateMbps * 1000 * 1000) as CFNumber)
-        let profileLevel = codec == .hevc ? colorProfile.vtHEVCProfileLevel : kVTProfileLevel_H264_High_AutoLevel
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: request.fps as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (request.bitrateMbps * 1000 * 1000) as CFNumber)
+        let profileLevel = request.codec == .hevc ? request.colorProfile.vtHEVCProfileLevel : kVTProfileLevel_H264_High_AutoLevel
         let profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
-        if codec == .hevc && colorProfile.is10Bit && profileStatus != noErr {
-            logger.warning("Hardware encoder rejected HEVC \(colorProfile.rawValue) profile (\(profileStatus)); stepping down")
-            return false
+        if request.codec == .hevc && request.colorProfile.is10Bit && profileStatus != noErr {
+            logger.warning("Hardware encoder rejected HEVC \(request.colorProfile.rawValue) profile (\(profileStatus)); stepping down")
+            return nil
         }
-        let color = Self.colorProperties(for: colorSpaceMode)
+        let color = Self.colorProperties(for: request.colorSpaceMode)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: color.primaries)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: color.transfer)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: color.matrix)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Int(Int32.max) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: keyframeIntervalSeconds as CFNumber)
+        let config = configureRateControlAndSpeed(session, request: request, lowLatency: lowLatency)
+        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+        guard prepareStatus == noErr else {
+            logger.error("Hardware encoder preparation failed (\(request.colorProfile.rawValue)): \(prepareStatus)")
+            return nil
+        }
+        return config
+    }
+
+    private func configureRateControlAndSpeed(
+        _ session: VTCompressionSession,
+        request: SessionRequest,
+        lowLatency: Bool
+    ) -> SessionConfigResult {
         if lowLatency {
             VTSessionSetProperty(
                 session,
                 key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
-                value: Self.maxAllowedFrameQP(forQuality: quality, fastLAN: isFastLANMode) as CFNumber
+                value: Self.maxAllowedFrameQP(forQuality: request.quality, fastLAN: isFastLANMode) as CFNumber
             )
-            if #available(macOS 14.0, *) {
+        } else {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: request.quality as CFNumber)
+            if #available(macOS 15.0, *) {
                 VTSessionSetProperty(
                     session,
-                    key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                    value: kCFBooleanTrue
+                    key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
+                    value: kVTQPModulationLevel_Default as CFNumber
                 )
             }
-        } else {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: quality as CFNumber)
-            if #available(macOS 15.0, *) {
-                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, value: kVTQPModulationLevel_Default as CFNumber)
-            }
+        }
+        var prioritizeSpeed = false
+        if #available(macOS 14.0, *),
+           Self.shouldPrioritizeEncodingSpeed(
+               codec: request.codec, colorProfile: request.colorProfile, lowLatency: lowLatency
+           ) {
+            let speedStatus = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                value: kCFBooleanTrue
+            )
+            prioritizeSpeed = speedStatus == noErr
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
-        if codec == .h264 {
+        if request.codec == .h264 {
             if lowLatency {
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanFalse)
             }
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         }
-        if Self.shouldApplyDataRateLimits(lowLatency: lowLatency, fastLAN: isFastLANMode) {
-            let limitStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits(bitrateMbps: bitrateMbps))
-            if limitStatus != noErr {
+        var appliedDataRateLimits = false
+        if Self.shouldApplyDataRateLimits(
+            lowLatency: lowLatency, fastLAN: isFastLANMode, colorProfile: request.colorProfile
+        ) {
+            let limits = dataRateLimits(bitrateMbps: request.bitrateMbps, colorProfile: request.colorProfile)
+            let limitStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
+            if limitStatus == noErr {
+                appliedDataRateLimits = true
+            } else {
                 logger.warning("DataRateLimits rejected (\(limitStatus)); keyframe bursts are unbounded on this encoder config")
             }
         }
-        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
-        guard prepareStatus == noErr else {
-            logger.error("Hardware encoder preparation failed (\(colorProfile.rawValue)): \(prepareStatus)")
-            return false
+        return SessionConfigResult(prioritizeSpeed: prioritizeSpeed, dataRateLimitsApplied: appliedDataRateLimits)
+    }
+
+    private func ensureP210ConverterLocked() -> P210PixelBufferConverting? {
+        if !p210ConverterAttempted {
+            p210ConverterAttempted = true
+            p210Converter = p210ConverterFactory()
+            if p210Converter == nil {
+                logger.warning("Metal P210 converter unavailable; falling back to direct BGRA submission for Main42210")
+            }
         }
-        return true
+        return p210Converter
+    }
+
+    private func prepareEncodeImageBufferLocked(_ imageBuffer: CVPixelBuffer) -> CVPixelBuffer {
+        guard currentCodec == .hevc,
+              currentColorProfile.usesMetalP210Preconversion,
+              CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_32BGRA else {
+            return imageBuffer
+        }
+        if let converted = ensureP210ConverterLocked()?.convert(
+            imageBuffer,
+            colorSpaceMode: currentColorSpaceMode
+        ) {
+            p210ConvertedFrames += 1
+            return converted
+        }
+        p210FallbackFrames += 1
+        return imageBuffer
     }
     
     /// Report a submission error to this frame's owner, after releasing the
@@ -512,10 +663,11 @@ class VideoEncoder {
             logger.debug("🔑 Encoding forced keyframe NOW")
         }
         
+        let encodeBuffer = prepareEncodeImageBufferLocked(imageBuffer)
         var flags: VTEncodeInfoFlags = []
         let status = VTCompressionSessionEncodeFrame(
             session,
-            imageBuffer: imageBuffer,
+            imageBuffer: encodeBuffer,
             presentationTimeStamp: presentationTimestamp,
             duration: duration,
             frameProperties: frameProperties,
@@ -559,10 +711,20 @@ class VideoEncoder {
             guard (1...1_000).contains(bps) else { return false }
             let avgBitRate = bps * 1_000_000
             let s1 = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: avgBitRate as CFNumber)
-            let s2: OSStatus = Self.shouldApplyDataRateLimits(lowLatency: usingLowLatencyRateControl, fastLAN: isFastLANMode)
-                ? VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits(bitrateMbps: bps))
+            let applyLimits = Self.shouldApplyDataRateLimits(
+                lowLatency: usingLowLatencyRateControl,
+                fastLAN: isFastLANMode,
+                colorProfile: currentColorProfile
+            )
+            let s2: OSStatus = applyLimits
+                ? VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_DataRateLimits,
+                    value: dataRateLimits(bitrateMbps: bps, colorProfile: currentColorProfile)
+                )
                 : noErr
-            
+            dataRateLimitsApplied = applyLimits && s2 == noErr
+
             if s1 == noErr && s2 == noErr {
                 currentBitrateMbps = bps
                 logger.info("Live update: bitrate → \(bps) Mbps")
@@ -618,33 +780,23 @@ class VideoEncoder {
         return allOk
     }
     
-    /// DataRateLimits pair bounding bursts to ~1.5x the average bitrate over a
-    /// 100ms window, so a keyframe is small enough to serialize onto the wire
-    /// within a frame interval. With no retransmit, a multi-MB keyframe spends
-    /// 100ms+ in flight and a single lost fragment discards the whole frame;
-    /// keeping keyframes near the per-window budget trades a softer IDR for a
-    /// stream that survives the uplink. VideoToolbox reads the array as
-    /// alternating [bytes, seconds] CFNumbers and accepts fractional seconds;
-    /// callers check the VTSessionSetProperty status since support varies by
-    /// codec and OS version.
-    private func dataRateLimits(bitrateMbps: Int) -> CFArray {
-        if let ceiling = keyframeCeilingBytes {
-            // Fast LAN: bound the keyframe burst to the receiver's fragment cap.
-            // A keyframe is emitted within one frame interval (< 0.1s), so this
-            // caps the keyframe size directly. The implied rate (ceiling / 0.1s)
-            // sits far above the average bitrate, leaving P-frames unaffected.
-            return [NSNumber(value: ceiling), NSNumber(value: 0.1)] as CFArray
-        }
-        let bytesPerSecond = (bitrateMbps * 1_000_000) / 8
-        let windowSeconds = 0.1
-        let burstBytes = Int(Double(bytesPerSecond) * 1.5 * windowSeconds)
-        return [NSNumber(value: burstBytes), NSNumber(value: windowSeconds)] as CFArray
+    /// DataRateLimits `[bytes, seconds]` CFArray built from `dataRateLimitPair`.
+    /// Resilient links bound bursts so keyframes survive lossy Wi-Fi uplinks,
+    /// with wider headroom for Main42210 so 5K 10-bit 4:2:2 bursts do not drop.
+    private func dataRateLimits(bitrateMbps: Int, colorProfile: VideoColorProfile) -> CFArray {
+        let pair = Self.dataRateLimitPair(
+            bitrateMbps: bitrateMbps,
+            colorProfile: colorProfile,
+            keyframeCeilingBytes: keyframeCeilingBytes
+        )
+        return [NSNumber(value: pair.bytes), NSNumber(value: pair.windowSeconds)] as CFArray
     }
 
     /// Set the Fast LAN keyframe byte ceiling (nil means resilient mode).
     /// In low-latency rate control, omit DataRateLimits completely and instead
     /// adjust MaxAllowedFrameQP to the Fast LAN quality floor. In standard
-    /// real-time mode (e.g. HEVC Main42210), re-apply DataRateLimits live.
+    /// real-time mode, omit DataRateLimits for Fast LAN Main42210 and re-apply
+    /// them live when returning to Resilient or non-422 fallback profiles.
     func setFastLAN(keyframeCeilingBytes: Int?) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -661,10 +813,21 @@ class VideoEncoder {
             )
             // Ensure no stale DataRateLimits remain active under low-latency mode.
             _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [] as CFArray)
+            dataRateLimitsApplied = false
             return
         }
-        let value = dataRateLimits(bitrateMbps: currentBitrateMbps)
+        if !Self.shouldApplyDataRateLimits(
+            lowLatency: false,
+            fastLAN: nextFastLAN,
+            colorProfile: currentColorProfile
+        ) {
+            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [] as CFArray)
+            dataRateLimitsApplied = false
+            return
+        }
+        let value = dataRateLimits(bitrateMbps: currentBitrateMbps, colorProfile: currentColorProfile)
         let status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: value)
+        dataRateLimitsApplied = status == noErr
         if status != noErr {
             logger.warning("Live DataRateLimits update failed: \(status)")
         }
@@ -713,7 +876,10 @@ class VideoEncoder {
         if !rebuilt, let broken = session {
             VTCompressionSessionInvalidate(broken)
             session = nil
+            p210Converter?.flush()
             hardwareAccelerated = false
+            prioritizingEncodingSpeed = false
+            dataRateLimitsApplied = false
         }
         sessionLock.unlock()
         if rebuilt {
@@ -753,7 +919,10 @@ class VideoEncoder {
             VTCompressionSessionInvalidate(session)
             self.session = nil
         }
+        p210Converter?.flush()
         hardwareAccelerated = false
+        prioritizingEncodingSpeed = false
+        dataRateLimitsApplied = false
         lastKeyframeTimestamp = .invalid
         keyframeLock.withLock {
             outputRecovery = VideoOutputRecovery()
@@ -771,7 +940,10 @@ class VideoEncoder {
             VTCompressionSessionInvalidate(session)
             self.session = nil
         }
+        p210Converter?.flush()
         hardwareAccelerated = false
+        prioritizingEncodingSpeed = false
+        dataRateLimitsApplied = false
         lastKeyframeTimestamp = .invalid
         keyframeLock.withLock {
             outputRecovery = VideoOutputRecovery()
