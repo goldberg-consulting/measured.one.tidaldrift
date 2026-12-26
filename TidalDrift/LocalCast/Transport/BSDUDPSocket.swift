@@ -35,6 +35,7 @@ final class BSDUDPSocket {
     private final class FDStorage {
         private let lock = NSLock()
         private var fd: Int32
+        private var completions: [() -> Void] = []
 
         init(_ fd: Int32) {
             self.fd = fd
@@ -44,12 +45,20 @@ final class BSDUDPSocket {
             lock.withLock { fd }
         }
 
-        func take() -> Int32 {
-            lock.withLock {
+        func addCompletion(_ completion: @escaping () -> Void) {
+            lock.withLock { completions.append(completion) }
+        }
+
+        func closeAndDrain() {
+            let (rawFD, pending): (Int32, [() -> Void]) = lock.withLock {
                 let value = fd
                 fd = -1
-                return value
+                let callbacks = completions
+                completions.removeAll()
+                return (value, callbacks)
             }
+            if rawFD >= 0 { Darwin.close(rawFD) }
+            for callback in pending { callback() }
         }
 
         deinit {
@@ -85,7 +94,6 @@ final class BSDUDPSocket {
     private var cancelInFlight = false
     private var persistentDontFragment = false
     private var readSource: DispatchSourceRead?
-    private var closeCompletions: [() -> Void] = []
 
     // Pre-allocated send scratch buffers guarded by `sendLock`.
     private let sendMsgHeaders: RawMsgHdrXBuffer
@@ -301,21 +309,11 @@ final class BSDUDPSocket {
         }
         let storage = fdStorage
         source.setCancelHandler { [weak self] in
-            let callbacks: [() -> Void]
-            if let self {
-                callbacks = self.sendLock.withLock {
-                    self.fdClosed = true
-                    self.cancelInFlight = false
-                    let pending = self.closeCompletions
-                    self.closeCompletions.removeAll()
-                    return pending
-                }
-            } else {
-                callbacks = []
+            self?.sendLock.withLock {
+                self?.fdClosed = true
+                self?.cancelInFlight = false
             }
-            let rawFD = storage.take()
-            if rawFD >= 0 { Darwin.close(rawFD) }
-            for callback in callbacks { callback() }
+            storage.closeAndDrain()
         }
         source.resume()
     }
@@ -324,7 +322,7 @@ final class BSDUDPSocket {
         enum Action {
             case invokeNow
             case cancel(DispatchSourceRead)
-            case closeFD(Int32)
+            case closeNow
             case waitForCancel
         }
         let action: Action = sendLock.withLock {
@@ -333,24 +331,24 @@ final class BSDUDPSocket {
             if let source = readSource {
                 readSource = nil
                 cancelInFlight = true
-                if let completion { closeCompletions.append(completion) }
+                if let completion { fdStorage.addCompletion(completion) }
                 return .cancel(source)
             }
             if cancelInFlight {
-                if let completion { closeCompletions.append(completion) }
+                if let completion { fdStorage.addCompletion(completion) }
                 return .waitForCancel
             }
             fdClosed = true
-            return .closeFD(fdStorage.take())
+            if let completion { fdStorage.addCompletion(completion) }
+            return .closeNow
         }
         switch action {
         case .invokeNow:
             completion?()
         case .cancel(let source):
             source.cancel()
-        case .closeFD(let rawFD):
-            if rawFD >= 0 { Darwin.close(rawFD) }
-            completion?()
+        case .closeNow:
+            fdStorage.closeAndDrain()
         case .waitForCancel:
             break
         }

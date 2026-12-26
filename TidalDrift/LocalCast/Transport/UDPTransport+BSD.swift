@@ -123,14 +123,13 @@ extension UDPTransport {
         }
         guard let target else { return false }
 
-        if plaintextMode == .viewer { connectionsLock.lock() }
-        defer { if plaintextMode == .viewer { connectionsLock.unlock() } }
-        guard plaintextMode != .viewer || !viewerDeparted else { return true }
-
         let keyAtEnqueue = forcePlaintext ? nil : sessionKey
         guard keyAtEnqueue != nil || plaintextMode.allows(packet.type) else { return true }
 
-        connectionsLock.withLock { bsdDestinations[endpointKey] = target }
+        connectionsLock.lock()
+        defer { connectionsLock.unlock() }
+        guard plaintextMode != .viewer || !viewerDeparted else { return true }
+        bsdDestinations[endpointKey] = target
         sendQueue.async { [weak self] in
             self?.performBSDSend(
                 packet: packet,
