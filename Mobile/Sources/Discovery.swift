@@ -7,11 +7,15 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         let name: String
         let address: String
         var ready = true
+        var screenSharingReady = false
+        var screenSharingPort: UInt16 = 5900
         var services: [String] = []
         var allAddresses: [String] = []
         var hostName: String? = nil
         var aliases: [String] = []
         var id: String { address }
+
+        var isConnectable: Bool { ready || screenSharingReady }
 
         func matches(_ query: String) -> Bool {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -39,6 +43,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         var peerId: String? = nil
         var displayName: String? = nil
         var addresses: [String] = []
+        var port: UInt16? = nil
 
         var allIPs: [String] {
             var seen: Set<String> = [address]
@@ -135,12 +140,16 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             func priority(_ r: Record) -> Int {
                 if r.ready { return 0 }
                 if r.type == "_tidaldrift-cast._udp" { return 1 }
-                if r.type == "_tidaldrift._tcp" { return 2 }
-                return 3
+                if r.type == "_rfb._tcp" { return 2 }
+                if r.type == "_tidaldrift._tcp" { return 3 }
+                return 4
             }
             let ordered = entries.sorted { (priority($0), $0.name, $0.address) < (priority($1), $1.name, $1.address) }
             guard let best = ordered.first else { return nil }
             let ready = entries.contains(where: \.ready)
+            let rfbRecords = entries.filter { $0.type == "_rfb._tcp" }
+            let screenSharingReady = !rfbRecords.isEmpty
+            let screenSharingPort = rfbRecords.compactMap(\.port).first(where: { $0 > 0 }) ?? 5900
             let targetAddress = best.address
 
             var allAddresses: [String] = []
@@ -173,6 +182,8 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 name: chosenName,
                 address: targetAddress,
                 ready: ready,
+                screenSharingReady: screenSharingReady,
+                screenSharingPort: screenSharingPort,
                 services: labels,
                 allAddresses: allAddresses,
                 hostName: hostName,
@@ -180,6 +191,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             )
         }.sorted {
             if $0.ready != $1.ready { return $0.ready }
+            if $0.screenSharingReady != $1.screenSharingReady { return $0.screenSharingReady }
             if $0.name == $1.name { return $0.address < $1.address }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
@@ -427,6 +439,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
 
         let localIPs = deduplicatedLocalIPs(from: addresses)
+        let resolvedPort: UInt16? = (sender.port > 0 && sender.port <= Int(UInt16.max)) ? UInt16(sender.port) : nil
         if let primary = localIPs.first {
             offSubnetHosts.remove(sender.name)
             records[key] = Record(
@@ -437,7 +450,8 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 hostName: sender.hostName,
                 peerId: txt["peerId"],
                 displayName: txt["tdname"],
-                addresses: localIPs
+                addresses: localIPs,
+                port: resolvedPort
             )
         } else {
             records.removeValue(forKey: key)

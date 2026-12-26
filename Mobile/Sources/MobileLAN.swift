@@ -38,6 +38,26 @@ enum MobileLAN {
         parseIPv4(ip) != nil
     }
 
+    /// Parses an IPv4 address with an optional `:port` suffix (e.g. `192.168.1.16` or `192.168.1.16:5901`).
+    static func parseHostPort(_ input: String, defaultPort: UInt16) -> (host: String, port: UInt16)? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count == 1 {
+            guard isValidIPv4(trimmed) else { return nil }
+            return (trimmed, defaultPort)
+        }
+        guard parts.count == 2 else { return nil }
+        let host = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let portString = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidIPv4(host),
+              let port = UInt16(portString),
+              port >= 1 else {
+            return nil
+        }
+        return (host, port)
+    }
+
     static func isRFC1918(_ ip: UInt32) -> Bool {
         let ranges: [(network: UInt32, mask: UInt32)] = [
             (0x0a000000, 0xff000000), // 10.0.0.0/8

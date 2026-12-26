@@ -14,9 +14,18 @@ xcrun swiftc -module-cache-path /tmp/td-mobtests \
     -L "$platform_dir/Developer/usr/lib" \
     -Xlinker -bundle \
     -framework XCTest \
+    -lz \
     Sources/ViewportTransform.swift \
     Sources/Pairing.swift \
+    Sources/MacKey.swift \
+    Sources/MobileLAN.swift \
+    Sources/Discovery.swift \
+    Sources/RFBCrypto.swift \
+    Sources/RFBProtocol.swift \
+    Sources/RFBFramebuffer.swift \
+    Sources/RFBKeyMap.swift \
     ../TidalDrift/LocalCast/Security/SessionCrypto.swift \
     Tests/ViewportTransformTests.swift \
+    Tests/RFBTests.swift \
     -o "$tmp/ViewportTests.xctest/Contents/MacOS/ViewportTests"
 xcrun xctest "$tmp/ViewportTests.xctest"

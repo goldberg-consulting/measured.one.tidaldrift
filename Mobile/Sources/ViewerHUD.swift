@@ -4,7 +4,7 @@ import SwiftUI
 /// Designed to stay out of macOS menu bar corners and adapt smoothly across
 /// iPhone portrait, iPhone landscape, foldable/iPhone Duo, and iPad layouts.
 struct ViewerHUD: View {
-    @ObservedObject var stream: Stream
+    @ObservedObject var stream: RemoteSession
     @ObservedObject var viewport: ViewportController
     @Binding var expanded: Bool
     @Binding var panelOpen: Bool
@@ -343,7 +343,7 @@ struct ViewerHUD: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(stream.hostName)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(stream.viaVPN ? "VPN" : "LAN") · \(stream.address)")
+                    Text("\(stream.mode.title) · \(stream.viaVPN ? "VPN" : "LAN") · \(stream.address)\(stream.port != stream.mode.defaultPort ? ":\(stream.port)" : "")")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                 }
