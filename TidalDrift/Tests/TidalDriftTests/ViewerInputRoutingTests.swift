@@ -23,7 +23,7 @@ final class ViewerInputRoutingTests: XCTestCase {
         XCTAssertNotNil(input.pointer(.rightMouseDragged, at: point))
         XCTAssertNil(input.pointer(.leftMouseUp, at: point))
         XCTAssertNil(input.pointer(.rightMouseDragged, at: nil))
-        guard case .mouseUp(let button, let x, let y) = input.pointer(.rightMouseUp, at: nil) else {
+        guard case .mouseUp(let button, let x, let y, _, _) = input.pointer(.rightMouseUp, at: nil) else {
             return XCTFail("Missing remote mouse-up")
         }
         XCTAssertEqual(button, 1)
@@ -55,7 +55,7 @@ final class ViewerInputRoutingTests: XCTestCase {
             return code
         }
         XCTAssertEqual(keys.sorted(), [4, 55])
-        guard case .mouseUp(0, let x, let y) = released.first else { return XCTFail("Missing mouse-up") }
+        guard case .mouseUp(0, let x, let y, _, _) = released.first else { return XCTFail("Missing mouse-up") }
         XCTAssertEqual(CGPoint(x: x, y: y), point)
         session.isConnected = true
         XCTAssertNil(input.pointer(.leftMouseUp, at: point))

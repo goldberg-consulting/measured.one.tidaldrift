@@ -120,20 +120,28 @@ class InputInjector {
         set { captureBoundsLock.lock(); _captureBounds = newValue; captureBoundsLock.unlock() }
     }
 
-    /// Mouse button currently held down (0 = left, 1 = right, 2 = other), so a
-    /// subsequent move can be injected as a drag rather than a plain move.
-    /// Guarded by `heldStateLock`.
-    private var heldMouseButton: Int?
+    /// Mouse buttons currently held down in press order (0 = left, 1 = right,
+    /// 2 = middle, 3 = back, 4 = forward, ...), so legacy `.mouseMove` packets
+    /// from older or mobile clients can still promote to drags and disconnect
+    /// cleanup can release every held button. Guarded by `heldStateLock`.
+    private var heldMouseButtons: [Int] = []
     /// Fractional scroll state shares the held-input lock and resets on departure.
     private var scrollEventBuilder = RemoteScrollEventBuilder()
 
     /// Limits the release-visible click-mapping diagnostic to the first few clicks.
     private var mouseDownLogCount = 0
-    
-    enum RemoteInput {
-        case mouseMove(x: Double, y: Double)
-        case mouseDown(button: Int, x: Double, y: Double)
-        case mouseUp(button: Int, x: Double, y: Double)
+
+    enum MouseEventPhase {
+        case down
+        case up
+        case drag
+    }
+
+    enum RemoteInput: Equatable {
+        case mouseMove(x: Double, y: Double, modifiers: UInt64 = 0)
+        case mouseDragged(button: Int, x: Double, y: Double, modifiers: UInt64 = 0)
+        case mouseDown(button: Int, x: Double, y: Double, clickCount: Int = 1, modifiers: UInt64 = 0)
+        case mouseUp(button: Int, x: Double, y: Double, clickCount: Int = 1, modifiers: UInt64 = 0)
         case keyDown(keyCode: UInt16, modifiers: UInt64)
         case keyUp(keyCode: UInt16, modifiers: UInt64)
         /// `precise` mirrors NSEvent.hasPreciseScrollingDeltas: true for
@@ -370,6 +378,102 @@ class InputInjector {
         }
     }
     
+    static func mouseEventType(for button: Int, phase: MouseEventPhase) -> CGEventType {
+        switch (button, phase) {
+        case (0, .down): .leftMouseDown
+        case (0, .up): .leftMouseUp
+        case (0, .drag): .leftMouseDragged
+        case (1, .down): .rightMouseDown
+        case (1, .up): .rightMouseUp
+        case (1, .drag): .rightMouseDragged
+        case (_, .down): .otherMouseDown
+        case (_, .up): .otherMouseUp
+        case (_, .drag): .otherMouseDragged
+        }
+    }
+
+    /// Build a CoreGraphics mouse `CGEvent` without posting it so live
+    /// injection and unit tests share identical button-number, click-state,
+    /// and modifier-flag behavior (including Back/Forward buttons >= 3 where
+    /// `CGMouseButton(rawValue:)` is nil and `.mouseEventButtonNumber` must be
+    /// populated explicitly).
+    static func makeMouseEvent(
+        type: CGEventType,
+        button: Int,
+        location: CGPoint,
+        clickCount: Int? = nil,
+        modifiers: UInt64 = 0,
+        source: CGEventSource? = nil
+    ) -> CGEvent? {
+        guard button >= 0, button <= RemoteInput.maxMouseButton else { return nil }
+        let cgButton: CGMouseButton = button == 0 ? .left : (button == 1 ? .right : .center)
+        guard let event = CGEvent(
+            mouseEventSource: source,
+            mouseType: type,
+            mouseCursorPosition: location,
+            mouseButton: cgButton
+        ) else {
+            return nil
+        }
+        if type != .mouseMoved {
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+        }
+        if let clickCount {
+            event.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+        }
+        if modifiers != 0 {
+            event.flags = CGEventFlags(rawValue: modifiers & allowedModifierMask)
+        }
+        return event
+    }
+
+    /// Build the `CGEvent` for a mouse `RemoteInput` while updating held-button
+    /// state, without posting it. Returns nil for keyboard/scroll inputs or
+    /// invalid button numbers.
+    func makeMouseEvent(for input: RemoteInput, source: CGEventSource? = nil) -> CGEvent? {
+        switch input {
+        case .mouseMove(let x, let y, let modifiers):
+            let point = normalizedToScreenCoordinates(x: x, y: y)
+            // Legacy/mobile clients send plain mouseMove during drags; promote
+            // to the matching dragged event while any button is held.
+            let held: Int? = heldStateLock.withLock { heldMouseButtons.last }
+            let moveType = held.map { Self.mouseEventType(for: $0, phase: .drag) } ?? .mouseMoved
+            return Self.makeMouseEvent(
+                type: moveType, button: held ?? 0, location: point,
+                modifiers: modifiers, source: source
+            )
+        case .mouseDragged(let button, let x, let y, let modifiers):
+            let point = normalizedToScreenCoordinates(x: x, y: y)
+            return Self.makeMouseEvent(
+                type: Self.mouseEventType(for: button, phase: .drag),
+                button: button, location: point, modifiers: modifiers, source: source
+            )
+        case .mouseDown(let button, let x, let y, let clickCount, let modifiers):
+            let point = normalizedToScreenCoordinates(x: x, y: y)
+            guard let event = Self.makeMouseEvent(
+                type: Self.mouseEventType(for: button, phase: .down),
+                button: button, location: point, clickCount: clickCount,
+                modifiers: modifiers, source: source
+            ) else { return nil }
+            heldStateLock.withLock {
+                heldMouseButtons.removeAll { $0 == button }
+                heldMouseButtons.append(button)
+            }
+            return event
+        case .mouseUp(let button, let x, let y, let clickCount, let modifiers):
+            let point = normalizedToScreenCoordinates(x: x, y: y)
+            guard let event = Self.makeMouseEvent(
+                type: Self.mouseEventType(for: button, phase: .up),
+                button: button, location: point, clickCount: clickCount,
+                modifiers: modifiers, source: source
+            ) else { return nil }
+            heldStateLock.withLock { heldMouseButtons.removeAll { $0 == button } }
+            return event
+        case .keyDown, .keyUp, .scroll:
+            return nil
+        }
+    }
+
     func inject(_ input: RemoteInput) {
         inputCount += 1
         
@@ -398,33 +502,19 @@ class InputInjector {
         }
         
         switch input {
-        case .mouseMove(let x, let y):
-            let point = normalizedToScreenCoordinates(x: x, y: y)
-            // While a button is held, a move is a *drag*. AppKit's window/title-bar
-            // and selection tracking loops consume `.leftMouseDragged` (not
-            // `.mouseMoved`), so sending plain moves made drags jump to the drop
-            // point instead of tracking. Emit the matching dragged event for the
-            // held button so drags follow the cursor live.
-            let moveType: CGEventType
-            let moveButton: CGMouseButton
-            heldStateLock.lock()
-            let held = heldMouseButton
-            heldStateLock.unlock()
-            if let held {
-                moveType = held == 0 ? .leftMouseDragged : (held == 1 ? .rightMouseDragged : .otherMouseDragged)
-                moveButton = CGMouseButton(rawValue: UInt32(held)) ?? .left
-            } else {
-                moveType = .mouseMoved
-                moveButton = .left
-            }
-            guard let event = CGEvent(mouseEventSource: eventSource, mouseType: moveType, mouseCursorPosition: point, mouseButton: moveButton) else {
-                if inputCount <= 5 { logger.error("❌ Failed to create mouseMove event") }
+        case .mouseMove, .mouseDragged:
+            guard let event = makeMouseEvent(for: input, source: eventSource) else {
+                if inputCount <= 5 { logger.error("❌ Failed to create mouseMove/drag event") }
                 return
             }
             event.post(tap: .cghidEventTap)
-            
-        case .mouseDown(let button, let x, let y):
-            let point = normalizedToScreenCoordinates(x: x, y: y)
+
+        case .mouseDown(let button, let x, let y, _, _):
+            guard let event = makeMouseEvent(for: input, source: eventSource) else {
+                lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseDown CGEvent button=\(button) at norm(\(x), \(y))")
+                return
+            }
+            let point = event.location
             // Release-visible mapping log for the first few clicks so a coordinate
             // offset (esp. single-window/app streaming) can be diagnosed from a
             // normal build via Console: filter subsystem com.tidaldrift.
@@ -433,29 +523,15 @@ class InputInjector {
                 let b = captureBounds.map { "(\(Int($0.origin.x)),\(Int($0.origin.y)) \(Int($0.width))x\(Int($0.height)))" } ?? "fullDisplay"
                 logger.info("🖱️ map norm(\(String(format: "%.3f", x)), \(String(format: "%.3f", y))) -> screen(\(Int(point.x)), \(Int(point.y))) bounds=\(b)")
             }
-            let type: CGEventType = button == 0 ? .leftMouseDown : (button == 1 ? .rightMouseDown : .otherMouseDown)
-            guard let mouseButton = CGMouseButton(rawValue: UInt32(button)),
-                  let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton) else {
-                lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseDown CGEvent at norm(\(x), \(y))")
-                return
-            }
-            heldStateLock.lock()
-            heldMouseButton = button
-            heldStateLock.unlock()
             lcDebug("[INPUT-DIAG] 💉 INJECTING mouseDown button=\(button) at screen(\(Int(point.x)), \(Int(point.y))) from norm(\(String(format: "%.3f", x)), \(String(format: "%.3f", y))) bounds=\(String(describing: captureBounds))")
             event.post(tap: .cghidEventTap)
-            
-        case .mouseUp(let button, let x, let y):
-            let point = normalizedToScreenCoordinates(x: x, y: y)
-            let type: CGEventType = button == 0 ? .leftMouseUp : (button == 1 ? .rightMouseUp : .otherMouseUp)
-            guard let mouseButton = CGMouseButton(rawValue: UInt32(button)),
-                  let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton) else {
-                lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseUp CGEvent at norm(\(x), \(y))")
+
+        case .mouseUp(let button, let x, let y, _, _):
+            guard let event = makeMouseEvent(for: input, source: eventSource) else {
+                lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseUp CGEvent button=\(button) at norm(\(x), \(y))")
                 return
             }
-            heldStateLock.lock()
-            if heldMouseButton == button { heldMouseButton = nil }
-            heldStateLock.unlock()
+            let point = event.location
             lcDebug("[INPUT-DIAG] 💉 INJECTING mouseUp button=\(button) at screen(\(Int(point.x)), \(Int(point.y)))")
             event.post(tap: .cghidEventTap)
             
@@ -501,7 +577,7 @@ class InputInjector {
     }
 
     /// Release every modifier key still latched from injected input, and any
-    /// held mouse button. Call this when the client goes away: UDP gives no
+    /// held mouse buttons. Call this when the client goes away: UDP gives no
     /// disconnect guarantee, so a release can be lost in flight, and a latched
     /// Command key makes the host keyboard appear broken to whoever is sitting
     /// in front of it.
@@ -509,8 +585,8 @@ class InputInjector {
         heldStateLock.lock()
         let stuckKeys = heldModifierKeyCodes
         heldModifierKeyCodes.removeAll()
-        let stuckButton = heldMouseButton
-        heldMouseButton = nil
+        let stuckButtons = heldMouseButtons
+        heldMouseButtons.removeAll()
         scrollEventBuilder = RemoteScrollEventBuilder()
         heldStateLock.unlock()
 
@@ -520,12 +596,19 @@ class InputInjector {
             event.post(tap: .cghidEventTap)
         }
 
-        if let button = stuckButton {
-            let type: CGEventType = button == 0 ? .leftMouseUp : (button == 1 ? .rightMouseUp : .otherMouseUp)
+        if !stuckButtons.isEmpty {
             let location = CGEvent(source: nil)?.location ?? .zero
-            if let mouseButton = CGMouseButton(rawValue: UInt32(button)),
-               let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: mouseButton) {
-                event.post(tap: .cghidEventTap)
+            for button in stuckButtons {
+                if let event = Self.makeMouseEvent(
+                    type: Self.mouseEventType(for: button, phase: .up),
+                    button: button,
+                    location: location,
+                    clickCount: 1,
+                    modifiers: 0,
+                    source: nil
+                ) {
+                    event.post(tap: .cghidEventTap)
+                }
             }
         }
 
@@ -536,54 +619,95 @@ class InputInjector {
 }
 
 extension InputInjector.RemoteInput {
+    /// Highest mouse button index the wire format accepts (macOS HID/CGEvent
+    /// supports 32 mouse buttons: 0 = left, 1 = right, 2 = middle, 3 = back,
+    /// 4 = forward, 5...31 = extra buttons).
+    static let maxMouseButton = 31
+
+    /// Sentinel byte in Tag 1 extended payloads indicating a plain `.mouseMove`
+    /// carrying modifiers (rather than a `.mouseDragged` for a specific button).
+    private static let noDragButtonSentinel: UInt8 = 0xFF
+
+    private static func appendDouble(_ value: Double, to data: inout Data) {
+        var bits = value.bitPattern.bigEndian
+        withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendUInt16(_ value: UInt16, to data: inout Data) {
+        var big = value.bigEndian
+        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendUInt64(_ value: UInt64, to data: inout Data) {
+        var big = value.bigEndian
+        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendMouseButton(
+        tag: UInt8,
+        button: Int,
+        point: (x: Double, y: Double),
+        clickCount: Int,
+        modifiers: UInt64,
+        to data: inout Data
+    ) {
+        data.append(tag)
+        data.append(UInt8(clamping: button))
+        appendDouble(point.x, to: &data)
+        appendDouble(point.y, to: &data)
+        let normalizedClicks = max(1, clickCount)
+        if normalizedClicks != 1 || modifiers != 0 {
+            appendUInt16(UInt16(clamping: normalizedClicks), to: &data)
+            appendUInt64(modifiers, to: &data)
+        }
+    }
+
     func serialize() -> Data {
         var data = Data()
         switch self {
-        case .mouseMove(let x, let y):
+        case .mouseMove(let x, let y, let modifiers):
             data.append(1)
-            var xb = x.bitPattern.bigEndian
-            var yb = y.bitPattern.bigEndian
-            withUnsafeBytes(of: &xb) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &yb) { data.append(contentsOf: $0) }
-        case .mouseDown(let button, let x, let y):
-            data.append(2)
-            data.append(UInt8(button))
-            var xb = x.bitPattern.bigEndian
-            var yb = y.bitPattern.bigEndian
-            withUnsafeBytes(of: &xb) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &yb) { data.append(contentsOf: $0) }
-        case .mouseUp(let button, let x, let y):
-            data.append(3)
-            data.append(UInt8(button))
-            var xb = x.bitPattern.bigEndian
-            var yb = y.bitPattern.bigEndian
-            withUnsafeBytes(of: &xb) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &yb) { data.append(contentsOf: $0) }
+            Self.appendDouble(x, to: &data)
+            Self.appendDouble(y, to: &data)
+            // Append-only extension: older hosts ignore trailing bytes and read (x, y).
+            if modifiers != 0 {
+                data.append(Self.noDragButtonSentinel)
+                Self.appendUInt64(modifiers, to: &data)
+            }
+        case .mouseDragged(let button, let x, let y, let modifiers):
+            data.append(1)
+            Self.appendDouble(x, to: &data)
+            Self.appendDouble(y, to: &data)
+            // Append-only extension on Tag 1 so older hosts still treat left/right drags as moves.
+            data.append(UInt8(clamping: button))
+            Self.appendUInt64(modifiers, to: &data)
+        case .mouseDown(let button, let x, let y, let clickCount, let modifiers):
+            Self.appendMouseButton(
+                tag: 2, button: button, point: (x, y),
+                clickCount: clickCount, modifiers: modifiers, to: &data
+            )
+        case .mouseUp(let button, let x, let y, let clickCount, let modifiers):
+            Self.appendMouseButton(
+                tag: 3, button: button, point: (x, y),
+                clickCount: clickCount, modifiers: modifiers, to: &data
+            )
         case .keyDown(let keyCode, let modifiers):
             data.append(4)
-            var k = keyCode.bigEndian
-            var m = modifiers.bigEndian
-            withUnsafeBytes(of: &k) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &m) { data.append(contentsOf: $0) }
+            Self.appendUInt16(keyCode, to: &data)
+            Self.appendUInt64(modifiers, to: &data)
         case .keyUp(let keyCode, let modifiers):
             data.append(5)
-            var k = keyCode.bigEndian
-            var m = modifiers.bigEndian
-            withUnsafeBytes(of: &k) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &m) { data.append(contentsOf: $0) }
+            Self.appendUInt16(keyCode, to: &data)
+            Self.appendUInt64(modifiers, to: &data)
         case .scroll(let deltaX, let deltaY, let precise, let position, let phase, let momentumPhase):
             data.append(6)
-            var dx = deltaX.bitPattern.bigEndian
-            var dy = deltaY.bitPattern.bigEndian
-            withUnsafeBytes(of: &dx) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &dy) { data.append(contentsOf: $0) }
+            Self.appendDouble(deltaX, to: &data)
+            Self.appendDouble(deltaY, to: &data)
             data.append(precise ? 1 : 0)
             // Append-only extension: older hosts still read the original deltas.
             if let position {
-                var x = Double(position.x).bitPattern.bigEndian
-                var y = Double(position.y).bitPattern.bigEndian
-                withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
-                withUnsafeBytes(of: &y) { data.append(contentsOf: $0) }
+                Self.appendDouble(Double(position.x), to: &data)
+                Self.appendDouble(Double(position.y), to: &data)
                 if phase != 0 || momentumPhase != 0 {
                     data.append(phase)
                     data.append(momentumPhase)
@@ -592,66 +716,93 @@ extension InputInjector.RemoteInput {
         }
         return data
     }
-    
-    /// Highest mouse button index the wire format accepts. `CGMouseButton` has
-    /// exactly three cases; anything else off the network is rejected here so
-    /// the injector never has to handle it.
-    static let maxMouseButton = 2
+
+    private static func readUInt64(_ data: Data, _ range: Range<Int>) -> UInt64 {
+        data.subdata(in: range).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).bigEndian }
+    }
+
+    private static func readUInt16(_ data: Data, _ range: Range<Int>) -> UInt16 {
+        data.subdata(in: range).withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian }
+    }
+
+    private static func deserializePointerMove(_ data: Data) -> InputInjector.RemoteInput? {
+        guard data.count >= 17 else { return nil }
+        let x = Double(bitPattern: readUInt64(data, 1..<9))
+        let y = Double(bitPattern: readUInt64(data, 9..<17))
+        guard data.count > 17 else { return .mouseMove(x: x, y: y) }
+        guard data.count >= 26 else { return nil }
+        let buttonByte = data[17]
+        let modifiers = readUInt64(data, 18..<26)
+        if buttonByte == noDragButtonSentinel {
+            return .mouseMove(x: x, y: y, modifiers: modifiers)
+        }
+        guard buttonByte <= maxMouseButton else { return nil }
+        return .mouseDragged(button: Int(buttonByte), x: x, y: y, modifiers: modifiers)
+    }
+
+    private static func deserializeMouseButton(_ data: Data, isDown: Bool) -> InputInjector.RemoteInput? {
+        guard data.count >= 18, data[1] <= maxMouseButton else { return nil }
+        let button = Int(data[1])
+        let x = Double(bitPattern: readUInt64(data, 2..<10))
+        let y = Double(bitPattern: readUInt64(data, 10..<18))
+        var clickCount = 1
+        var modifiers: UInt64 = 0
+        if data.count > 18 {
+            guard data.count >= 28 else { return nil }
+            clickCount = max(1, Int(readUInt16(data, 18..<20)))
+            modifiers = readUInt64(data, 20..<28)
+        }
+        return isDown
+            ? .mouseDown(button: button, x: x, y: y, clickCount: clickCount, modifiers: modifiers)
+            : .mouseUp(button: button, x: x, y: y, clickCount: clickCount, modifiers: modifiers)
+    }
+
+    private static func deserializeScroll(_ data: Data) -> InputInjector.RemoteInput? {
+        guard data.count >= 17 else { return nil }
+        let dx = Double(bitPattern: readUInt64(data, 1..<9))
+        let dy = Double(bitPattern: readUInt64(data, 9..<17))
+        // 17-byte payloads come from builds that predate the precise flag;
+        // they always injected as pixels, so keep that reading for them.
+        let precise = data.count >= 18 ? data[17] == 1 : true
+        guard dx.isFinite, dy.isFinite else { return nil }
+        var position: CGPoint?
+        var phase: UInt8 = 0
+        var momentumPhase: UInt8 = 0
+        if data.count > 18 {
+            guard data.count >= 34 else { return nil }
+            let x = Double(bitPattern: readUInt64(data, 18..<26))
+            let y = Double(bitPattern: readUInt64(data, 26..<34))
+            guard x.isFinite, y.isFinite else { return nil }
+            position = CGPoint(x: x, y: y)
+            if data.count > 34 {
+                guard data.count >= 36 else { return nil }
+                phase = data[34]
+                momentumPhase = data[35]
+            }
+        }
+        return .scroll(
+            deltaX: dx, deltaY: dy, precise: precise,
+            position: position, phase: phase, momentumPhase: momentumPhase
+        )
+    }
 
     static func deserialize(_ raw: Data) -> InputInjector.RemoteInput? {
         // Re-base so absolute offsets below are correct even for a slice.
         let data = raw.startIndex == 0 ? raw : Data(raw)
         guard !data.isEmpty else { return nil }
 
-        func u64(_ range: Range<Int>) -> UInt64 {
-            data.subdata(in: range).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).bigEndian }
-        }
-        func u16(_ range: Range<Int>) -> UInt16 {
-            data.subdata(in: range).withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian }
-        }
-
         switch data[0] {
-        case 1: // mouseMove
-            guard data.count >= 17 else { return nil }
-            return .mouseMove(x: Double(bitPattern: u64(1..<9)), y: Double(bitPattern: u64(9..<17)))
-        case 2, 3: // mouseDown / mouseUp
-            guard data.count >= 18, data[1] <= maxMouseButton else { return nil }
-            let button = Int(data[1])
-            let x = Double(bitPattern: u64(2..<10))
-            let y = Double(bitPattern: u64(10..<18))
-            return data[0] == 2 ? .mouseDown(button: button, x: x, y: y) : .mouseUp(button: button, x: x, y: y)
-        case 4, 5: // keyDown / keyUp
+        case 1:
+            return deserializePointerMove(data)
+        case 2, 3:
+            return deserializeMouseButton(data, isDown: data[0] == 2)
+        case 4, 5:
             guard data.count >= 11 else { return nil }
-            let keyCode = u16(1..<3)
-            let modifiers = u64(3..<11)
+            let keyCode = readUInt16(data, 1..<3)
+            let modifiers = readUInt64(data, 3..<11)
             return data[0] == 4 ? .keyDown(keyCode: keyCode, modifiers: modifiers) : .keyUp(keyCode: keyCode, modifiers: modifiers)
-        case 6: // scroll
-            guard data.count >= 17 else { return nil }
-            let dx = Double(bitPattern: u64(1..<9))
-            let dy = Double(bitPattern: u64(9..<17))
-            // 17-byte payloads come from builds that predate the precise flag;
-            // they always injected as pixels, so keep that reading for them.
-            let precise = data.count >= 18 ? data[17] == 1 : true
-            guard dx.isFinite, dy.isFinite else { return nil }
-            var position: CGPoint?
-            var phase: UInt8 = 0
-            var momentumPhase: UInt8 = 0
-            if data.count > 18 {
-                guard data.count >= 34 else { return nil }
-                let x = Double(bitPattern: u64(18..<26))
-                let y = Double(bitPattern: u64(26..<34))
-                guard x.isFinite, y.isFinite else { return nil }
-                position = CGPoint(x: x, y: y)
-                if data.count > 34 {
-                    guard data.count >= 36 else { return nil }
-                    phase = data[34]
-                    momentumPhase = data[35]
-                }
-            }
-            return .scroll(
-                deltaX: dx, deltaY: dy, precise: precise,
-                position: position, phase: phase, momentumPhase: momentumPhase
-            )
+        case 6:
+            return deserializeScroll(data)
         default:
             return nil
         }

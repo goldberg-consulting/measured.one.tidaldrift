@@ -24,22 +24,89 @@ struct ViewerInputRouting {
 
     /// A nil position is over local chrome or outside the picture. A remote
     /// drag ending there releases at the last point actually shown to the host.
-    mutating func pointer(_ type: NSEvent.EventType, at point: CGPoint?) -> InputInjector.RemoteInput? {
-        let button = type == .rightMouseDown || type == .rightMouseUp || type == .rightMouseDragged ? 1 : 0
+    mutating func pointer(
+        _ type: NSEvent.EventType,
+        buttonNumber: Int? = nil,
+        clickCount: Int = 1,
+        modifiers: UInt64 = 0,
+        at point: CGPoint?
+    ) -> InputInjector.RemoteInput? {
+        if type == .mouseMoved {
+            guard let point else { return nil }
+            lastPosition = point
+            return .mouseMove(x: point.x, y: point.y, modifiers: modifiers)
+        }
+        guard let button = Self.resolvedButton(for: type, buttonNumber: buttonNumber) else { return nil }
         switch type {
-        case .leftMouseDown, .rightMouseDown:
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             guard let point else { return nil }
             buttons.insert(button)
             lastPosition = point
-            return .mouseDown(button: button, x: point.x, y: point.y)
-        case .leftMouseUp, .rightMouseUp:
+            return .mouseDown(
+                button: button,
+                x: point.x,
+                y: point.y,
+                clickCount: max(1, clickCount),
+                modifiers: modifiers
+            )
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             guard buttons.remove(button) != nil else { return nil }
             lastPosition = point ?? lastPosition
-            return .mouseUp(button: button, x: lastPosition.x, y: lastPosition.y)
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
-            guard let point, type == .mouseMoved || buttons.contains(button) else { return nil }
+            return .mouseUp(
+                button: button,
+                x: lastPosition.x,
+                y: lastPosition.y,
+                clickCount: max(1, clickCount),
+                modifiers: modifiers
+            )
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            guard let point, buttons.contains(button) else { return nil }
             lastPosition = point
-            return .mouseMove(x: point.x, y: point.y)
+            return .mouseDragged(button: button, x: point.x, y: point.y, modifiers: modifiers)
+        default:
+            return nil
+        }
+    }
+
+    /// Safely extract button number, click count, and modifier flags from an
+    /// `NSEvent` without accessing properties that AppKit forbids on `.mouseMoved`.
+    mutating func pointer(event: NSEvent, at point: CGPoint?) -> InputInjector.RemoteInput? {
+        let buttonNumber: Int?
+        let clickCount: Int
+        switch event.type {
+        case .otherMouseDown, .otherMouseUp:
+            buttonNumber = event.buttonNumber
+            clickCount = event.clickCount
+        case .otherMouseDragged:
+            buttonNumber = event.buttonNumber
+            clickCount = 1
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+            buttonNumber = nil
+            clickCount = event.clickCount
+        default:
+            buttonNumber = nil
+            clickCount = 1
+        }
+        let modifiers = UInt64(event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue)
+        return pointer(
+            event.type,
+            buttonNumber: buttonNumber,
+            clickCount: clickCount,
+            modifiers: modifiers,
+            at: point
+        )
+    }
+
+    private static func resolvedButton(for type: NSEvent.EventType, buttonNumber: Int?) -> Int? {
+        switch type {
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged:
+            return 0
+        case .rightMouseDown, .rightMouseUp, .rightMouseDragged:
+            return 1
+        case .otherMouseDown, .otherMouseUp, .otherMouseDragged:
+            let button = buttonNumber ?? 2
+            guard button >= 2, button <= InputInjector.RemoteInput.maxMouseButton else { return nil }
+            return button
         default:
             return nil
         }
@@ -59,7 +126,7 @@ struct ViewerInputRouting {
             buttons.removeAll()
             keys.removeAll()
         }
-        return buttons.map { .mouseUp(button: $0, x: lastPosition.x, y: lastPosition.y) }
+        return buttons.sorted().map { .mouseUp(button: $0, x: lastPosition.x, y: lastPosition.y) }
             + keys.map { .keyUp(keyCode: $0, modifiers: 0) }
     }
 }
