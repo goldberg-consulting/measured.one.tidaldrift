@@ -648,6 +648,12 @@ struct SecuritySettingsView: View {
     /// off, because the ACL stamped on the item is independent of the
     /// app's current setting.
     private func runBiometricMigration(newValue: Bool) {
+        guard KeychainService.shared.usesDataProtectionKeychain else {
+            migrationResult = newValue
+                ? "Touch ID will be requested when accessing saved credentials."
+                : "Saved credentials will be accessed without Touch ID."
+            return
+        }
         guard savedCredentialsCount > 0 else { return }
         isMigrating = true
         migrationResult = nil

@@ -139,7 +139,7 @@ final class LocalCastViewerAuthentication {
         var message = retrying
             ? "The password didn’t work. Check the LocalCast password on the host and try again."
             : "Enter the LocalCast password set on the host Mac."
-        if !canRemember { message += " Touch ID storage is unavailable in this build. Connect for this session only." }
+        if !canRemember { message += " Keychain storage is unavailable in this build. Connect for this session only." }
         let dialog = LocalCastPasswordPrompt()
         let entry = try dialog.ask(
             title: "Connect to \(device.displayName)", message: message,
@@ -177,7 +177,7 @@ final class LocalCastViewerAuthentication {
                     }.value
                 } catch {
                     let warning = NSAlert()
-                    warning.messageText = "Couldn’t save the Metal Streaming password"
+                    warning.messageText = "Couldn’t save the LocalCast password"
                     warning.informativeText = "You’re connected. Enter the password again next time. " + error.localizedDescription
                     warning.window.level = .modalPanel
                     warning.runModal()
