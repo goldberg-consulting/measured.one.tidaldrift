@@ -9,11 +9,13 @@ Start with [Getting started](GETTING_STARTED.md) to connect two Macs. Looking fo
 - [Clipboard sync](CLIPBOARD_SYNC.md): copy text, images, and files across a LocalCast session.
 - [File transfer](FILE_TRANSFER.md): use Tidal Transfer for batches, use TidalDrop, or open a shared folder.
 - [Discovery and networking](BONJOUR_DISCOVERY.md): how devices appear and what your network needs.
+- [TidalDrift Mobile (iOS & iPadOS)](../Mobile/README.md): Metal viewer, iPhone/iPad screen mirroring, and WiFiman VPN.
 - [Raspberry Pi and Linux](RASPBERRY_PI.md): set up a Linux target for VNC and SSH.
 - [Troubleshooting](TROUBLESHOOTING.md): start with the symptom you’re seeing.
 
 ## Develop and maintain
 
+- [Architecture and engine internals](ARCHITECTURE.md): LocalCast pipeline, codec/Metal/transport details, ports, and security model.
 - [Contributing](../CONTRIBUTING.md): local builds, tests, repository layout, and pull requests.
 - [Release guide](../RELEASE.md): versioning, signing, packaging, and release automation.
 - [LocalCast source map](../TidalDrift/LocalCast/README.md): find the capture, transport, rendering, and clipboard code.
