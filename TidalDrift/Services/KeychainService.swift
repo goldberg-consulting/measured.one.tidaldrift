@@ -2,17 +2,54 @@ import Foundation
 import Security
 import LocalAuthentication
 
+struct KeychainStoreBackend {
+    let copyMatching: ([String: Any]) -> (OSStatus, AnyObject?)
+    let add: ([String: Any]) -> OSStatus
+    let update: ([String: Any], [String: Any]) -> OSStatus
+    let delete: ([String: Any]) -> OSStatus
+
+    static let system = KeychainStoreBackend(
+        copyMatching: { query in
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            return (status, result)
+        },
+        add: { attributes in
+            SecItemAdd(attributes as CFDictionary, nil)
+        },
+        update: { query, attributes in
+            SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        },
+        delete: { query in
+            SecItemDelete(query as CFDictionary)
+        }
+    )
+}
+
+struct KeychainEnvironment {
+    var serviceName: String = AppIdentity.keychainService("com.tidaldrift.credentials")
+    var backend: KeychainStoreBackend = .system
+    var biometricsEnabled: () -> Bool = { AppState.shared.settings.useBiometrics }
+    var dataProtectionAvailable: (() -> Bool)?
+    var authenticateForRead: (String) -> Bool = KeychainService.evaluateBiometricReadGate
+    var authenticateForMigration: () async -> LAContext? = KeychainService.evaluateMigrationContext
+}
+
 class KeychainService {
     static let shared = KeychainService()
 
-    private let serviceName = AppIdentity.keychainService("com.tidaldrift.credentials")
+    private let environment: KeychainEnvironment
+    private var serviceName: String { environment.serviceName }
+    private var backend: KeychainStoreBackend { environment.backend }
 
     /// Whether to require biometric authentication for credential access
     var requireBiometricAuth: Bool {
-        AppState.shared.settings.useBiometrics
+        environment.biometricsEnabled()
     }
 
-    private init() {}
+    init(environment: KeychainEnvironment = KeychainEnvironment()) {
+        self.environment = environment
+    }
 
     // A missing-item lookup can return errSecItemNotFound even when a
     // subsequent update would fail with errSecMissingEntitlement (-34018).
@@ -31,13 +68,28 @@ class KeychainService {
             groups: entitlement("keychain-access-groups") as? [String] ?? [])
     }()
 
+    /// Password storage is available on all macOS builds: provisioned builds
+    /// use the Data Protection Keychain with native biometric ACLs, while
+    /// standard builds use the macOS login Keychain and gate reads with an
+    /// in-app Touch ID prompt when biometrics are enabled.
     var canRememberMetalPassword: Bool {
-        !requireBiometricAuth || useDataProtectionKeychain
+        true
+    }
+
+    var usesDataProtectionKeychain: Bool {
+        useDataProtectionKeychain
+    }
+
+    private var needsInAppBiometricGate: Bool {
+        requireBiometricAuth && !useDataProtectionKeychain
     }
 
     private var dataProtectionProbe: Bool?
     private let probeLock = NSLock()
     private var useDataProtectionKeychain: Bool {
+        if let override = environment.dataProtectionAvailable {
+            return override()
+        }
         guard Self.hasKeychainIdentity else { return false }
         probeLock.lock()
         defer { probeLock.unlock() }
@@ -49,7 +101,7 @@ class KeychainService {
             kSecUseDataProtectionKeychain as String: true,
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
         ]
-        let status = SecItemCopyMatching(probe as CFDictionary, nil)
+        let (status, _) = backend.copyMatching(probe)
         let usable = status != errSecMissingEntitlement
         dataProtectionProbe = usable
         if usable { migrateLegacyItemsIfNeeded() }
@@ -85,8 +137,8 @@ class KeychainService {
             kSecMatchLimit as String: kSecMatchLimitAll,
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
         ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(legacyQuery as CFDictionary, &result) == errSecSuccess,
+        let (legacyStatus, result) = backend.copyMatching(legacyQuery)
+        guard legacyStatus == errSecSuccess,
               let items = result as? [[String: Any]] else { return }
 
         for item in items {
@@ -99,8 +151,8 @@ class KeychainService {
                 kSecUseDataProtectionKeychain as String: true,
                 kSecValueData as String: data
             ]
-            applyProtection(to: &add)
-            let status = SecItemAdd(add as CFDictionary, nil)
+            guard (try? applyProtection(to: &add)) != nil else { continue }
+            let status = backend.add(add)
             guard status == errSecSuccess || status == errSecDuplicateItem else { continue }
             let legacyDelete: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -108,14 +160,17 @@ class KeychainService {
                 kSecAttrAccount as String: account,
                 kSecUseDataProtectionKeychain as String: false
             ]
-            SecItemDelete(legacyDelete as CFDictionary)
+            _ = backend.delete(legacyDelete)
         }
     }
 
     /// Attach the protection class that matches the current biometric setting.
-    private func applyProtection(to attributes: inout [String: Any]) {
+    private func applyProtection(to attributes: inout [String: Any]) throws {
         guard attributes[kSecUseDataProtectionKeychain as String] as? Bool == true else { return }
-        if let accessControl = createAccessControl() {
+        if requireBiometricAuth {
+            guard let accessControl = createAccessControl(requireBiometrics: true) else {
+                throw KeychainError.protectedStoreUnavailable
+            }
             attributes[kSecAttrAccessControl as String] = accessControl
         } else {
             attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
@@ -129,8 +184,8 @@ class KeychainService {
     }
 
     /// Create access control with optional biometric requirement
-    private func createAccessControl() -> SecAccessControl? {
-        if requireBiometricAuth {
+    private func createAccessControl(requireBiometrics: Bool? = nil) -> SecAccessControl? {
+        if requireBiometrics ?? requireBiometricAuth {
             // Require biometric auth (Touch ID/Face ID) or device passcode
             return SecAccessControlCreateWithFlags(
                 kCFAllocatorDefault,
@@ -151,26 +206,35 @@ class KeychainService {
             throw KeychainError.encodingFailed
         }
 
+        let query = baseQuery(account: deviceId)
+
+        // Login-keychain items do not carry Data Protection ACLs, so update in
+        // place instead of deleting before re-adding.
+        guard useDataProtectionKeychain else {
+            try updateCredentialValue(for: deviceId, username: username, password: password)
+            return
+        }
+
+        // Validate and prepare protection attributes before deleting so a
+        // validation error cannot wipe an existing item.
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        try applyProtection(to: &addQuery)
+
         // Delete and re-add rather than update: SecItemUpdate cannot change
         // the protection class, so an item saved before Touch ID was enabled
         // would otherwise keep its old ACL forever.
-        let query = baseQuery(account: deviceId)
-        guard !requireBiometricAuth || useDataProtectionKeychain else { throw KeychainError.protectedStoreUnavailable }
-        let deleteStatus = SecItemDelete(query as CFDictionary)
+        let deleteStatus = backend.delete(query)
         guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
             throw KeychainError.deleteFailed(deleteStatus)
         }
 
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        applyProtection(to: &addQuery)
-
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = backend.add(addQuery)
         if addStatus == errSecDuplicateItem {
             // Lost a race with a concurrent save; the value wins, the ACL is
             // whatever the winner set.
             let update: [String: Any] = [kSecValueData as String: data]
-            let retryStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+            let retryStatus = backend.update(query, update)
             guard retryStatus == errSecSuccess else {
                 throw KeychainError.updateFailed(retryStatus)
             }
@@ -184,18 +248,22 @@ class KeychainService {
     /// Change the value while preserving the existing item's protection class.
     /// Explicit biometric policy migrations use saveCredential separately.
     func updateCredentialValue(for account: String, username: String, password: String) throws {
-        let data = try JSONEncoder().encode(StoredCredential(username: username, password: password))
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(StoredCredential(username: username, password: password))
+        } catch {
+            throw KeychainError.encodingFailed
+        }
         let query = baseQuery(account: account)
-        guard !requireBiometricAuth || useDataProtectionKeychain else { throw KeychainError.protectedStoreUnavailable }
         let changes = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        let status = backend.update(query, changes)
         if status == errSecSuccess { return }
         guard status == errSecItemNotFound else { throw KeychainError.updateFailed(status) }
 
         var attributes = query
         attributes[kSecValueData as String] = data
-        applyProtection(to: &attributes)
-        let added = SecItemAdd(attributes as CFDictionary, nil)
+        try applyProtection(to: &attributes)
+        let added = backend.add(attributes)
         guard added == errSecSuccess else { throw KeychainError.saveFailed(added) }
     }
 
@@ -253,13 +321,26 @@ class KeychainService {
     }
 
     private func copyCredential(for deviceId: String, allowUI: Bool) throws -> (username: String, password: String)? {
+        if needsInAppBiometricGate {
+            guard allowUI else { return nil }
+            guard hasCredential(for: deviceId) else { return nil }
+            let reason = deviceId.hasPrefix("Metal Streaming ")
+                ? "Access your saved LocalCast password"
+                : "Access saved credentials"
+            guard environment.authenticateForRead(reason) else {
+                throw KeychainError.authenticationFailed
+            }
+        }
+
         var query = baseQuery(account: deviceId)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         if allowUI && useDataProtectionKeychain {
             let context = LAContext()
-            context.localizedReason = "Access saved credentials for \(deviceId)"
+            context.localizedReason = deviceId.hasPrefix("Metal Streaming ")
+                ? "Access your saved LocalCast password"
+                : "Access saved credentials"
             query[kSecUseAuthenticationContext as String] = context
         } else if !allowUI {
             // Probe-only read: returns errSecInteractionNotAllowed instead
@@ -269,8 +350,7 @@ class KeychainService {
             query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
         }
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let (status, result) = backend.copyMatching(query)
 
         guard status == errSecSuccess, let data = result as? Data else {
             switch status {
@@ -283,6 +363,10 @@ class KeychainService {
             }
         }
 
+        return try decodeCredential(from: data)
+    }
+
+    private func decodeCredential(from data: Data) throws -> (username: String, password: String) {
         if let credential = try? JSONDecoder().decode(StoredCredential.self, from: data) {
             return (username: credential.username, password: credential.password)
         }
@@ -298,7 +382,7 @@ class KeychainService {
     }
 
     func deleteCredential(for deviceId: String) throws {
-        let status = SecItemDelete(baseQuery(account: deviceId) as CFDictionary)
+        let status = backend.delete(baseQuery(account: deviceId))
 
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.deleteFailed(status)
@@ -319,7 +403,7 @@ class KeychainService {
         query[kSecReturnData as String] = false
         query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
 
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        let (status, _) = backend.copyMatching(query)
         return status == errSecSuccess
     }
 
@@ -332,8 +416,7 @@ class KeychainService {
         query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitAll
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let (status, result) = backend.copyMatching(query)
 
         guard status == errSecSuccess,
               let items = result as? [[String: Any]] else {
@@ -346,16 +429,82 @@ class KeychainService {
         return items.compactMap { $0[kSecAttrAccount as String] as? String }
     }
 
+    private static func laErrorCode(from error: NSError?) -> LAError.Code? {
+        guard let error, error.domain == LAErrorDomain else { return nil }
+        return LAError.Code(rawValue: error.code)
+    }
+
+    private enum BiometricGateDisposition {
+        case prompt(LAPolicy)
+        case allowWithoutPrompt
+        case deny
+    }
+
+    private static func biometricGateDisposition(for context: LAContext) -> BiometricGateDisposition {
+        var error: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
+            return .prompt(.deviceOwnerAuthentication)
+        }
+        switch laErrorCode(from: error) {
+        case .biometryNotAvailable, .biometryNotEnrolled:
+            return .allowWithoutPrompt
+        case .biometryLockout:
+            return .prompt(.deviceOwnerAuthentication)
+        default:
+            return .deny
+        }
+    }
+
+    /// Evaluate Touch ID (with password fallback) when available on this Mac.
+    /// Returns `true` if authenticated or if Touch ID hardware/enrollment is
+    /// genuinely unavailable ("Use Touch ID when available"); returns `false`
+    /// on cancellation, failure, or lockout rejection.
+    static func evaluateBiometricReadGate(reason: String) -> Bool {
+        let context = LAContext()
+        switch biometricGateDisposition(for: context) {
+        case .allowWithoutPrompt:
+            return true
+        case .deny:
+            return false
+        case .prompt(let policy):
+            let semaphore = DispatchSemaphore(value: 0)
+            var authenticated = false
+            context.evaluatePolicy(policy, localizedReason: reason) { success, _ in
+                authenticated = success
+                semaphore.signal()
+            }
+            semaphore.wait()
+            return authenticated
+        }
+    }
+
+    static func evaluateMigrationContext() async -> LAContext? {
+        let context = LAContext()
+        context.localizedReason = "Update saved credentials for the new authentication setting"
+
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            return nil
+        }
+        let authenticated = await withCheckedContinuation { continuation in
+            context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "Update saved credentials"
+            ) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+        return authenticated ? context : nil
+    }
+
     func authenticateWithBiometrics(reason: String) async -> Bool {
         let context = LAContext()
-        var error: NSError?
-
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+        guard case .prompt(let policy) = Self.biometricGateDisposition(for: context) else {
             return false
         }
 
         return await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
+            context.evaluatePolicy(policy, localizedReason: reason) { success, _ in
                 continuation.resume(returning: success)
             }
         }
@@ -369,35 +518,26 @@ class KeychainService {
         let failed: Int
     }
 
-    /// Re-save every credential in the keychain under the access policy that
-    /// matches the current `useBiometrics` setting. Use this when the user
-    /// disables Touch ID so previously-saved items stop prompting for
-    /// fingerprint on every read. One pre-auth biometric prompt covers the
-    /// entire run via a shared `LAContext`.
-    ///
-    /// The migration is intentionally best-effort: items the user cannot
-    /// authenticate for are left in place and reported in `failed`. The
-    /// caller can surface a summary message.
+    /// Re-save every credential in the Data Protection Keychain under the
+    /// access policy that matches the current `useBiometrics` setting. Use this
+    /// when the user changes Touch ID so previously-saved items update their
+    /// Keychain ACL. On standard builds using the login Keychain, Touch ID is
+    /// enforced dynamically on read so no destructive rewrite pass is needed.
     func migrateCredentialsToCurrentBiometricSetting() async throws -> MigrationSummary {
+        guard useDataProtectionKeychain else {
+            return MigrationSummary(processed: 0, migrated: 0, skipped: 0, failed: 0)
+        }
+
+        if requireBiometricAuth && createAccessControl(requireBiometrics: true) == nil {
+            throw KeychainError.protectedStoreUnavailable
+        }
+
         let allAccounts = try getAllSavedDeviceIds()
         guard !allAccounts.isEmpty else {
             return MigrationSummary(processed: 0, migrated: 0, skipped: 0, failed: 0)
         }
 
-        let context = LAContext()
-        context.localizedReason = "Update saved credentials for the new authentication setting"
-
-        // Pre-authenticate once so individual reads do not each prompt.
-        var canAuth = false
-        var error: NSError?
-        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
-            canAuth = await withCheckedContinuation { continuation in
-                context.evaluatePolicy(.deviceOwnerAuthentication,
-                                       localizedReason: "Update saved credentials") { success, _ in
-                    continuation.resume(returning: success)
-                }
-            }
-        }
+        let context = await environment.authenticateForMigration()
 
         var migrated = 0
         var skipped = 0
@@ -409,7 +549,7 @@ class KeychainService {
             // context's prior evaluation.
             let credentials: (username: String, password: String)?
             do {
-                credentials = try readWithContext(account: account, context: canAuth ? context : nil)
+                credentials = try readWithContext(account: account, context: context)
             } catch {
                 failed += 1
                 continue
@@ -420,17 +560,42 @@ class KeychainService {
                 continue
             }
 
-            // Delete and re-add so the new ACL or its absence takes effect.
+            // Re-save through saveCredential (which validates before deleting
+            // and re-adding). Never pre-delete here; if re-adding fails, restore
+            // the item under its previous protection class.
             do {
-                try deleteCredential(for: account)
                 try saveCredential(for: account, username: credentials.username, password: credentials.password)
                 migrated += 1
             } catch {
+                restoreMigratedCredential(
+                    account: account,
+                    credentials: credentials,
+                    previousRequireBiometrics: !requireBiometricAuth
+                )
                 failed += 1
             }
         }
 
         return MigrationSummary(processed: allAccounts.count, migrated: migrated, skipped: skipped, failed: failed)
+    }
+
+    private func restoreMigratedCredential(
+        account: String,
+        credentials: (username: String, password: String),
+        previousRequireBiometrics: Bool
+    ) {
+        guard !hasCredential(for: account),
+              let data = try? JSONEncoder().encode(StoredCredential(username: credentials.username, password: credentials.password)) else {
+            return
+        }
+        var restoreQuery = baseQuery(account: account)
+        restoreQuery[kSecValueData as String] = data
+        if previousRequireBiometrics, let accessControl = createAccessControl(requireBiometrics: true) {
+            restoreQuery[kSecAttrAccessControl as String] = accessControl
+        } else {
+            restoreQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
+        }
+        _ = backend.add(restoreQuery)
     }
 
     private func readWithContext(account: String, context: LAContext?) throws -> (username: String, password: String)? {
@@ -444,8 +609,7 @@ class KeychainService {
             query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
         }
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let (status, result) = backend.copyMatching(query)
         guard status == errSecSuccess, let data = result as? Data else {
             switch status {
             case errSecItemNotFound, errSecInteractionNotAllowed:
@@ -457,16 +621,7 @@ class KeychainService {
             }
         }
 
-        if let credential = try? JSONDecoder().decode(StoredCredential.self, from: data) {
-            return (username: credential.username, password: credential.password)
-        }
-        if let credentials = String(data: data, encoding: .utf8) {
-            let parts = credentials.split(separator: ":", maxSplits: 1).map(String.init)
-            if parts.count == 2 {
-                return (username: parts[0], password: parts[1])
-            }
-        }
-        throw KeychainError.invalidData
+        return try decodeCredential(from: data)
     }
 }
 
