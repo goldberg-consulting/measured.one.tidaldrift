@@ -23,6 +23,7 @@ struct LocalCastSettingsView: View {
     @AppStorage(Keys.captureCursor) var captureCursor = Self.defaults.captureCursor
     @AppStorage(Keys.transportProfile) var transportProfile = Self.defaults.transportProfile
     @AppStorage(Keys.thermalThrottle) var thermalThrottle = Self.defaults.thermalThrottle
+    @AppStorage(Keys.spacesShortcutMode) var spacesShortcutMode = LocalCastConfiguration.defaultSpacesShortcutMode
     @AppStorage("settingsSelectedTab") private var storedTab: String = SettingsTab.streaming.rawValue
 
     @State private var showAdvancedTuning = false
@@ -198,6 +199,17 @@ struct LocalCastSettingsView: View {
                         }
                     }
                     .help("Sets the longest edge in pixels and preserves aspect ratio. Automatic follows the quality slider.")
+
+                    Picker("Spaces shortcuts (⌃← ⌃→ ⌃↑)", selection: $spacesShortcutMode) {
+                        ForEach(LocalCastConfiguration.SpacesShortcutMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .help(
+                        "Controls whether Control + Left/Right/Up switches Spaces and Mission Control on this Mac "
+                        + "or on the remote Mac. When kept on this Mac, use Control + Shift + Left/Right/Up to "
+                        + "switch Spaces on the remote Mac. Applies immediately."
+                    )
 
                     Toggle("Sync clipboard during LocalCast sessions", isOn: $clipboardPreferences.isEnabled)
                         .help("Copy and paste text, images, and files between host and viewer.")

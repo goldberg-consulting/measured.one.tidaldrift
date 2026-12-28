@@ -330,6 +330,11 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
             guard let self, let window = self.window else { return false }
             return window.isKeyWindow && self.capturesRemoteInput
         }
+        keyboardTap.shouldKeepSpacesShortcutsLocal = { [weak self] in
+            guard let self, let window = self.window else { return false }
+            let mode = LocalCastConfiguration.spacesShortcutMode()
+            return mode.keepsSpacesShortcutsLocal(isFullScreen: window.styleMask.contains(.fullScreen))
+        }
         keyboardTap.onToggleCapture = { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.clientSession.canControl else { return }
@@ -1100,6 +1105,8 @@ struct LocalCastControlsPanel: View {
     @Binding var isPresented: Bool
     var onPopOutAppControl: (() -> Void)?
     @State private var expandedAppID: Int32?
+    @AppStorage(LocalCastConfiguration.PreferenceKey.spacesShortcutMode)
+    private var spacesShortcutMode = LocalCastConfiguration.defaultSpacesShortcutMode
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1178,13 +1185,32 @@ struct LocalCastControlsPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("⌘⇧I toggles remote control", systemImage: "keyboard")
                     Label("⌘Tab and ⌘⌥Esc always stay on this Mac", systemImage: "command")
+                    Label(spacesShortcutSummary, systemImage: "rectangle.3.group")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                Picker("Spaces shortcuts", selection: $spacesShortcutMode) {
+                    ForEach(LocalCastConfiguration.SpacesShortcutMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .controlSize(.small)
+                .help("Controls whether ⌃← ⌃→ ⌃↑ switches Spaces on this Mac or on the remote Mac.")
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
+        }
+    }
+
+    private var spacesShortcutSummary: String {
+        switch spacesShortcutMode {
+        case .localAlways:
+            return "⌃← ⌃→ ⌃↑ switch Spaces on this Mac · ⌃⇧← ⌃⇧→ ⌃⇧↑ on remote Mac"
+        case .localInFullScreen:
+            return "Full Screen: ⌃← ⌃→ ⌃↑ on this Mac · ⌃⇧← ⌃⇧→ ⌃⇧↑ on remote Mac"
+        case .remoteAlways:
+            return "⌃← ⌃→ ⌃↑ switch Spaces on the remote Mac"
         }
     }
 

@@ -65,6 +65,33 @@ struct LocalCastConfiguration: Codable {
     /// sends, tight keyframe cap, narrow reassembly window). Fast LAN drops the
     /// pacing and widens limits for a clean wired link. Auto starts resilient and
     /// promotes to Fast LAN when telemetry shows a low-RTT, loss-free path.
+    /// Controls whether macOS Space-switching and Mission Control shortcuts
+    /// (`Control + Left/Right/Up`) stay on the local Mac or forward to the
+    /// remote host while the Metal viewer captures input. When kept local,
+    /// `Control + Shift + Left/Right/Up` forwards clean `Control + Left/Right/Up`
+    /// to the remote host.
+    enum SpacesShortcutMode: String, CaseIterable, Codable, Sendable {
+        case localAlways
+        case localInFullScreen
+        case remoteAlways
+
+        var displayName: String {
+            switch self {
+            case .localAlways: return "Switch this Mac"
+            case .localInFullScreen: return "Switch this Mac (Full Screen only)"
+            case .remoteAlways: return "Send to remote Mac"
+            }
+        }
+
+        func keepsSpacesShortcutsLocal(isFullScreen: Bool) -> Bool {
+            switch self {
+            case .localAlways: return true
+            case .localInFullScreen: return isFullScreen
+            case .remoteAlways: return false
+            }
+        }
+    }
+
     enum TransportProfile: String, CaseIterable, Codable {
         case auto
         case resilient
@@ -252,15 +279,20 @@ struct LocalCastConfiguration: Codable {
         static let immediatePresent = "localCastImmediatePresent"
         static let regionAware = "localCastRegionAware"
         static let refineEdges = "localCastRefineEdges"
+        static let spacesShortcutMode = "localCastSpacesShortcutMode"
     }
 
     static let defaultAutoHost = true
     static let defaultDropToNewest = true
     static let defaultLossRecovery = true
     static let defaultImmediatePresent = false
+    static let defaultSpacesShortcutMode: SpacesShortcutMode = .localAlways
 
     static func autoHostEnabled(in defaults: UserDefaults = .standard) -> Bool {
         loadBool(PreferenceKey.autoHost, default: defaultAutoHost, from: defaults)
+    }
+    static func spacesShortcutMode(in defaults: UserDefaults = .standard) -> SpacesShortcutMode {
+        loadEnum(PreferenceKey.spacesShortcutMode, default: defaultSpacesShortcutMode, from: defaults)
     }
     static func dropToNewestEnabled(in defaults: UserDefaults = .standard) -> Bool {
         loadBool(PreferenceKey.dropToNewest, default: defaultDropToNewest, from: defaults)
@@ -319,7 +351,7 @@ struct LocalCastConfiguration: Codable {
             PreferenceKey.forwardErrorCorrection, PreferenceKey.thermalThrottle, PreferenceKey.captureCursor,
             PreferenceKey.transportProfile, PreferenceKey.dropToNewest, PreferenceKey.lossRecovery,
             PreferenceKey.latencyMode, PreferenceKey.immediatePresent, PreferenceKey.regionAware,
-            PreferenceKey.refineEdges
+            PreferenceKey.refineEdges, PreferenceKey.spacesShortcutMode
         ]
         keys.forEach { defaults.removeObject(forKey: $0) }
         NetworkTuning.resetDefaults(in: defaults)

@@ -85,6 +85,7 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertEqual(LocalCastConfiguration.latencyMode(in: defaults), .balanced)
         XCTAssertNil(LocalCastConfiguration.explicitLatencyMode(in: defaults))
         XCTAssertFalse(LocalCastConfiguration.immediatePresentEnabled(in: defaults))
+        XCTAssertEqual(LocalCastConfiguration.spacesShortcutMode(in: defaults), .localAlways)
 
         // Network tuning
         let tuning = try XCTUnwrap(loaded.networkTuning)
@@ -116,6 +117,7 @@ final class LocalCastSettingsTests: XCTestCase {
         defaults.set(LocalCastConfiguration.LatencyMode.low.rawValue, forKey: keys.latencyMode)
         defaults.set(true, forKey: keys.immediatePresent)
         defaults.set(true, forKey: keys.regionAware)
+        defaults.set(LocalCastConfiguration.SpacesShortcutMode.remoteAlways.rawValue, forKey: keys.spacesShortcutMode)
         defaults.set(true, forKey: NetworkTuning.PreferenceKey.enabled)
         defaults.set(false, forKey: NetworkTuning.PreferenceKey.diagnostics)
 
@@ -137,6 +139,7 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertEqual(overridden.latencyMode, .low)
         XCTAssertTrue(overridden.immediatePresent)
         XCTAssertTrue(overridden.regionAware)
+        XCTAssertEqual(LocalCastConfiguration.spacesShortcutMode(in: defaults), .remoteAlways)
         XCTAssertEqual(overridden.networkTuning?.enabled, true)
         XCTAssertEqual(overridden.networkTuning?.diagnostics, false)
 
@@ -160,8 +163,18 @@ final class LocalCastSettingsTests: XCTestCase {
         XCTAssertEqual(restored.latencyMode, .balanced)
         XCTAssertFalse(restored.immediatePresent)
         XCTAssertFalse(restored.regionAware)
+        XCTAssertEqual(LocalCastConfiguration.spacesShortcutMode(in: defaults), .localAlways)
         XCTAssertEqual(restored.networkTuning?.enabled, false)
         XCTAssertEqual(restored.networkTuning?.diagnostics, true)
+    }
+
+    func test_spacesShortcutModeEvaluatesFullScreenWindowState() {
+        XCTAssertTrue(LocalCastConfiguration.SpacesShortcutMode.localAlways.keepsSpacesShortcutsLocal(isFullScreen: false))
+        XCTAssertTrue(LocalCastConfiguration.SpacesShortcutMode.localAlways.keepsSpacesShortcutsLocal(isFullScreen: true))
+        XCTAssertFalse(LocalCastConfiguration.SpacesShortcutMode.localInFullScreen.keepsSpacesShortcutsLocal(isFullScreen: false))
+        XCTAssertTrue(LocalCastConfiguration.SpacesShortcutMode.localInFullScreen.keepsSpacesShortcutsLocal(isFullScreen: true))
+        XCTAssertFalse(LocalCastConfiguration.SpacesShortcutMode.remoteAlways.keepsSpacesShortcutsLocal(isFullScreen: false))
+        XCTAssertFalse(LocalCastConfiguration.SpacesShortcutMode.remoteAlways.keepsSpacesShortcutsLocal(isFullScreen: true))
     }
 
     func test_effectiveLatencyMode_autoSelectsLowOnFastLANAndRespectsExplicitChoice() throws {
