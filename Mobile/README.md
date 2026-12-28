@@ -45,16 +45,16 @@ Run `./test.sh` for pairing and subnet checks and `./build-device.sh` for a sign
 
 Before distributing, test discovery, wrong and correct passwords, video, click accuracy after resizing, background disconnect and network changes on real devices.
 
-## Internal TestFlight
+## TestFlight Distribution
 
 Run these commands from Mobile on the signing Mac. The API workflow uses Xcode for signing and upload, and Apple’s REST API for build numbers, processing and distribution. Keep the Mac's signing identities available and its login keychain unlocked.
 
 1. In [App Store Connect](https://appstoreconnect.apple.com/access/integrations/api), create a dedicated Developer team key named TidalDrift TestFlight. Apple team keys cover all team apps. Download the key once and keep it private.
 2. Run `./testflight.sh setup ~/Downloads/AuthKey_XXXXXXXXXX.p8` with the actual filename. This copies it into `~/.appstoreconnect/tidaldrift` with owner-only permissions and checks access. Secure the original separately. Never commit it.
 3. Run `./testflight.sh status 4` to check the existing build without writing anything.
-4. Run `./testflight.sh release` once per release. It selects the next build number for the current iOS version, runs tests, signs, uploads for internal testing only, and waits up to 30 minutes for Testing in the Eli group. Run one release at a time. Every member of that group gets access.
+4. Run `./testflight.sh release` once per release. It selects the next build number for the current iOS version, runs tests, signs, uploads an externally eligible build (`testFlightInternalTestingOnly = false`), and waits up to 30 minutes for Testing in the Eli group. Pass `--external` to also assign the build to the external `iOS Pilot` group (and optional `--whats-new "..."` to set `en-US` TestFlight release notes), or `--internal-only` for an internal-only upload. Run one release at a time.
 
-`./testflight.sh check` reports the next build without uploading. If processing times out or group assignment fails, check the upload in Apple and run `./testflight.sh resume 5` with the uploaded number. This retries distribution without uploading again. A 403 can mean the role lacks permission. Check the failed operation before changing access. The script never changes compliance answers or adds testers.
+`./testflight.sh check` reports the next build without uploading. If processing times out or group assignment fails, check the upload in Apple and run `./testflight.sh resume 5` (with `--external` if targeting `iOS Pilot`) with the uploaded number. This retries distribution without uploading again. A 403 can mean the role lacks permission. Check the failed operation before changing access. The script never changes compliance answers or adds testers.
 
 The original Xcode account workflow remains available via `./testflight.sh archive` and `./testflight.sh upload`. It requires manual group assignment.
 

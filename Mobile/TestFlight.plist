@@ -6,7 +6,7 @@
     <key>destination</key><string>upload</string>
     <key>teamID</key><string>97UY84BV45</string>
     <key>signingStyle</key><string>automatic</string>
-    <key>testFlightInternalTestingOnly</key><true/>
+    <key>testFlightInternalTestingOnly</key><false/>
     <key>manageAppVersionAndBuildNumber</key><true/>
     <key>uploadSymbols</key><true/>
 </dict>
