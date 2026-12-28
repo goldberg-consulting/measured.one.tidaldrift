@@ -50,9 +50,11 @@
 		B9AF60C929C1D3AFA620952C /* RFBFramebuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */; };
 		BA10E8FFA2E04F8338FFAE54 /* MirrorSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22DDACFEF6B7ADF5FC74D15B /* MirrorSender.swift */; };
 		BE2CF5ACA0E451CD53F97C41 /* RFBCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FEE0760369483BEB00CD726 /* RFBCrypto.swift */; };
+		C3D4E5F60718293A4B5C6D7E /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* PrivacyInfo.xcprivacy */; };
 		C711F7CA3763029D51BD0EA6 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */; };
 		C96EB7F08B8E9C6FC92A9ADC /* Stream.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCDDB520AA4CBCA4687D85EC /* Stream.swift */; };
 		CCA79F132692FB1B55822774 /* RFBFramebuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */; };
+		D4E5F60718293A4B5C6D7E8F /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F60718293A4B5C6D /* PrivacyInfo.xcprivacy */; };
 		D6A4113D0CEDFAB9DA7F789B /* TidalDriftBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 151B1BBBB25595A8B22DC688 /* TidalDriftBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		DB99FA7FF5339583032194A2 /* HeartbeatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E81DECBE08EA956F1466AAA /* HeartbeatTests.swift */; };
 		DD47DD84EC0AF010D08D02C5 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE6CDC7412F17E28BE92B58 /* Discovery.swift */; };
@@ -113,8 +115,10 @@
 		87953152BBA0784829294A08 /* LocalCastAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalCastAccess.swift; sourceTree = "<group>"; };
 		961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportTransformTests.swift; sourceTree = "<group>"; };
 		A006CD29060EAED96A5FD46F /* UDPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UDPTransport.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B5C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		AE1972455D0CC9EA73AB0249 /* MobileMirror.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMirror.swift; sourceTree = "<group>"; };
 		B0AE3643169BF7F5679C52AF /* TidalDriftMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TidalDriftMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B2C3D4E5F60718293A4B5C6D /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		B625521525B811D6A80ADB75 /* BroadcastTicket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastTicket.swift; sourceTree = "<group>"; };
 		BCDDB520AA4CBCA4687D85EC /* Stream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stream.swift; sourceTree = "<group>"; };
 		BF9E230C55F3AE38CE06F780 /* RFBStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBStream.swift; sourceTree = "<group>"; };
@@ -135,6 +139,7 @@
 				80742A6AC48AD5184FF1BB79 /* Broadcast */,
 				B3F6BC5A2F708C3260FCAE0F /* Client */,
 				DC30DE3797E2666550AD6B8C /* Core */,
+				A1B2C3D4E5F60718293A4B5C /* PrivacyInfo.xcprivacy */,
 				D2628609732E44E3D2488233 /* Security */,
 				5718F82C9E40A2A996B31F48 /* Sharing */,
 				E97C0D87CACEDB194C0E611C /* Sources */,
@@ -179,6 +184,7 @@
 		80742A6AC48AD5184FF1BB79 /* Broadcast */ = {
 			isa = PBXGroup;
 			children = (
+				B2C3D4E5F60718293A4B5C6D /* PrivacyInfo.xcprivacy */,
 				52FC27EC18F0D1C2C7A469EF /* SampleHandler.swift */,
 			);
 			path = Broadcast;
@@ -256,6 +262,7 @@
 			buildConfigurationList = 6D42E7BF3C159AF33B36EFED /* Build configuration list for PBXNativeTarget "TidalDriftBroadcast" */;
 			buildPhases = (
 				B2B2030DF40C2D0C1AFF55EE /* Sources */,
+				E5F60718293A4B5C6D7E8F90 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -350,11 +357,20 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		E5F60718293A4B5C6D7E8F90 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D4E5F60718293A4B5C6D7E8F /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		EE06930F4E377990A0596DC1 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				215E1577E4C290AD8955EFB5 /* Assets.xcassets in Resources */,
+				C3D4E5F60718293A4B5C6D7E /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

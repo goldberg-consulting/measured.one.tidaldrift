@@ -56,10 +56,6 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 	</array>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>screen-capture</string>
-	</array>
 	<key>MirrorGroup</key>
 	<string>$(AppIdentifierPrefix)com.goldbergconsulting.tidaldrift.mirror</string>
 </dict>

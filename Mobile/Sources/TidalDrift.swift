@@ -55,6 +55,13 @@ enum SavedHosts {
     }
 }
 
+private enum TidalDriftLinks {
+    static let repository = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift")
+    static let documentation = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift/blob/main/docs/GETTING_STARTED.md")
+    static let macReleases = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/latest")
+    static let support = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift/issues")
+}
+
 private struct LoginRequest: Identifiable {
     let id = UUID()
     let mac: Discovery.Mac
@@ -78,6 +85,7 @@ private struct Home: View {
     @State private var manualMode: ConnectionMode = .metal
     @State private var query = ""
     @State private var sharing = false
+    @State private var showingHelp = false
     @State private var setup: Discovery.Mac?
     @State private var recentHosts: [SavedHost] = []
 
@@ -190,15 +198,16 @@ private struct Home: View {
                             TextField("Search by name, IP or service", text: $query)
                                 .textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never)
                             if !query.isEmpty && computers.isEmpty { Text("No matches").foregroundStyle(.secondary) }
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 14)], spacing: 14) {
-                                ForEach(computers) { mac in card(mac) }
+                            if !computers.isEmpty {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 14)], spacing: 14) {
+                                    ForEach(computers) { mac in card(mac) }
+                                }
                             }
                             if let issue = discovery.issue {
                                 Label(issue, systemImage: "exclamationmark.triangle")
                                     .font(.footnote).foregroundStyle(.orange)
-                            } else if discovery.hosts.isEmpty && discovery.vpnAddress == nil {
-                                Label("On your Mac, turn on Metal Streaming Host in TidalDrift or enable macOS Screen Sharing.",
-                                      systemImage: "macbook").foregroundStyle(.secondary)
+                            } else if discovery.hosts.isEmpty && discovery.vpnAddress == nil && query.isEmpty {
+                                emptyStateSetupCard
                             }
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("Connect by address").font(.headline)
@@ -238,9 +247,16 @@ private struct Home: View {
                     .background(Color(uiColor: .systemGroupedBackground))
                     .navigationTitle("TidalDrift").navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        Button("Refresh", systemImage: "arrow.clockwise") {
-                            reloadRecentHosts()
-                            discovery.search()
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Help & About", systemImage: "questionmark.circle") {
+                                showingHelp = true
+                            }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Refresh", systemImage: "arrow.clockwise") {
+                                reloadRecentHosts()
+                                discovery.search()
+                            }
                         }
                     }
                     .onAppear {
@@ -266,6 +282,7 @@ private struct Home: View {
                         Text("Bonjour found " + mac.services.joined(separator: ", ") + ". Enable Metal Streaming Host in TidalDrift or turn on Screen Sharing in System Settings → General → Sharing.")
                     }
                     .sheet(isPresented: $sharing) { ShareScreen() }
+                    .sheet(isPresented: $showingHelp) { HelpAboutSheet() }
                     .sheet(item: $loginRequest) { req in
                         Login(
                             mac: req.mac,
@@ -360,7 +377,92 @@ private struct Home: View {
             Spacer(minLength: 0)
         }
         .padding(14)
-        .background(.background, in: RoundedRectangle(cornerRadius: 14))
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var emptyStateSetupCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "macbook")
+                    .font(.title2)
+                    .foregroundStyle(.teal)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("No Macs found on this network yet")
+                        .font(.headline)
+                    Text("Join the same Wi-Fi network as your Mac, then enable either option below.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 12) {
+                setupStepRow(
+                    icon: "display",
+                    title: "Built-in macOS Screen Sharing",
+                    detail: "No extra Mac app needed. On your Mac, open System Settings → General → Sharing and turn on Screen Sharing."
+                )
+                setupStepRow(
+                    icon: "water.waves",
+                    title: "TidalDrift for Mac (Metal Streaming)",
+                    detail: "Install TidalDrift on your Mac, set a host password, and turn on Metal Streaming Host for low-latency streaming and Receive Screen."
+                )
+                setupStepRow(
+                    icon: "network",
+                    title: "Connect by IP address",
+                    detail: "Enter your Mac’s local IPv4 address under Connect by address below if Bonjour discovery isn’t available."
+                )
+            }
+
+            Divider()
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    setupCardActions
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    setupCardActions
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    @ViewBuilder
+    private var setupCardActions: some View {
+        Button {
+            showingHelp = true
+        } label: {
+            Label("Setup Guide & About", systemImage: "questionmark.circle")
+                .font(.subheadline.weight(.medium))
+        }
+        if let releasesURL = TidalDriftLinks.macReleases {
+            Link(destination: releasesURL) {
+                Label("Get Mac App", systemImage: "arrow.down.circle")
+                    .font(.subheadline.weight(.medium))
+            }
+        }
+    }
+
+    private func setupStepRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.body)
+                .foregroundStyle(.teal)
+                .frame(width: 22, alignment: .center)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func cardStatus(_ mac: Discovery.Mac, viaVPN: Bool) -> (text: String, highlighted: Bool) {
@@ -414,7 +516,7 @@ private struct Home: View {
                 }
                 Spacer()
                 Image(systemName: connectable ? "chevron.right" : "info.circle").foregroundStyle(.secondary)
-            }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 18))
+            }.padding(18).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -429,6 +531,107 @@ private struct Home: View {
                 Label("Connect via Screen Sharing (VNC)", systemImage: ConnectionMode.screenSharing.systemImage)
             }
         }
+    }
+}
+
+private struct HelpAboutSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private var appVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return build.isEmpty ? short : "\(short) (\(build))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Quick Setup") {
+                    setupItem(
+                        icon: "display",
+                        title: "Built-in macOS Screen Sharing",
+                        detail: "No Mac app required. On your Mac, open System Settings → General → Sharing, turn on Screen Sharing, then select your Mac and sign in with your macOS username and password."
+                    )
+                    setupItem(
+                        icon: "water.waves",
+                        title: "TidalDrift for Mac (Metal Streaming)",
+                        detail: "Open TidalDrift on your Mac, choose Set Host Password from the menu bar, and enable Metal Streaming Host. Choose Receive iPhone or iPad Screen to mirror this device to your Mac."
+                    )
+                    setupItem(
+                        icon: "network",
+                        title: "Connect by IPv4 Address",
+                        detail: "If your Mac doesn’t appear automatically (such as over a private LAN VPN), pick Metal or Screen Sharing under Connect by address and enter your Mac’s private IPv4 address."
+                    )
+                }
+
+                Section("Privacy & Local Network") {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "lock.shield")
+                            .font(.body)
+                            .foregroundStyle(.teal)
+                            .frame(width: 22, alignment: .center)
+                            .accessibilityHidden(true)
+                        Text("TidalDrift discovers Macs using local Bonjour (mDNS) on your Wi-Fi network only. All streaming stays directly on your local network or private VPN, no analytics or telemetry are collected, and saved credentials remain in this device’s Keychain.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Resources") {
+                    if let repoURL = TidalDriftLinks.repository {
+                        Link(destination: repoURL) {
+                            Label("GitHub Repository", systemImage: "chevron.left.forwardslash.chevron.right")
+                        }
+                    }
+                    if let docsURL = TidalDriftLinks.documentation {
+                        Link(destination: docsURL) {
+                            Label("Documentation & Setup Guide", systemImage: "book")
+                        }
+                    }
+                    if let releasesURL = TidalDriftLinks.macReleases {
+                        Link(destination: releasesURL) {
+                            Label("Download TidalDrift for Mac", systemImage: "arrow.down.circle")
+                        }
+                    }
+                    if let supportURL = TidalDriftLinks.support {
+                        Link(destination: supportURL) {
+                            Label("Support & Issues", systemImage: "lifebuoy")
+                        }
+                    }
+                }
+
+                Section("About") {
+                    LabeledContent("App", value: "TidalDrift Mobile")
+                    LabeledContent("Version", value: appVersion)
+                    LabeledContent("License", value: "MIT Open Source")
+                }
+            }
+            .navigationTitle("Help & About")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func setupItem(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.body)
+                .foregroundStyle(.teal)
+                .frame(width: 22, alignment: .center)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
