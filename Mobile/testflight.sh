@@ -33,5 +33,5 @@ case "${1:-archive}" in
         xcodebuild -exportArchive -archivePath "$archive" -exportPath "$PWD/dist/TestFlight" \
             -exportOptionsPlist TestFlight.plist -allowProvisioningUpdates
         ;;
-    *) echo "Usage: $0 archive|upload|setup KEY|check|release|status N|resume N" >&2; exit 2 ;;
+    *) echo "Usage: $0 archive|upload|setup KEY|check|release|status N|resume N [--external] [--whats-new TEXT]" >&2; exit 2 ;;
 esac
