@@ -101,7 +101,7 @@ final class FileDropThroughputAndUXTests: XCTestCase {
         ))
         engine.stop()
         finishFetch?(.success([stagedFile]))
-        for _ in 0..<20 where fm.fileExists(atPath: staging.path) {
+        for _ in 0..<200 where fm.fileExists(atPath: staging.path) {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertFalse(fm.fileExists(atPath: staging.path))
@@ -143,26 +143,38 @@ final class FileDropThroughputAndUXTests: XCTestCase {
     func test_dropStatus_autoClearsSuccessAndErrorButKeepsInProgress() async throws {
         let device = DiscoveredDevice(name: "Host", hostname: "host.local", ipAddress: "192.168.1.50")
         let session = ClientSession(device: device)
+        defer { session.setDropStatus(nil) }
         session.dropStatusSuccessClearDelay = 0.05
-        session.dropStatusErrorClearDelay = 0.08
+        session.dropStatusErrorClearDelay = 5.0
 
         session.setDropStatus("Dropping files… 50%", kind: .inProgress, progress: 0.5)
-        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertNil(session.dropStatusClearTask, "in-progress status must not schedule auto-clear")
+        try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(session.dropStatus, "Dropping files… 50%")
         XCTAssertEqual(session.dropProgress, 0.5)
 
         session.setDropStatus("Delivered 2 files.", kind: .success)
         XCTAssertEqual(session.dropStatus, "Delivered 2 files.")
         XCTAssertNil(session.dropProgress)
-        try await Task.sleep(nanoseconds: 120_000_000)
+        let successClearTask = try XCTUnwrap(session.dropStatusClearTask)
+        await successClearTask.value
         XCTAssertNil(session.dropStatus)
+        XCTAssertNil(session.dropStatusClearTask)
 
         session.setDropStatus("Drop failed.", kind: .error)
         XCTAssertEqual(session.dropStatus, "Drop failed.")
-        try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(session.dropStatus, "Drop failed.", "error banner should stay visible before its delay")
+        let longErrorClearTask = try XCTUnwrap(session.dropStatusClearTask)
         try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(session.dropStatus, "Drop failed.", "error banner should stay visible before its delay")
+
+        session.dropStatusErrorClearDelay = 0.05
+        session.setDropStatus("Drop failed again.", kind: .error)
+        XCTAssertTrue(longErrorClearTask.isCancelled)
+        XCTAssertEqual(session.dropStatus, "Drop failed again.")
+        let errorClearTask = try XCTUnwrap(session.dropStatusClearTask)
+        await errorClearTask.value
         XCTAssertNil(session.dropStatus)
+        XCTAssertNil(session.dropStatusClearTask)
     }
 
     // MARK: - 3. Clipboard-change isolation during in-flight drops
@@ -510,6 +522,7 @@ final class FileDropThroughputAndUXTests: XCTestCase {
         let queue = DispatchQueue(label: "test.watchdog")
         let watchdog = TCPDeadlineWatchdog(queue: queue)
         let expired = expectation(description: "watchdog fires")
+        queue.suspend()
         let completedID = watchdog.register(timeoutSeconds: 0.04) {
             XCTFail("completed op must not fire")
         }
@@ -517,7 +530,8 @@ final class FileDropThroughputAndUXTests: XCTestCase {
         _ = watchdog.register(timeoutSeconds: 0.06) {
             expired.fulfill()
         }
-        await fulfillment(of: [expired], timeout: 2)
+        queue.resume()
+        await fulfillment(of: [expired], timeout: 5)
         watchdog.invalidate()
     }
 
