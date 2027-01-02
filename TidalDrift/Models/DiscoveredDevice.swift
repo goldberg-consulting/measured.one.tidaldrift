@@ -32,6 +32,8 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
     /// Advertised LocalCast auth requirement from Bonjour TXT (`auth=1/0`).
     /// nil means unknown (older hosts or unresolved TXT).
     var localCastAuthRequired: Bool?
+    /// The service may have a different name from the computer it resolved to.
+    var localCastInstance: String?
     
     // TidalDrift peer info (if running on remote machine)
     var isTidalDriftPeer: Bool
@@ -198,6 +200,10 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
     private var age: TimeInterval { Date().timeIntervalSince(lastSeen) }
     
     var isOnline: Bool { age < 60 }
+
+    var isManualDevice: Bool {
+        savedCredentialRef == "ip-\(ipAddress)" && hostname == ipAddress && peerId == nil && !isTidalDriftPeer
+    }
     
     /// Check if this device is the current Mac (by IP address)
     var isCurrentDevice: Bool {
@@ -215,12 +221,13 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
     }
     
     /// Device hasn't been seen in 24+ hours
-    var isStale: Bool { age > 24 * 60 * 60 }
+    var isStale: Bool { !isManualDevice && age > 24 * 60 * 60 }
     
     /// Device was seen in this session (within the last 5 minutes)
     var isRecentlyConfirmed: Bool { age < 5 * 60 }
     
     var statusText: String {
+        if isManualDevice && lastSeen == .distantPast { return "Saved · Not yet seen" }
         if isOnline {
             return "Online"
         } else {
@@ -229,6 +236,7 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
     }
     
     var lastSeenText: String {
+        if isManualDevice && lastSeen == .distantPast { return "Not yet seen" }
         let interval = age
         if interval < 60 {
             return "Just now"

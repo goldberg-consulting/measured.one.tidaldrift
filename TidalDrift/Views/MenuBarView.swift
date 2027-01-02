@@ -858,6 +858,12 @@ struct MenuBarDeviceRow: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(device.ipAddress, forType: .string)
                 }
+                if device.isManualDevice {
+                    Divider()
+                    Button("Remove Saved Device", role: .destructive) {
+                        NetworkDiscoveryService.shared.removeDevice(ipAddress: device.ipAddress, manualID: device.id)
+                    }
+                }
             }
             .onHover { hovering in
                 withAnimation(.easeInOut(duration: 0.15)) { isHovering = hovering }

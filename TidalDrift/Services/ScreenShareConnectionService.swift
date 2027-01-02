@@ -150,11 +150,12 @@ class ScreenShareConnectionService: @unchecked Sendable {
     /// failure, timeout, pre-3.7 server that sends no list); callers must
     /// treat nil as "unknown" and keep their existing behavior.
     static func probeVNCSecurityTypes(address: String, port: Int, timeout: TimeInterval = 2.5) async -> Set<UInt8>? {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return nil }
+        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)),
+              let parameters = NetworkUtils.probeParameters(for: address) else { return nil }
         let queue = DispatchQueue(label: "com.tidaldrift.rfbprobe")
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<Set<UInt8>?, Never>) in
-            let connection = NWConnection(host: NWEndpoint.Host(address), port: nwPort, using: .tcp)
+            let connection = NWConnection(host: NWEndpoint.Host(address), port: nwPort, using: parameters)
             let didResume = AtomicFlag()
 
             let finish: @Sendable (Set<UInt8>?) -> Void = { result in
