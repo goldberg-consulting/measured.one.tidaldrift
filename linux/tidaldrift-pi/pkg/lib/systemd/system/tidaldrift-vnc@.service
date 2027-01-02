@@ -14,7 +14,10 @@ ExecStop=/usr/bin/tigervncserver -kill :1
 ExecStartPost=-+/usr/bin/tidaldrift-pi-avahi publish-vnc
 ExecStopPost=-+/usr/bin/tidaldrift-pi-avahi withdraw-vnc
 Restart=on-failure
-RestartSec=5
+# Each crash and restart rewrites the peer beacon. Avahi resets its rate-limit
+# counter only after a group has been established for over 5s, so space
+# retries well beyond that to keep the beacon visible during a crash loop.
+RestartSec=15
 
 [Install]
 WantedBy=multi-user.target

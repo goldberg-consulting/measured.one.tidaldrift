@@ -13,6 +13,17 @@ AVAHI_RFB=/etc/avahi/services/tidaldrift-rfb.service
 AVAHI_PEER=/etc/avahi/services/tidaldrift-peer.service
 PEER_DIR=/etc/tidaldrift
 PEER_ID_FILE=$PEER_DIR/peer-id
+CHANGED=0
+
+# Avahi rate-limits groups that are re-registered repeatedly, and a failing
+# VNC unit calls this helper on every retry. Leave unchanged files alone.
+write_if_changed() {
+    if [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then
+        return 0
+    fi
+    printf '%s\n' "$2" > "$1"
+    CHANGED=1
+}
 
 xml_escape() {
     printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
@@ -50,7 +61,7 @@ write_peer_service() {
     if [ "$WITH_SCREEN" = "1" ]; then
         SCREEN_TXT='    <txt-record>screen=1</txt-record>'
     fi
-    cat > "$AVAHI_PEER" <<EOF
+    write_if_changed "$AVAHI_PEER" "$(cat <<EOF
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
@@ -67,10 +78,11 @@ ${SCREEN_TXT}
   </service>
 </service-group>
 EOF
+)"
 }
 
 write_rfb_service() {
-    cat > "$AVAHI_RFB" <<'EOF'
+    write_if_changed "$AVAHI_RFB" "$(cat <<'EOF'
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
@@ -81,11 +93,17 @@ write_rfb_service() {
   </service>
 </service-group>
 EOF
+)"
 }
 
+# Runs from the VNC unit's hooks. The unit is ordered after avahi-daemon, so
+# a systemd reload job would wait for the VNC stop job: blocking on it
+# deadlocks, and queueing it can cancel a pending avahi-daemon stop. Send the
+# same SIGHUP that avahi-daemon's ExecReload sends, which creates no job.
 reload_avahi() {
+    [ "$CHANGED" = 1 ] || return 0
     if systemctl is-active --quiet avahi-daemon 2>/dev/null; then
-        if ! systemctl reload-or-restart avahi-daemon >/dev/null 2>&1; then
+        if ! systemctl kill --kill-who=main --signal=HUP avahi-daemon >/dev/null 2>&1; then
             echo "tidaldrift-pi-avahi: avahi-daemon reload failed" >&2
             return 1
         fi
@@ -105,7 +123,10 @@ case "${1:-}" in
         reload_avahi || exit 1
         ;;
     withdraw-vnc)
-        rm -f "$AVAHI_RFB"
+        if [ -e "$AVAHI_RFB" ] || [ -L "$AVAHI_RFB" ]; then
+            rm -f "$AVAHI_RFB"
+            CHANGED=1
+        fi
         if vnc_units_active; then
             write_peer_service 1
         else
