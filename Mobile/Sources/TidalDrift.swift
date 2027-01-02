@@ -394,7 +394,7 @@ private struct Home: View {
                 setupStepRow(
                     icon: "water.waves",
                     title: "TidalDrift for Mac (LocalCast)",
-                    detail: "Install TidalDrift on your Mac, set a host password, and turn on LocalCast Host for low-latency streaming and Receive Screen."
+                    detail: "Install TidalDrift on your Mac, set a host password, and turn on LocalCast Host for low-latency streaming. To mirror this device instead, choose Receive iPhone or iPad Screen on the Mac."
                 )
                 setupStepRow(
                     icon: "network",
@@ -430,6 +430,10 @@ private struct Home: View {
         if let releasesURL = TidalDriftLinks.macReleases {
             Link(destination: releasesURL) {
                 Label("Get Mac App", systemImage: "arrow.down.circle")
+                    .font(.subheadline.weight(.medium))
+            }
+            ShareLink(item: releasesURL) {
+                Label("Share Mac App Link", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.medium))
             }
         }
@@ -589,6 +593,9 @@ private struct HelpAboutSheet: View {
                     if let releasesURL = TidalDriftLinks.macReleases {
                         Link(destination: releasesURL) {
                             Label("Download TidalDrift for Mac", systemImage: "arrow.down.circle")
+                        }
+                        ShareLink(item: releasesURL) {
+                            Label("Share Mac App Link", systemImage: "square.and.arrow.up")
                         }
                     }
                     if let supportURL = TidalDriftLinks.support {
