@@ -877,14 +877,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         wakeProgressWindow = nil
     }
 
+    @MainActor
     static func startPeerServicesIfEnabled(
         settings: AppSettings,
-        startAdvertising: () -> Void,
-        startDiscovery: () -> Void
+        lifecycle: SettingsService.PeerDiscoveryLifecycle = .shared
     ) {
-        guard settings.peerDiscoveryEnabled else { return }
-        startAdvertising()
-        startDiscovery()
+        lifecycle.apply(enabled: settings.peerDiscoveryEnabled)
     }
 
     private func startNetworkServices() {
@@ -896,11 +894,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             NetworkDiscoveryService.shared.startPeriodicScanning(
                 interval: AppState.shared.settings.scanInterval
             )
-            Self.startPeerServicesIfEnabled(
-                settings: AppState.shared.settings,
-                startAdvertising: { TidalDriftPeerService.shared.startAdvertising() },
-                startDiscovery: { TidalDriftPeerService.shared.startDiscovery() }
-            )
+            MainActor.assumeIsolated {
+                Self.startPeerServicesIfEnabled(settings: AppState.shared.settings)
+            }
             SpeedTestService.shared.startResponder()
             _ = TidalDropService.shared
 

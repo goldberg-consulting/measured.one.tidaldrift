@@ -90,27 +90,85 @@ final class DiscoverySettingsTests: XCTestCase {
         XCTAssertEqual(NetworkDiscoveryService.advertisedIPAddress(in: "ip=fd12::1 auth=1"), "fd12::1")
     }
 
+    @MainActor
     func test_startPeerServicesIfEnabled_respectsPeerDiscoverySetting() {
         var advertised = 0
         var discovered = 0
-
-        let disabled = AppSettings(peerDiscoveryEnabled: false)
-        AppDelegate.startPeerServicesIfEnabled(
-            settings: disabled,
-            startAdvertising: { advertised += 1 },
-            startDiscovery: { discovered += 1 }
+        var stoppedAdvertising = 0
+        var stoppedDiscovery = 0
+        let lifecycle = SettingsService.PeerDiscoveryLifecycle(
+            actions: .init(
+                startAdvertising: { advertised += 1 },
+                startDiscovery: { discovered += 1 },
+                stopAdvertising: { stoppedAdvertising += 1 },
+                stopDiscovery: { stoppedDiscovery += 1 }
+            )
         )
+
+        // Launching with Peer Discovery off starts neither advertising nor discovery.
+        let disabled = AppSettings(peerDiscoveryEnabled: false)
+        AppDelegate.startPeerServicesIfEnabled(settings: disabled, lifecycle: lifecycle)
         XCTAssertEqual(advertised, 0)
         XCTAssertEqual(discovered, 0)
+        XCTAssertEqual(stoppedAdvertising, 0)
+        XCTAssertEqual(stoppedDiscovery, 0)
+        XCTAssertFalse(lifecycle.isActive)
 
+        // Launching with Peer Discovery on starts both.
         let enabled = AppSettings(peerDiscoveryEnabled: true)
-        AppDelegate.startPeerServicesIfEnabled(
-            settings: enabled,
-            startAdvertising: { advertised += 1 },
-            startDiscovery: { discovered += 1 }
-        )
+        AppDelegate.startPeerServicesIfEnabled(settings: enabled, lifecycle: lifecycle)
         XCTAssertEqual(advertised, 1)
         XCTAssertEqual(discovered, 1)
+        XCTAssertTrue(lifecycle.isActive)
+    }
+
+    @MainActor
+    func test_peerDiscoveryLifecycle_enablingInSettingsAfterColdLaunchOffStartsServices() {
+        var advertised = 0
+        var discovered = 0
+        var stoppedAdvertising = 0
+        var stoppedDiscovery = 0
+        let lifecycle = SettingsService.PeerDiscoveryLifecycle(
+            actions: .init(
+                startAdvertising: { advertised += 1 },
+                startDiscovery: { discovered += 1 },
+                stopAdvertising: { stoppedAdvertising += 1 },
+                stopDiscovery: { stoppedDiscovery += 1 }
+            )
+        )
+
+        // Cold launch with Peer Discovery off, followed by initial debounced saveSettings(false).
+        let disabled = AppSettings(peerDiscoveryEnabled: false)
+        AppDelegate.startPeerServicesIfEnabled(settings: disabled, lifecycle: lifecycle)
+        SettingsService.applyPeerDiscovery(from: disabled, lifecycle: lifecycle)
+        XCTAssertEqual(advertised, 0)
+        XCTAssertEqual(discovered, 0)
+        XCTAssertEqual(stoppedAdvertising, 0)
+        XCTAssertEqual(stoppedDiscovery, 0)
+
+        // Turning Peer Discovery on in Settings starts advertising and discovery without relaunch.
+        let enabled = AppSettings(peerDiscoveryEnabled: true)
+        SettingsService.applyPeerDiscovery(from: enabled, lifecycle: lifecycle)
+        XCTAssertEqual(advertised, 1)
+        XCTAssertEqual(discovered, 1)
+        XCTAssertTrue(lifecycle.isActive)
+
+        // Repeated unrelated settings saves while enabled stay idempotent.
+        SettingsService.applyPeerDiscovery(from: enabled, lifecycle: lifecycle)
+        XCTAssertEqual(advertised, 1)
+        XCTAssertEqual(discovered, 1)
+
+        // Turning Peer Discovery back off stops both advertising and discovery.
+        SettingsService.applyPeerDiscovery(from: disabled, lifecycle: lifecycle)
+        XCTAssertEqual(stoppedAdvertising, 1)
+        XCTAssertEqual(stoppedDiscovery, 1)
+        XCTAssertFalse(lifecycle.isActive)
+
+        // Turning Peer Discovery back on starts both again.
+        SettingsService.applyPeerDiscovery(from: enabled, lifecycle: lifecycle)
+        XCTAssertEqual(advertised, 2)
+        XCTAssertEqual(discovered, 2)
+        XCTAssertTrue(lifecycle.isActive)
     }
 
     func test_notificationGate_suppressesWhenDisabledAndDeliversWhenEnabled() {

@@ -3,6 +3,48 @@ import ServiceManagement
 import AppKit
 
 class SettingsService {
+    /// Coordinates `TidalDriftPeerService` startup and shutdown across cold launch
+    /// and runtime Settings updates so enabling Peer Discovery after launching with
+    /// it off starts advertising and discovery immediately without a relaunch.
+    @MainActor
+    final class PeerDiscoveryLifecycle {
+        struct Actions {
+            let startAdvertising: @MainActor () -> Void
+            let startDiscovery: @MainActor () -> Void
+            let stopAdvertising: @MainActor () -> Void
+            let stopDiscovery: @MainActor () -> Void
+
+            static let live = Actions(
+                startAdvertising: { TidalDriftPeerService.shared.startAdvertising() },
+                startDiscovery: { TidalDriftPeerService.shared.startDiscovery() },
+                stopAdvertising: { TidalDriftPeerService.shared.stopAdvertising() },
+                stopDiscovery: { TidalDriftPeerService.shared.stopDiscovery() }
+            )
+        }
+
+        static let shared = PeerDiscoveryLifecycle()
+
+        private let actions: Actions
+        private(set) var isActive = false
+
+        init(actions: Actions = .live) {
+            self.actions = actions
+        }
+
+        func apply(enabled: Bool) {
+            if enabled {
+                guard !isActive else { return }
+                isActive = true
+                actions.startAdvertising()
+                actions.startDiscovery()
+            } else if isActive {
+                isActive = false
+                actions.stopAdvertising()
+                actions.stopDiscovery()
+            }
+        }
+    }
+
     static let shared = SettingsService()
     
     private let settingsKey = "appSettings"
@@ -31,7 +73,16 @@ class SettingsService {
         Task { @MainActor in
             NetworkDiscoveryService.shared.applySettings(settings)
             GlobalHotKeyService.shared.apply(settings: settings)
+            Self.applyPeerDiscovery(from: settings)
         }
+    }
+
+    @MainActor
+    static func applyPeerDiscovery(
+        from settings: AppSettings,
+        lifecycle: PeerDiscoveryLifecycle = .shared
+    ) {
+        lifecycle.apply(enabled: settings.peerDiscoveryEnabled)
     }
     
     @discardableResult
