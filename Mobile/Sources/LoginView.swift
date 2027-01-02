@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 
 struct LoginRequest: Identifiable {
@@ -31,6 +32,43 @@ struct LoginDetails: Equatable {
         case .screenSharing: ScreenShareCredentials.forget(address: address, port: port)
         }
     }
+
+    static func exists(address: String, mode: ConnectionMode, port: UInt16) -> Bool {
+        read(address: address, mode: mode, port: port) != nil
+    }
+
+    /// Lists which logins are stored for an address, including custom Screen
+    /// Sharing ports that recents no longer mention. Nil means unknown.
+    static func inventory(address: String, knownPorts: Set<UInt16>) -> Set<LoginEndpoint>? {
+        // Mirrors ScreenShareCredentials' service and "address:port" accounts. Attributes only.
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "TidalDrift.Mobile.ScreenSharing",
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+        var items: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &items)
+        guard status == errSecSuccess || status == errSecItemNotFound else { return nil }
+        var listed = Set<UInt16>()
+        for item in items as? [[String: Any]] ?? [] {
+            guard let account = item[kSecAttrAccount as String] as? String else { return nil }
+            if account == address {
+                listed.insert(ConnectionMode.screenSharing.defaultPort)
+            } else if account.hasPrefix(address + ":"), let port = UInt16(account.dropFirst(address.count + 1)) {
+                listed.insert(port)
+            }
+        }
+        var found = Set(listed.map { LoginEndpoint(.screenSharing, port: $0) })
+        for port in knownPorts.union([ConnectionMode.screenSharing.defaultPort]).subtracting(listed)
+        where exists(address: address, mode: .screenSharing, port: port) {
+            return nil
+        }
+        if exists(address: address, mode: .metal, port: ConnectionMode.metal.defaultPort) {
+            found.insert(LoginEndpoint(.metal))
+        }
+        return found
+    }
 }
 
 struct LoginView: View {
@@ -46,6 +84,7 @@ struct LoginView: View {
     @State private var username = ""
     @State private var password = ""
     @State private var stored = false
+    @State private var blocked = false
     @State private var moveFrom: String?
     @State private var confirmMove = false
 
@@ -70,6 +109,7 @@ struct LoginView: View {
         username = ""
         password = ""
         stored = false
+        blocked = false
         moveFrom = nil
         guard let port else { return }
         let target = request.target
@@ -85,6 +125,10 @@ struct LoginView: View {
                     destinationOccupied: LoginDetails.read(address: address, mode: mode, port: port) != nil
                   ), LoginDetails.read(address: source, mode: mode, port: port) != nil {
             moveFrom = source
+        } else if target.access == .currentAddress || target.access == .manualOnly,
+                  !target.canReuse(mode: mode, port: port) {
+            // Only note that a login exists so it can be forgotten. Never fill it in.
+            blocked = LoginDetails.exists(address: address, mode: mode, port: port)
         }
         if focusField {
             if mode == .screenSharing && username.isEmpty && password.isEmpty {
@@ -118,7 +162,7 @@ struct LoginView: View {
                         if moveFrom != nil {
                             Button("Use saved \(mode.title) login…") { confirmMove = true }
                         }
-                    } else if let port, !request.target.canReuse(mode: mode, port: port) {
+                    } else if request.target.access == .manualOnly || blocked {
                         Text("This address was used by another computer. Verify the address and enter a fresh login.")
                     }
                 }
@@ -133,7 +177,7 @@ struct LoginView: View {
                         .textContentType(.password).focused($focus, equals: .password)
                         .submitLabel(.go).onSubmit(submit)
                     Toggle("Remember in Keychain", isOn: $remember)
-                    if stored, let port {
+                    if stored || blocked, let port {
                         Button("Forget saved login", role: .destructive) {
                             LoginDetails.forget(address: address, mode: mode, port: port)
                             remember = false

@@ -12,15 +12,15 @@ private struct ActiveConnection {
     let target: ConnectionTarget
     let stream: RemoteSession
     let savingLogin: Bool
+    let loginPeers: LoginPeers.Update
     let confirmedMoveFrom: String?
 
     func didConnect() {
         // A manual connection alone never transfers the previous login's
         // peer association. Only update the exact endpoint the stream saved.
-        if savingLogin, let peerId = target.peerId, stream.warning == nil,
-           LoginDetails.read(address: stream.address, mode: stream.mode, port: stream.port) != nil {
-            LoginPeers.noteSaved(peerId, address: stream.address, mode: stream.mode, port: stream.port)
-        }
+        let saved = savingLogin && stream.warning == nil
+            && LoginDetails.exists(address: stream.address, mode: stream.mode, port: stream.port)
+        loginPeers.apply(saved: saved)
         // The stream saves only after authentication. Keep the old item on any
         // failure, including a failed Keychain write or a concurrently changed login.
         guard let source = confirmedMoveFrom,
@@ -134,6 +134,10 @@ private struct Home: View {
         connection = ActiveConnection(
             target: target, stream: stream,
             savingLogin: remember && (!login.username.isEmpty || !login.password.isEmpty),
+            loginPeers: LoginPeers.update(
+                for: target, mode: login.mode, port: login.port,
+                recents: SavedHosts.load(), inventory: LoginDetails.inventory
+            ),
             confirmedMoveFrom: moveFrom
         )
     }

@@ -17,34 +17,135 @@ enum LoginAccess: Equatable {
     case manualOnly
 }
 
+/// One address-keyed Keychain login: LocalCast, or Screen Sharing on one port.
+struct LoginEndpoint: Hashable {
+    let mode: ConnectionMode
+    let port: UInt16
+
+    init(_ mode: ConnectionMode, port: UInt16? = nil) {
+        self.mode = mode
+        self.port = mode == .metal ? mode.defaultPort : (port ?? mode.defaultPort)
+    }
+}
+
 /// A recent card can change or expire without the Keychain item changing.
-/// Keep a non-secret mismatch guard independently of the five-card history.
+/// Keep a non-secret owner for each saved login, independently of the five-card history.
 enum LoginPeers {
-    private static func key(_ address: String) -> String { "loginPeer.v1.\(address)" }
-    private static func key(_ address: String, _ mode: ConnectionMode, _ port: UInt16) -> String {
-        "\(key(address)).\(mode.rawValue).\(mode == .metal ? mode.defaultPort : port)"
+    enum Owner: Equatable {
+        case peer(String)
+        /// A guarded login that was replaced by a connection with no peer ID.
+        /// Only later connections without a peer ID may reuse it.
+        case noPeer
     }
 
-    // Older records have one hint per address, not per login. Never reassign
-    // that hint just because a different Mac connected without saving.
-    static func noteOriginal(_ peerId: String?, address: String, defaults: UserDefaults) {
-        if let peerId, defaults.string(forKey: key(address)) == nil {
-            defaults.set(peerId, forKey: key(address))
+    /// Finds the logins stored for an address. `knownPorts` are custom Screen
+    /// Sharing ports seen in recents. Returns nil if storage can't be listed.
+    typealias Inventory = (_ address: String, _ knownPorts: Set<UInt16>) -> Set<LoginEndpoint>?
+
+    private static let noPeerValue = ""
+
+    /// Address-wide guard, used only when the stored logins couldn't be listed.
+    private static func key(_ address: String) -> String { "loginPeer.v1.\(address)" }
+    private static func key(_ address: String, _ endpoint: LoginEndpoint) -> String {
+        "\(key(address)).\(endpoint.mode.rawValue).\(endpoint.port)"
+    }
+
+    static func owner(address: String, _ endpoint: LoginEndpoint, defaults: UserDefaults = .standard) -> Owner? {
+        guard let value = defaults.string(forKey: key(address, endpoint)) ?? defaults.string(forKey: key(address))
+        else { return nil }
+        return value == noPeerValue ? .noPeer : .peer(value)
+    }
+
+    private static func set(_ owner: Owner, address: String, _ endpoint: LoginEndpoint, defaults: UserDefaults) {
+        switch owner {
+        case let .peer(id): defaults.set(id, forKey: key(address, endpoint))
+        case .noPeer: defaults.set(noPeerValue, forKey: key(address, endpoint))
         }
     }
 
+    /// Call only after this exact endpoint's login was replaced in Keychain.
+    /// A login that never had an owner stays unowned until a peer connects there,
+    /// so saving before the peer beacon arrives doesn't block the next tap.
     static func noteSaved(
-        _ peerId: String, address: String, mode: ConnectionMode, port: UInt16, defaults: UserDefaults = .standard
+        _ peerId: String?, address: String, mode: ConnectionMode, port: UInt16, defaults: UserDefaults = .standard
     ) {
-        defaults.set(peerId, forKey: key(address, mode, port))
+        let endpoint = LoginEndpoint(mode, port: port)
+        if let peerId {
+            set(.peer(peerId), address: address, endpoint, defaults: defaults)
+        } else if owner(address: address, endpoint, defaults: defaults) != nil {
+            set(.noPeer, address: address, endpoint, defaults: defaults)
+        }
     }
 
     static func matches(
         _ peerId: String?, address: String, mode: ConnectionMode, port: UInt16, defaults: UserDefaults
     ) -> Bool {
-        guard let owner = defaults.string(forKey: key(address, mode, port)) ?? defaults.string(forKey: key(address))
-        else { return true }
-        return owner == peerId
+        switch owner(address: address, LoginEndpoint(mode, port: port), defaults: defaults) {
+        case nil: return true
+        case .noPeer?: return peerId == nil
+        case let .peer(owner)?: return owner == peerId
+        }
+    }
+
+    /// Ownership changes for one connection. Build it before connecting, while
+    /// recents still describe who used each address, and apply it once live.
+    struct Update {
+        fileprivate struct Claim {
+            let address: String
+            let peerId: String
+            let endpoints: Set<LoginEndpoint>?
+        }
+
+        fileprivate let claims: [Claim]
+        fileprivate let address: String
+        fileprivate let endpoint: LoginEndpoint
+        fileprivate let peerId: String?
+
+        /// Logins without an owner stay with the peer that used the address.
+        /// A connection that saved nothing never reassigns an owned login.
+        func apply(saved: Bool, defaults: UserDefaults = .standard) {
+            for claim in claims {
+                guard let endpoints = claim.endpoints else {
+                    if defaults.string(forKey: key(claim.address)) == nil {
+                        defaults.set(claim.peerId, forKey: key(claim.address))
+                    }
+                    continue
+                }
+                for endpoint in endpoints {
+                    guard owner(address: claim.address, endpoint, defaults: defaults) == nil else { continue }
+                    set(.peer(claim.peerId), address: claim.address, endpoint, defaults: defaults)
+                }
+            }
+            if saved {
+                noteSaved(peerId, address: address, mode: endpoint.mode, port: endpoint.port, defaults: defaults)
+            }
+        }
+    }
+
+    static func update(
+        for target: ConnectionTarget, mode: ConnectionMode, port: UInt16,
+        recents: [SavedHost], inventory: Inventory
+    ) -> Update {
+        let address = target.mac.address
+        var owners: [(address: String, peerId: String)] = []
+        var seen = Set<String>()
+        // The newest record at an address speaks for it, as in ConnectionTarget.
+        for host in recents where seen.insert(host.address).inserted {
+            if let id = host.peerId { owners.append((host.address, id)) }
+        }
+        if !owners.contains(where: { $0.address == address }), let id = target.peerId {
+            owners.append((address, id))
+        }
+        let claims = owners.map { entry -> Update.Claim in
+            var ports = Set(recents.filter { $0.address == entry.address }.compactMap(\.port))
+            if entry.address == address {
+                ports.insert(target.screenSharingPort)
+                ports.insert(target.mac.screenSharingPort)
+                if mode == .screenSharing { ports.insert(port) }
+            }
+            return Update.Claim(address: entry.address, peerId: entry.peerId, endpoints: inventory(entry.address, ports))
+        }
+        return Update(claims: claims, address: address, endpoint: LoginEndpoint(mode, port: port), peerId: target.peerId)
     }
 }
 
@@ -190,10 +291,6 @@ enum SavedHosts {
         // A known peer follows its own metadata through a swap. Otherwise a
         // successful manual sign-in may be a rotated ID at the same address.
         let prior = peerId.flatMap { id in existing.first { $0.peerId == id } } ?? atAddress
-        LoginPeers.noteOriginal(atAddress?.peerId ?? peerId, address: cleanAddress, defaults: defaults)
-        if let prior, prior.address != cleanAddress {
-            LoginPeers.noteOriginal(prior.peerId, address: prior.address, defaults: defaults)
-        }
         let names = [name, serverName, prior?.name].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
         let chosenName = names.first { !["", "Mac", "Last connection", "Recent Mac"].contains($0) } ?? "Recent Mac"
         let savedPort = mode == .screenSharing ? (port ?? ConnectionMode.screenSharing.defaultPort) : prior?.port
