@@ -37,7 +37,10 @@ private struct Home: View {
     @State private var connection: ActiveConnection?
     @State private var manual = ""
     @State private var manualMode: ConnectionMode = .metal
+    @State private var manualSubmitted = false
     @State private var query = ""
+    @State private var refreshSnapshot: [Discovery.Mac] = []
+    @State private var refreshTask: Task<Void, Never>?
     @State private var sharing = false
     @State private var showingHelp = false
     @State private var setup: Discovery.Mac?
@@ -63,7 +66,7 @@ private struct Home: View {
     }
 
     private var computers: [Discovery.Mac] {
-        SavedHosts.cards(discovered: discovery.hosts, recents: recentHosts) {
+        SavedHosts.cards(discovered: discovery.hosts + refreshSnapshot, recents: recentHosts) {
             MobileLAN.route(for: $0) != nil
         }
     }
@@ -71,6 +74,34 @@ private struct Home: View {
 
     private func reloadRecentHosts() {
         recentHosts = SavedHosts.load(legacyLast: last)
+    }
+
+    // Discovery.search clears its results synchronously. Let new results replace
+    // matching cards immediately and expire unmatched cards after a short scan.
+    @discardableResult
+    private func refresh() -> Task<Void, Never> {
+        if let refreshTask { return refreshTask }
+        reloadRecentHosts()
+        refreshSnapshot = discovery.hosts
+        discovery.search()
+        let task = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            refreshSnapshot = []
+            refreshTask = nil
+        }
+        refreshTask = task
+        return task
+    }
+
+    private func submitAddress() {
+        manualSubmitted = true
+        guard let parsed = parsedManual, manualRoute != nil else { return }
+        let mac = discovery.hosts.first { $0.address == parsed.host } ?? Discovery.Mac(
+            name: "Mac", address: parsed.host, ready: manualMode == .metal,
+            screenSharingReady: manualMode == .screenSharing
+        )
+        openLogin(for: mac, mode: manualMode, port: manualMode == .screenSharing ? parsed.port : nil)
     }
 
     private func openLogin(for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil) {
@@ -148,32 +179,22 @@ private struct Home: View {
                         VStack(alignment: .leading, spacing: 24) {
                             Label("LOCALCAST & SCREEN SHARING", systemImage: "water.waves")
                                 .font(.caption.bold()).tracking(1.5).foregroundStyle(.teal)
-                            Button { sharing = true } label: {
-                                Label("Share My Screen", systemImage: "rectangle.on.rectangle")
-                            }.buttonStyle(.borderedProminent)
                             Text("Local computers").font(.largeTitle.bold())
                             if let vpn = discovery.vpnAddress {
                                 vpnBanner(address: vpn)
                             }
-                            TextField("Search by name, IP or service", text: $query)
-                                .textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never)
-                            if !query.isEmpty && computers.isEmpty { Text("No matches").foregroundStyle(.secondary) }
-                            if !computers.isEmpty {
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 14)], spacing: 14) {
-                                    ForEach(computers) { mac in card(mac) }
-                                }
-                            }
+                            computerGrid
                             if let issue = discovery.issue {
-                                Label(issue, systemImage: "exclamationmark.triangle")
+                                Label(issue.replacingOccurrences(of: "Metal", with: "LocalCast"), systemImage: "exclamationmark.triangle")
                                     .font(.footnote).foregroundStyle(.orange)
                             } else if discovery.hosts.isEmpty && discovery.vpnAddress == nil && query.isEmpty {
-                                emptyStateSetupCard
+                                if refreshSnapshot.isEmpty { emptyStateSetupCard }
                             }
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("Connect by address").font(.headline)
                                 Picker("Protocol", selection: $manualMode) {
                                     ForEach(ConnectionMode.allCases) { mode in
-                                        Text(mode.title).tag(mode)
+                                        Text(mode.homeTitle).tag(mode)
                                     }
                                 }
                                 .pickerStyle(.segmented)
@@ -186,24 +207,17 @@ private struct Home: View {
                                     .autocorrectionDisabled()
                                     .textInputAutocapitalization(.never)
                                     .textFieldStyle(.roundedBorder)
-                                    Button("Next") {
-                                        guard let parsed = parsedManual else { return }
-                                        let target = Discovery.Mac(
-                                            name: "Mac",
-                                            address: parsed.host,
-                                            ready: manualMode == .metal,
-                                            screenSharingReady: manualMode == .screenSharing,
-                                            screenSharingPort: manualMode == .screenSharing ? parsed.port : 5900
-                                        )
-                                        openLogin(for: target, mode: manualMode, port: parsed.port)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .disabled(manualRoute == nil)
+                                    .submitLabel(.next).onSubmit(submitAddress)
+                                    .onChange(of: manual) { manualSubmitted = false }
+                                    .onChange(of: manualMode) { manualSubmitted = false }
+                                    Button("Next", action: submitAddress)
+                                        .buttonStyle(.borderedProminent)
                                 }
                                 manualAddressFootnote
                             }
                         }.padding(24).frame(maxWidth: 860)
                     }
+                    .refreshable { await refresh().value }
                     .background(Color(uiColor: .systemGroupedBackground))
                     .navigationTitle("TidalDrift").navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -212,18 +226,23 @@ private struct Home: View {
                                 showingHelp = true
                             }
                         }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Refresh", systemImage: "arrow.clockwise") {
-                                reloadRecentHosts()
-                                discovery.search()
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button("Share My Screen", systemImage: "rectangle.on.rectangle") {
+                                sharing = true
                             }
+                            Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
                         }
                     }
                     .onAppear {
                         reloadRecentHosts()
                         discovery.search()
                     }
-                    .onDisappear { discovery.stop() }
+                    .onDisappear {
+                        refreshTask?.cancel()
+                        refreshTask = nil
+                        refreshSnapshot = []
+                        discovery.stop()
+                    }
                     .alert(
                         "Rename computer",
                         isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
@@ -275,12 +294,30 @@ private struct Home: View {
     }
 
     @ViewBuilder
+    private var computerGrid: some View {
+        let all = computers
+        let searchable = all.count > 5
+        let matches = searchable ? all.filter { $0.matches(query) } : all
+        if searchable {
+            TextField("Search by name, IP or service", text: $query)
+                .textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .onDisappear { query = "" }
+            if matches.isEmpty { Text("No matches").foregroundStyle(.secondary) }
+        }
+        if !matches.isEmpty {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 14)], spacing: 14) {
+                ForEach(matches) { mac in card(mac) }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var manualAddressFootnote: some View {
-        if !trimmedManual.isEmpty {
+        if manualSubmitted {
             if let route = manualRoute, let parsed = parsedManual {
                 let portNote = manualMode == .screenSharing ? " (TCP \(parsed.port))" : ""
                 if route.kind == .vpn {
-                    Text("Will connect via \(manualMode.title)\(portNote) over VPN (\(route.source)).")
+                    Text("Will connect via \(manualMode.homeTitle)\(portNote) over VPN (\(route.source)).")
                         .font(.footnote).foregroundStyle(.teal)
                 } else {
                     Text("On your local subnet via \(route.source)\(portNote).")
