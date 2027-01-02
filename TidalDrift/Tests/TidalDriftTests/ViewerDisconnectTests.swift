@@ -94,4 +94,119 @@ final class ViewerDisconnectTests: XCTestCase {
         XCTAssertEqual(socket.datagrams.count, 1)
         XCTAssertEqual(socket.cancellations, 1)
     }
+
+    // MARK: Manual reconnect
+
+    private let peer = DiscoveredDevice(name: "Studio", hostname: "studio.local", ipAddress: "192.168.1.30",
+                                        services: [.localCast])
+
+    func testDisconnectCauses() {
+        XCTAssertEqual(ViewerDisconnectCause.afterRecovery(hasTrustedNetwork: true), .recoveryAbandoned)
+        XCTAssertEqual(ViewerDisconnectCause.afterRecovery(hasTrustedNetwork: false), .networkUnavailable)
+        func deadline(_ elapsed: TimeInterval = 61, heartbeat: Bool = false, auth: Bool = false,
+                      wasLive: Bool = false) -> ViewerDisconnectCause? {
+            .afterDeadline(elapsed: elapsed, isConnected: false, hasHeartbeat: heartbeat,
+                           hasAuthError: auth, hasBeenConnected: wasLive)
+        }
+        XCTAssertEqual(deadline(), .noResponse)
+        XCTAssertNil(deadline(30))
+        XCTAssertNil(deadline(heartbeat: true))
+        XCTAssertNil(deadline(auth: true))
+        XCTAssertNil(deadline(wasLive: true))
+        XCTAssertTrue(ViewerDisconnectCause.recoveryAbandoned.message(hostName: "Studio").contains("Studio"))
+    }
+
+    func testReconnectOfferedOnlyAfterGivingUp() {
+        let session = ClientSession(device: peer)
+        session.connectionPhase = .reconnecting
+        XCTAssertNil(session.reconnectableCause)
+        session.disconnectCause = .recoveryAbandoned
+        XCTAssertNil(session.reconnectableCause)
+        session.connectionPhase = .disconnected
+        XCTAssertEqual(session.reconnectableCause, .recoveryAbandoned)
+
+        session.disconnectCause = .noResponse
+        session.connectionPhase = .firewallBlocked
+        XCTAssertEqual(session.reconnectableCause, .noResponse)
+        session.connectionPhase = .waitingForVideo
+        XCTAssertNil(session.reconnectableCause, "A late answer from the host withdraws Reconnect")
+
+        let closed = ClientSession(device: peer)
+        closed.disconnect()
+        XCTAssertNil(closed.reconnectableCause)
+    }
+
+    @MainActor
+    private final class Harness {
+        var connects: [DiscoveredDevice] = []
+        var closed = false
+        var detachedFailures = 0
+        var preflightError: Error?
+        var connectError: Error?
+        var closesOnConnect = true
+
+        func controller(_ device: DiscoveredDevice) -> ViewerReconnectController {
+            ViewerReconnectController(device: device, environment: .init(
+                preflight: { if let error = self.preflightError { throw error } },
+                resolve: { $0 },
+                connect: { device in
+                    self.connects.append(device)
+                    if self.closesOnConnect { self.closed = true }
+                    if let error = self.connectError { throw error }
+                },
+                isClosed: { self.closed },
+                close: { self.closed = true },
+                reportDetachedFailure: { _, _ in self.detachedFailures += 1 }
+            ))
+        }
+    }
+
+    @MainActor
+    func testReconnectOpensOneSession() async {
+        let harness = Harness()
+        harness.closesOnConnect = false
+        let controller = harness.controller(peer)
+        let first = controller.reconnect()
+        XCTAssertTrue(controller.isReconnecting)
+        XCTAssertNil(controller.reconnect())
+        await first?.value
+        XCTAssertNil(controller.reconnect())
+        XCTAssertEqual(harness.connects.map(\.id), [peer.id])
+        XCTAssertTrue(harness.closed)
+    }
+
+    @MainActor
+    func testReconnectFailures() async {
+        let harness = Harness()
+        let controller = harness.controller(peer)
+        harness.preflightError = LocalCastError.connectionFailed("blocked")
+        await controller.reconnect()?.value
+        XCTAssertNotNil(controller.errorMessage)
+        XCTAssertTrue(harness.connects.isEmpty)
+        XCTAssertFalse(harness.closed)
+
+        harness.preflightError = nil
+        harness.connectError = LocalCastError.hostNotReady
+        await controller.reconnect()?.value
+        XCTAssertEqual(harness.connects.count, 1)
+        XCTAssertEqual(harness.detachedFailures, 1)
+        XCTAssertFalse(controller.isReconnecting)
+    }
+
+    @MainActor
+    func testClosingBeforeConnectCancelsReconnect() async {
+        let harness = Harness()
+        let controller = harness.controller(peer)
+        let task = controller.reconnect()
+        controller.close()
+        await task?.value
+        XCTAssertTrue(harness.connects.isEmpty)
+    }
+
+    func testReconnectUsesCurrentAddress() {
+        let moved = DiscoveredDevice(name: "Studio", hostname: "studio.local", ipAddress: "192.168.1.44",
+                                     services: [.localCast])
+        XCTAssertEqual(ViewerReconnectController.currentDevice(for: peer, in: [moved]).ipAddress, "192.168.1.44")
+        XCTAssertEqual(ViewerReconnectController.currentDevice(for: peer, in: []).ipAddress, "192.168.1.30")
+    }
 }

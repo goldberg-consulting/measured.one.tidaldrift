@@ -37,6 +37,18 @@ enum LocalCastDropCoordinates {
         let y = (point.y - videoRect.minY) / videoRect.height
         return ClipboardDropPoint(x: x, y: flipped ? y : 1 - y)
     }
+
+    /// Clamp an out-of-bounds point (e.g. an active remote drag pulled past a
+    /// window/video edge or across overlay chrome) onto the nearest video edge.
+    static func clampedNormalized(_ point: CGPoint, videoRect: CGRect, flipped: Bool) -> ClipboardDropPoint? {
+        guard videoRect.width > 0, videoRect.height > 0,
+              point.x.isFinite, point.y.isFinite else { return nil }
+        let clampedX = min(max(point.x, videoRect.minX), videoRect.maxX)
+        let clampedY = min(max(point.y, videoRect.minY), videoRect.maxY)
+        let x = (clampedX - videoRect.minX) / videoRect.width
+        let y = (clampedY - videoRect.minY) / videoRect.height
+        return ClipboardDropPoint(x: x, y: flipped ? y : 1 - y)
+    }
 }
 
 class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate {
@@ -48,7 +60,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     private var appControlPanel: AppControlPanelController?
     var deviceIdentity: String { device.identityKey }
     var canResumeViewing: Bool {
-        Self.canResumeViewing(
+        clientSession.reconnectableCause == nil && Self.canResumeViewing(
             didCleanup: didCleanup,
             connectionPhase: clientSession.connectionPhase,
             authError: clientSession.authError,
@@ -119,13 +131,15 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         let renderSurface: NSView = metalView ?? fallbackView
         
         var openPanel: (() -> Void)?
+        let reconnect = ViewerReconnectController(device: device)
         // Wrap in hosting view with overlay
         let contentView = LocalCastContentView(
             metalView: renderSurface,
             session: session,
             tuning: LocalCastService.shared.streamingTuning,
             overlayFrames: overlayFrameStore,
-            onOpenAppControl: { openPanel?() }
+            onOpenAppControl: { openPanel?() },
+            reconnect: reconnect
         )
         let hostingView = LocalCastDropView(rootView: contentView)
         hostingView.registerForDraggedTypes([.fileURL, .string, .rtf, .html, .png, .tiff])
@@ -134,6 +148,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         super.init(window: window)
 
         openPanel = { [weak self] in self?.showAppControlPanel() }
+        reconnect.environment = ViewerReconnectController.liveEnvironment(for: self)
 
         hostingView.acceptsDrop = { [weak self] sender in
             guard let self, self.capturesRemoteInput,
@@ -277,24 +292,25 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
                 }
                 return event
             }
-            let point = self.videoPoint(for: event.locationInWindow).map { CGPoint(x: $0.x, y: $0.y) }
-            let inside = point != nil
+            let rawVideoPoint = self.videoPoint(for: event.locationInWindow)
+            let inside = rawVideoPoint != nil
             if inside != self.pointerInsideVideo || (inside && self.remoteCursor != nil) {
                 self.pointerInsideVideo = inside
                 self.applyEffectiveCursor()
             }
             if event.type == .scrollWheel {
-                guard let point else { return event }
+                guard let rawVideoPoint else { return event }
                 let scrollInput = InputInjector.RemoteInput.scroll(
                     deltaX: event.scrollingDeltaX,
                     deltaY: event.scrollingDeltaY,
                     precise: event.hasPreciseScrollingDeltas,
-                    position: point,
+                    position: CGPoint(x: rawVideoPoint.x, y: rawVideoPoint.y),
                     phase: RemoteScrollPhase.encode(event.phase),
                     momentumPhase: RemoteScrollPhase.encode(event.momentumPhase)
                 )
                 self.sendCoalescedInput(scrollInput)
             } else {
+                let point = self.resolvePointerPoint(for: event, rawVideoPoint: rawVideoPoint)
                 guard let input = self.inputRouting.pointer(event: event, at: point) else { return event }
                 self.sendCoalescedInput(input)
             }
@@ -314,11 +330,15 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     }
 
     private func applyEffectiveCursor() {
-        guard let window, window.isKeyWindow, capturesRemoteInput, pointerInsideVideo else {
-            NSCursor.arrow.set()
-            return
+        let target: NSCursor
+        if let window, window.isKeyWindow, capturesRemoteInput, pointerInsideVideo {
+            target = remoteCursor ?? .arrow
+        } else {
+            target = .arrow
         }
-        (remoteCursor ?? .arrow).set()
+        if NSCursor.current !== target {
+            target.set()
+        }
     }
 
     /// Keyboard: prefer a CGEventTap so system shortcuts (Cmd+Space, Cmd+Tab,
@@ -329,6 +349,11 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         keyboardTap.shouldCapture = { [weak self] in
             guard let self, let window = self.window else { return false }
             return window.isKeyWindow && self.capturesRemoteInput
+        }
+        keyboardTap.shouldKeepSpacesShortcutsLocal = { [weak self] in
+            guard let self, let window = self.window else { return false }
+            let mode = LocalCastConfiguration.spacesShortcutMode()
+            return mode.keepsSpacesShortcutsLocal(isFullScreen: window.styleMask.contains(.fullScreen))
         }
         keyboardTap.onToggleCapture = { [weak self] in
             DispatchQueue.main.async {
@@ -545,6 +570,32 @@ extension LocalCastViewerWindowController: NSWindowDelegate {
         return LocalCastDropCoordinates.normalized(
             renderer.viewPoint(fromWindowPoint: windowPoint),
             videoRect: renderer.videoRect, flipped: renderer.isViewFlipped)
+    }
+
+    /// Map an active remote drag onto `[0, 1] x [0, 1]` even when the pointer
+    /// crosses past a window/video edge or across local overlay chrome.
+    static func clampedVideoPoint(
+        for windowPoint: CGPoint,
+        renderer: MetalRenderer
+    ) -> ClipboardDropPoint? {
+        LocalCastDropCoordinates.clampedNormalized(
+            renderer.viewPoint(fromWindowPoint: windowPoint),
+            videoRect: renderer.videoRect,
+            flipped: renderer.isViewFlipped
+        )
+    }
+
+    func resolvePointerPoint(for event: NSEvent, rawVideoPoint: ClipboardDropPoint?) -> CGPoint? {
+        let resolved: ClipboardDropPoint?
+        if let rawVideoPoint {
+            resolved = rawVideoPoint
+        } else if inputRouting.continuesRemoteDrag(for: event),
+                  let renderer = clientSession.renderer {
+            resolved = Self.clampedVideoPoint(for: event.locationInWindow, renderer: renderer)
+        } else {
+            resolved = nil
+        }
+        return resolved.map { CGPoint(x: $0.x, y: $0.y) }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -867,6 +918,7 @@ struct LocalCastContentView: View {
     @ObservedObject var tuning: StreamingTuning
     @ObservedObject var overlayFrames: ViewerOverlayFrames
     var onOpenAppControl: () -> Void = {}
+    var reconnect: ViewerReconnectController?
     @State private var showControlsPanel = false
     @State private var isHoveringHandle = false
     @State private var openingScreenSharing = false
@@ -884,6 +936,10 @@ struct LocalCastContentView: View {
                     .padding()
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .frame(maxWidth: 380)
+            } else if let reconnect, let cause = session.reconnectableCause, cause != .noResponse {
+                ViewerReconnectOverlay(reason: cause.message(hostName: session.device.displayName),
+                                       controller: reconnect, shortcutsEnabled: !showControlsPanel)
+                    .reportOverlayFrame(to: overlayFrames)
             } else if !session.isConnected {
                 connectionStatusOverlay
                     .reportOverlayFrame(to: overlayFrames)
@@ -1100,6 +1156,8 @@ struct LocalCastControlsPanel: View {
     @Binding var isPresented: Bool
     var onPopOutAppControl: (() -> Void)?
     @State private var expandedAppID: Int32?
+    @AppStorage(LocalCastConfiguration.PreferenceKey.spacesShortcutMode)
+    private var spacesShortcutMode = LocalCastConfiguration.defaultSpacesShortcutMode
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1178,13 +1236,32 @@ struct LocalCastControlsPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("⌘⇧I toggles remote control", systemImage: "keyboard")
                     Label("⌘Tab and ⌘⌥Esc always stay on this Mac", systemImage: "command")
+                    Label(spacesShortcutSummary, systemImage: "rectangle.3.group")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                Picker("Spaces shortcuts", selection: $spacesShortcutMode) {
+                    ForEach(LocalCastConfiguration.SpacesShortcutMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .controlSize(.small)
+                .help("Controls whether ⌃← ⌃→ ⌃↑ switches Spaces on this Mac or on the remote Mac.")
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
+        }
+    }
+
+    private var spacesShortcutSummary: String {
+        switch spacesShortcutMode {
+        case .localAlways:
+            return "⌃← ⌃→ ⌃↑ switch Spaces on this Mac · ⌃⇧← ⌃⇧→ ⌃⇧↑ on remote Mac"
+        case .localInFullScreen:
+            return "Full Screen: ⌃← ⌃→ ⌃↑ on this Mac · ⌃⇧← ⌃⇧→ ⌃⇧↑ on remote Mac"
+        case .remoteAlways:
+            return "⌃← ⌃→ ⌃↑ switch Spaces on the remote Mac"
         }
     }
 
@@ -1447,10 +1524,15 @@ extension LocalCastContentView {
                 }
             }
             
-            Text(session.pictureIssue ?? session.authError ?? session.connectionPhase.rawValue)
+            Text(session.reconnectableCause?.message(hostName: session.device.displayName)
+                 ?? session.pictureIssue ?? session.authError ?? session.connectionPhase.rawValue)
                 .font(.system(.body, design: .rounded))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.primary)
+
+            if let reconnect, session.reconnectableCause != nil {
+                ViewerReconnectActions(controller: reconnect, shortcutsEnabled: !showControlsPanel)
+            }
             
             if session.canRetryPicture || session.connectionPhase == .videoTimeout {
                 Button("Retry Video") { session.retryPicture() }
@@ -1490,6 +1572,9 @@ extension LocalCastContentView {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                    Button("Open Network Check") { NetworkCheckWindow.shared.show() }
+                        .buttonStyle(.link)
+                        .font(.caption)
                 }
                 .padding(.top, 4)
             }

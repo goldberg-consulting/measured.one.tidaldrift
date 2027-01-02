@@ -184,4 +184,64 @@ final class MenuBarDeviceListTests: XCTestCase {
         XCTAssertLessThan(expandedFrame.minY, compactFrame.minY)
         XCTAssertGreaterThanOrEqual(expandedFrame.minY, 8)
     }
+
+    func test_keyboardNavigation_syncsAndWrapsUpAndDown() {
+        let ids = [UUID(), UUID(), UUID()]
+        var nav = MenuBarKeyboardNavigation()
+
+        nav.sync(visibleDeviceIDs: ids)
+        XCTAssertEqual(nav.selectedDeviceID, ids[0])
+
+        XCTAssertEqual(nav.move(.down, visibleDeviceIDs: ids), ids[1])
+        XCTAssertEqual(nav.move(.down, visibleDeviceIDs: ids), ids[2])
+        XCTAssertEqual(nav.move(.down, visibleDeviceIDs: ids), ids[0])
+        XCTAssertEqual(nav.move(.up, visibleDeviceIDs: ids), ids[2])
+
+        // Filtering preserves selection if still visible; otherwise resets to first visible.
+        nav.sync(visibleDeviceIDs: [ids[1], ids[2]])
+        XCTAssertEqual(nav.selectedDeviceID, ids[2])
+
+        nav.sync(visibleDeviceIDs: [ids[0], ids[1]])
+        XCTAssertEqual(nav.selectedDeviceID, ids[0])
+
+        nav.sync(visibleDeviceIDs: [])
+        XCTAssertNil(nav.selectedDeviceID)
+        XCTAssertNil(nav.move(.down, visibleDeviceIDs: []))
+    }
+
+    @MainActor
+    func test_keyboardController_openMoveReturnAndEscape() {
+        let ids = [UUID(), UUID(), UUID()]
+        let controller = MenuBarKeyboardController()
+        var connected: [UUID] = []
+        var canceledRenameCount = 0
+        controller.onConnectSelected = { connected.append($0) }
+        controller.onCancelLocalNameEdit = { canceledRenameCount += 1 }
+
+        controller.updateVisibleDeviceIDs(ids)
+        let initialToken = controller.openToken
+        controller.markPanelOpened()
+        XCTAssertEqual(controller.openToken, initialToken + 1)
+        XCTAssertEqual(controller.selectedDeviceID, ids[0])
+
+        // Down arrow moves selection to second item.
+        XCTAssertEqual(controller.handleKeyDown(keyCode: 125, modifierFlags: []), .handled)
+        XCTAssertEqual(controller.selectedDeviceID, ids[1])
+
+        // Return connects to the selected item.
+        XCTAssertEqual(controller.handleKeyDown(keyCode: 36, modifierFlags: []), .handled)
+        XCTAssertEqual(connected, [ids[1]])
+
+        // Command-modified arrow passes through to the text field.
+        XCTAssertEqual(controller.handleKeyDown(keyCode: 125, modifierFlags: [.command]), .passthrough)
+        XCTAssertEqual(controller.selectedDeviceID, ids[1])
+
+        // Escape closes panel normally, or cancels rename when editing name.
+        XCTAssertEqual(controller.handleKeyDown(keyCode: 53, modifierFlags: []), .closePanel)
+        controller.isEditingLocalName = true
+        XCTAssertEqual(controller.handleKeyDown(keyCode: 36, modifierFlags: []), .passthrough)
+        XCTAssertEqual(controller.handleKeyDown(keyCode: 53, modifierFlags: []), .handled)
+        XCTAssertFalse(controller.isEditingLocalName)
+        XCTAssertEqual(canceledRenameCount, 1)
+    }
 }

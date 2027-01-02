@@ -16,6 +16,22 @@ import OSLog
 /// input). If the tap can't be created, the caller should fall back to an
 /// `NSEvent` monitor, which still handles ordinary keys.
 final class RemoteKeyboardTap {
+    enum SpacesShortcutAction: Equatable {
+        case passThroughLocal
+        case forwardRemoteSpaceSwitch(modifiers: UInt64)
+        case none
+    }
+
+    private enum TapDecision {
+        case passThrough
+        case swallow
+        case unhandled
+    }
+
+    /// Virtual key codes for Left, Right, and Up arrows used by macOS Spaces
+    /// (`Control + Left/Right`) and Mission Control (`Control + Up`).
+    static let spaceSwitchKeyCodes: Set<UInt16> = [123, 124, 126]
+
     /// Forward a key event to the host. `down` is true for key-down.
     var onKey: ((_ keyCode: UInt16, _ modifiers: UInt64, _ down: Bool) -> Void)?
 
@@ -26,6 +42,11 @@ final class RemoteKeyboardTap {
     /// Whether events should be captured and forwarded right now.
     var shouldCapture: (() -> Bool)?
 
+    /// Whether `Control + Left/Right/Up` should pass through locally and
+    /// `Control + Shift + Left/Right/Up` should forward clean
+    /// `Control + Left/Right/Up` to the remote host. Defaults to true when unset.
+    var shouldKeepSpacesShortcutsLocal: (() -> Bool)?
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private let logger = Logger(subsystem: "com.tidaldrift", category: "RemoteKeyboardTap")
@@ -35,6 +56,15 @@ final class RemoteKeyboardTap {
     /// Cmd+Tabbing away), in which case the release arrives while we are passing
     /// events through and would never reach the host.
     private var heldModifierKeyCodes: Set<UInt16> = []
+
+    /// Arrow keys whose key-down passed through locally for Space switching, so
+    /// their matching key-up also passes through even if Control is released first.
+    private var localPassThroughSpaceKeys: Set<UInt16> = []
+
+    /// Arrow keys whose key-down was remapped from `Control + Shift + Arrow` to
+    /// remote `Control + Arrow`, so their matching key-up finishes on the host
+    /// even if Shift is released first.
+    private var remappedRemoteSpaceKeys: Set<UInt16> = []
 
     /// Only the device-independent modifier bits. These line up with
     /// `NSEvent.ModifierFlags` and the host's `CGEventFlags(rawValue:)`, so the
@@ -47,6 +77,33 @@ final class RemoteKeyboardTap {
         CGEventFlags.maskCommand.rawValue |
         CGEventFlags.maskSecondaryFn.rawValue
     )
+
+    /// User chord modifiers tested for Spaces shortcuts. Arrow keys automatically
+    /// carry `.maskNumericPad` and `.maskSecondaryFn` on macOS, so those bits
+    /// must not interfere with matching bare Control or Control + Shift.
+    private static let chordModifierMask: CGEventFlags = [
+        .maskCommand, .maskShift, .maskAlternate, .maskControl
+    ]
+
+    static func classifySpacesShortcut(
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        keepLocal: Bool
+    ) -> SpacesShortcutAction {
+        guard keepLocal, spaceSwitchKeyCodes.contains(keyCode) else { return .none }
+        let chordMods = flags.intersection(chordModifierMask)
+        if chordMods == .maskControl {
+            return .passThroughLocal
+        }
+        if chordMods == [.maskControl, .maskShift] {
+            return .forwardRemoteSpaceSwitch(modifiers: stripShift(from: flags))
+        }
+        return .none
+    }
+
+    private static func stripShift(from flags: CGEventFlags) -> UInt64 {
+        (UInt64(flags.rawValue) & modifierMask) & ~UInt64(CGEventFlags.maskShift.rawValue)
+    }
 
     /// Install the tap. Returns false if creation failed (e.g. permission), so
     /// the caller can fall back to an NSEvent monitor.
@@ -93,11 +150,15 @@ final class RemoteKeyboardTap {
     /// releases anything reported as held, since no release could follow.
     func setEnabled(_ enabled: Bool) {
         guard let tap = eventTap else { return }
-        if !enabled { releaseHeldModifiers() }
+        if !enabled {
+            clearSpaceShortcutTracking()
+            releaseHeldModifiers()
+        }
         CGEvent.tapEnable(tap: tap, enable: enabled)
     }
 
     func stop() {
+        clearSpaceShortcutTracking()
         releaseHeldModifiers()
         if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source = runLoopSource {
@@ -117,6 +178,20 @@ final class RemoteKeyboardTap {
         }
     }
 
+    private func releaseHeldModifiers(matching flag: CGEventFlags, remainingModifiers: UInt64) {
+        let matching = heldModifierKeyCodes.filter { ModifierKey.flagsByKeyCode[$0] == flag }
+        guard !matching.isEmpty else { return }
+        for keyCode in matching.sorted() {
+            heldModifierKeyCodes.remove(keyCode)
+            onKey?(keyCode, remainingModifiers, false)
+        }
+    }
+
+    private func clearSpaceShortcutTracking() {
+        localPassThroughSpaceKeys.removeAll()
+        remappedRemoteSpaceKeys.removeAll()
+    }
+
     deinit { stop() }
 
     func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -130,17 +205,46 @@ final class RemoteKeyboardTap {
         guard shouldCapture?() == true else {
             // Capture just disengaged. Anything still held would never see its
             // release forwarded, so hand the host a clean slate on the way out.
+            clearSpaceShortcutTracking()
             releaseHeldModifiers()
             return Unmanaged.passUnretained(event)
         }
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
+
+        switch handleLocalOrSpacesShortcut(type: type, keyCode: keyCode, flags: flags) {
+        case .passThrough:
+            return Unmanaged.passUnretained(event)
+        case .swallow:
+            return nil
+        case .unhandled:
+            break
+        }
+
+        let modifiers = UInt64(flags.rawValue) & Self.modifierMask
+        switch type {
+        case .keyDown:
+            onKey?(keyCode, modifiers, true)
+            return nil
+        case .keyUp:
+            onKey?(keyCode, modifiers, false)
+            return nil
+        case .flagsChanged:
+            return handleModifierChange(keyCode: keyCode, flags: flags, modifiers: modifiers)
+                ? nil
+                : Unmanaged.passUnretained(event)
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private func handleLocalOrSpacesShortcut(type: CGEventType, keyCode: UInt16, flags: CGEventFlags) -> TapDecision {
         // Keep local app switching and Force Quit available even during capture.
         if flags.contains(.maskCommand),
            keyCode == 48 || (keyCode == 53 && flags.contains(.maskAlternate)) {
             releaseHeldModifiers()
-            return Unmanaged.passUnretained(event)
+            return .passThrough
         }
 
         // Release hotkey: Cmd+Shift+I toggles capture so the user can always get
@@ -149,34 +253,60 @@ final class RemoteKeyboardTap {
            flags.contains(.maskCommand), flags.contains(.maskShift),
            keyCode == 34 {
             onToggleCapture?()
-            return nil
+            return .swallow
         }
 
-        let modifiers = UInt64(flags.rawValue) & Self.modifierMask
+        return handleSpacesShortcut(type: type, keyCode: keyCode, flags: flags)
+    }
 
-        switch type {
-        case .keyDown:
-            onKey?(keyCode, modifiers, true)
-        case .keyUp:
-            onKey?(keyCode, modifiers, false)
-        case .flagsChanged:
-            // Modifier press or release: the event type is the same for both, so
-            // the direction comes from whether this key's own bit survives in
-            // the new flag set. Forwarding every one as a key-down left the
-            // modifier latched on the host, which swallowed all later typing as
-            // shortcuts.
-            guard let isDown = ModifierKey.isPress(keyCode: keyCode, flags: flags) else {
-                return Unmanaged.passUnretained(event)
+    private func handleModifierChange(keyCode: UInt16, flags: CGEventFlags, modifiers: UInt64) -> Bool {
+        // Modifier press or release: the event type is the same for both, so
+        // the direction comes from whether this key's own bit survives in
+        // the new flag set. Forwarding every one as a key-down left the
+        // modifier latched on the host, which swallowed all later typing as
+        // shortcuts.
+        guard let isDown = ModifierKey.isPress(keyCode: keyCode, flags: flags) else {
+            return false
+        }
+        if isDown {
+            heldModifierKeyCodes.insert(keyCode)
+        } else {
+            heldModifierKeyCodes.remove(keyCode)
+        }
+        onKey?(keyCode, modifiers, isDown)
+        return true
+    }
+
+    private func handleSpacesShortcut(type: CGEventType, keyCode: UInt16, flags: CGEventFlags) -> TapDecision {
+        guard type == .keyDown || type == .keyUp else { return .unhandled }
+
+        if type == .keyUp {
+            if remappedRemoteSpaceKeys.remove(keyCode) != nil {
+                onKey?(keyCode, Self.stripShift(from: flags), false)
+                return .swallow
             }
-            if isDown {
-                heldModifierKeyCodes.insert(keyCode)
+            if localPassThroughSpaceKeys.remove(keyCode) != nil {
+                return .passThrough
+            }
+        }
+
+        let keepLocal = shouldKeepSpacesShortcutsLocal?() ?? true
+        switch Self.classifySpacesShortcut(keyCode: keyCode, flags: flags, keepLocal: keepLocal) {
+        case .none:
+            return .unhandled
+        case .passThroughLocal:
+            releaseHeldModifiers()
+            if type == .keyDown { localPassThroughSpaceKeys.insert(keyCode) }
+            return .passThrough
+        case .forwardRemoteSpaceSwitch(let modifiers):
+            if type == .keyDown {
+                releaseHeldModifiers(matching: .maskShift, remainingModifiers: modifiers)
+                remappedRemoteSpaceKeys.insert(keyCode)
+                onKey?(keyCode, modifiers, true)
             } else {
-                heldModifierKeyCodes.remove(keyCode)
+                onKey?(keyCode, modifiers, false)
             }
-            onKey?(keyCode, modifiers, isDown)
-        default:
-            return Unmanaged.passUnretained(event)
+            return .swallow
         }
-        return nil
     }
 }

@@ -1,13 +1,13 @@
 # TidalDrift Mobile
 
-Native viewer for an encrypted TidalDrift Metal Streaming host. Requires iOS or iPadOS 17 or later. The adaptive grid and Metal surface resize with the window, including when folding, rotating or using iPad multitasking.
+Native viewer for encrypted TidalDrift LocalCast streams and Screen Sharing (VNC). Requires iOS or iPadOS 17 or later. The adaptive grid and video surface resize with the window, including when folding, rotating or using iPad multitasking.
 
 ## Share an iPhone or iPad screen with a Mac
 
-Install builds containing this feature on both devices. Allow Local Network access and connect to the same IPv4 subnet.
+Install builds containing this feature on both devices. Allow Local Network access and connect to the same IPv4 subnet. Screen sharing from iPhone or iPad requires a direct local network connection (VPN routes are rejected).
 
-1. On the Mac, trust your local network in TidalDrift’s Metal Streaming settings. Click the wave menu and choose **Receive iPhone or iPad Screen…**. Keep the receiver window open. The Mac can receive without enabling Metal Streaming Host or granting Screen Recording or Accessibility.
-2. On the phone or tablet, tap **Share My Screen**. Enter the Mac’s displayed IPv4 address and 12-character one-time code within three minutes. Tap **Continue**.
+1. On the Mac, trust your local network in TidalDrift’s LocalCast settings. Click the wave menu and choose **Receive iPhone or iPad Screen…**. Keep the receiver window open. The Mac can receive without enabling LocalCast Host or granting Screen Recording or Accessibility.
+2. On the phone or tablet, tap **Share My Screen**. Pick a discovered Mac on your local network or enter its displayed IPv4 address manually, enter the 12-character one-time code within three minutes, and tap **Continue**.
 3. On iOS or iPadOS 27 or later, approve the system sharing picker. On versions 17 through 26, tap the broadcast button within two minutes, then **Start Broadcast**. The system recording indicator stays visible when switching apps. Notifications may appear on the Mac.
 4. Stop from the system sharing or recording controls, or close the Mac receiver window. Generate a fresh code for each new session. If pairing fails, check the address, local network permissions and inbound TCP 5907 on the Mac.
 
@@ -17,11 +17,17 @@ Run `./test-mirror.sh` on macOS to test the sender and receiver over loopback wi
 
 ## TestFlight, Bonjour and WiFiman VPN
 
-Accept the private TestFlight invitation and install TidalDrift on your iPhone or iPad. Allow Local Network access. Search by computer name, IPv4 address, or advertised service. Multiple services at one address appear in one row. TidalDrift lists Metal, TidalDrift, TidalDrop, Screen Sharing, SMB, AFP and SSH advertisements. Discovery does not enable those protocols on the phone.
+Accept the private TestFlight invitation and install TidalDrift on your iPhone or iPad. Allow Local Network access. Pull down to refresh. With more than five computers, search by name, IPv4 address, or advertised service. Multiple services at one address appear on one card. TidalDrift lists LocalCast, TidalDrift, TidalDrop, Screen Sharing, SMB, AFP and SSH advertisements. Discovery does not enable those protocols on the phone.
+
+Tap a card to connect using the last successful mode and saved login. For Screen Sharing, if a Mac that previously identified itself isn’t advertising that identity, TidalDrift opens the login sheet so you can check the address first. Long-press for **Connection options**, **Rename**, or **Pin**. Pinned computers stay alongside the five most recent unpinned computers. In Connection options, use **Advanced** for a different Screen Sharing port. **Remember in Keychain** starts off and keeps your last choice. To remove an existing login, choose **Forget saved login**.
+
+If the same peer appears at another address, check the new address on the Mac before choosing **Move and Connect**. Discovery cannot verify the Mac’s identity. If another peer appears at a saved address, verify the address and enter a fresh login. Signing in without **Remember in Keychain** does not transfer the old login to the new peer.
+
+To send the Mac download page to another device, choose **Share Mac App Link** in Help & About or the setup card.
 
 When connected over **WiFiman VPN** (or another L3 VPN tunnel on `utun*`/`ipsec*`), Bonjour mDNS discovery is not forwarded across the VPN. TidalDrift shows a VPN status banner, surfaces recent Macs that are reachable over the tunnel, and lets you connect by entering your Mac’s private home LAN IPv4 address (public internet IPs are still blocked). On the host Mac, add your UniFi/WiFiman VPN client pool CIDR (for example, `192.168.2.0/24`) to your Trusted Network in **Settings → Security** so the Mac accepts routed UDP 5904 traffic from the VPN subnet.
 
-For a computer marked **Metal not advertised**, open the wave menu on the host Mac. Choose **Set Host Password**, trust the local network and enable **Metal Streaming Host**. If the host is already running, **Change Host Password** restarts hosting and disconnects current viewers. Use **Try Metal Anyway** if the host is running but its Metal advertisement is missing.
+For a computer marked **LocalCast & Screen Sharing not advertised**, open the wave menu on the host Mac. Choose **Set Host Password**, trust the local network and enable **LocalCast Host**. If the host is already running, **Change Host Password** restarts hosting and disconnects current viewers. Use **Try LocalCast Anyway** if the host is running but its LocalCast advertisement is missing.
 
 ## Control a Mac with gestures
 
@@ -46,7 +52,7 @@ The Mac must allow remote control through Accessibility. The keyboard closes whe
 
 1. Connect a registered device to the Mac, pair it and enable Developer Mode under Settings → Privacy & Security.
 2. Open Xcode → Open Developer Tool → Device Hub. Select the device and add `dist/TidalDrift-Mobile.ipa` in Apps. For a new device, open `TidalDriftMobile.xcodeproj`, select your development team and the connected device, and run the app with ⌘R.
-3. On the Mac, trust the local network in TidalDrift, set a Metal Streaming password and enable hosting. Grant Screen Recording access. Updated hosts honor the viewer's request for full video automatically. On older hosts, turn off region-aware tile updates. Grant Accessibility only if you want remote clicks.
+3. On the Mac, trust the local network in TidalDrift, set a LocalCast password and enable hosting. Grant Screen Recording access. Updated hosts honor the viewer's request for full video automatically. On older hosts, turn off region-aware tile updates. Grant Accessibility only if you want remote clicks.
 4. Join the same IPv4 subnet over Wi-Fi or Ethernet. Allow Local Network access, choose the Mac or enter its local address, verify the address and enter the password. The viewer uses UDP 5904. Saved credentials are tied to the IP address and stored in this device’s Keychain.
 5. Tap for a click. Hold or tap with two fingers for a right-click. Backgrounding ends the session. If no picture appears, check Mac permissions and try H.264.
 

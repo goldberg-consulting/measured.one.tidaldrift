@@ -18,6 +18,33 @@ This is expected. Click the menu-bar icon for **Nearby Devices**, hosting contro
 
 Bonjour discovery usually stays on the local network segment. **Settings → Network → Rescan Nearby Devices** also probes the local IPv4 /24 subnet, which does not cover every address on larger networks. See [Discovery and networking](BONJOUR_DISCOVERY.md) for service details and diagnostics.
 
+## LocalCast hosting is blocked or paused
+
+The status under **LocalCast Host** in the menu bar explains what is wrong. For details, choose **Network Check…** from that status, from the **⋯** menu beside LocalCast Host, or from **Settings → Diagnostics → Permissions**.
+
+| Status | What to do |
+| --- | --- |
+| **No Wi-Fi or Ethernet connection** | Connect this Mac to your local network. |
+| **Can’t find this network’s router** | Wait a moment and click **Retry**. If a VPN is connected, check whether it allows local network access. |
+| **VPN is routing your local network** | Turn on the local network access option in your VPN app, or ask whoever manages the VPN. TidalDrift can detect this but cannot override it. |
+| **Paused, waiting for …** | Hosting resumes when that trusted network returns. Click **Cancel** to leave hosting off. |
+| **LocalCast Host ran into a problem** | Follow the message shown, then turn hosting on again. |
+| **Hosting, but not visible to nearby devices** | Bonjour registration failed. Connect by IP address, or turn hosting off and on. |
+
+Network Check shows the active interface, the gateway, whether your local subnet is routed through a VPN, Bonjour registration, Local Network permission, and the most recent LocalCast UDP send error. macOS has no direct way to read Local Network permission, so TidalDrift briefly browses for Bonjour services while the window is open and reports the result. It does not advertise anything for this check.
+
+**Copy Diagnostics** copies these results as text. The text includes local IP addresses. It leaves out passwords, keys, network names, and MAC addresses.
+
+When a connection fails, the alert offers a related action such as **Open Network Check**, **Open Settings**, or **Open Device Details**.
+
+To connect from another device by IP address, click the address under this Mac’s name in the menu bar to copy it. The address refreshes each time the menu opens and is the one LocalCast uses on a trusted network.
+
+## The viewer says “Disconnected”
+
+After a connection drops, the viewer tries to recover for about 30 seconds. If that fails, or if a host never answers a new connection within a minute, the viewer explains why and offers **Reconnect** and **Close**.
+
+**Reconnect** starts a new session the same way the menu bar does. It checks that you are on a trusted network and asks for the host password if it isn’t saved in Keychain. If the trusted network is still unavailable, the window stays open and shows the reason.
+
 ## “Metal Stream Unavailable”
 
 On the target Mac:
@@ -111,6 +138,7 @@ Open an [issue](https://github.com/goldberg-consulting/measured.one.tidaldrift/i
 - The action you used: Start Cast, Screen Share, File Share, SSH, TidalDrop, or clipboard sync.
 - Steps to reproduce, expected result, actual result, and the exact error.
 - Whether the connection uses Wi-Fi, Ethernet, a VPN, or separate network segments.
+- The output of **Network Check → Copy Diagnostics**.
 - Relevant results from **Settings → Tests**, and whether you were hosting during those tests.
 
 For logs, use Console on macOS and filter by the TidalDrift process or subsystem `com.tidaldrift`. Review excerpts before posting: logs can include device names, addresses, usernames, and file paths.
