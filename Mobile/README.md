@@ -29,9 +29,22 @@ When connected over **WiFiman VPN** (or another L3 VPN tunnel on `utun*`/`ipsec*
 
 For a computer marked **LocalCast & Screen Sharing not advertised**, open the wave menu on the host Mac. Choose **Set Host Password**, trust the local network and enable **LocalCast Host**. If the host is already running, **Change Host Password** restarts hosting and disconnects current viewers. Use **Try LocalCast Anyway** if the host is running but its LocalCast advertisement is missing.
 
+## Control a Mac with gestures
+
+A gesture guide appears the first time you control a Mac. Reopen it from the connection stats in the viewer toolbar.
+
+- Tap to click. Tap with two fingers to right-click.
+- In Touch mode, holding also right-clicks and dragging moves items. A two-finger drag scrolls at Fit and pans when zoomed in. Drag with three fingers to scroll while zoomed in.
+- In Trackpad mode, drag to move the cursor and hold, then drag, to move items. A two-finger drag scrolls and a three-finger drag pans.
+- Pinch to zoom, or double-tap with two fingers to switch between Fit and 2x.
+
 ## Type on a Mac
 
-Tap a remote field, then tap the keyboard icon or tap the picture with two fingers. Tap other fields without closing the keyboard. The desktop resizes above the docked keyboard. Swipe the shortcut strip sideways for more keys. Command, Control, Option and Shift apply to one key at a time. For example, tap ⌘ then A to select all. Return and Esc go to the Mac. Done or a second two-finger tap hides the keyboard without disconnecting.
+Tap a remote field, then tap the keyboard icon. Tap other fields without closing the keyboard. The desktop resizes above the docked keyboard. Swipe the shortcut strip sideways for more keys, including ⌘C, ⌘V, ⌘Tab and ⌘Space. Hold an arrow key to repeat it. Command, Control, Option and Shift apply to the next key. For example, tap ⌘ then A to select all. Double-tap a modifier to lock it and tap it again to unlock. Return and Esc go to the Mac. Done hides the keyboard without disconnecting.
+
+The Paste button beside Done types text copied on your iPhone or iPad, up to 1,000 bytes. TidalDrift reads the clipboard only when you tap that button and sends nothing if any character is unsupported. Tap Stop or type any key to cancel. ⌘V pastes from the Mac’s own clipboard.
+
+A hardware keyboard types on the Mac without opening the on-screen keyboard, including arrows, Esc, function keys and ⌘ shortcuts. iOS and iPadOS keep some system shortcuts, such as ⌘Tab, ⌘Space, ⌘H and ⌘Q, for themselves. Use the on-screen ⌘Tab and ⌘Space shortcuts for the first two. A mouse or trackpad moves the cursor, drags, right-clicks with a secondary click and scrolls.
 
 The Mac must allow remote control through Accessibility. The keyboard closes when the app leaves the foreground or control is revoked. Typing uses US English Mac key positions. Emoji, composed input and other keyboard layouts are not supported.
 
@@ -41,7 +54,7 @@ The Mac must allow remote control through Accessibility. The keyboard closes whe
 2. Open Xcode → Open Developer Tool → Device Hub. Select the device and add `dist/TidalDrift-Mobile.ipa` in Apps. For a new device, open `TidalDriftMobile.xcodeproj`, select your development team and the connected device, and run the app with ⌘R.
 3. On the Mac, trust the local network in TidalDrift, set a LocalCast password and enable hosting. Grant Screen Recording access. Updated hosts honor the viewer's request for full video automatically. On older hosts, turn off region-aware tile updates. Grant Accessibility only if you want remote clicks.
 4. Join the same IPv4 subnet over Wi-Fi or Ethernet. Allow Local Network access, choose the Mac or enter its local address, verify the address and enter the password. The viewer uses UDP 5904. Saved credentials are tied to the IP address and stored in this device’s Keychain.
-5. Tap for a click or hold for a secondary click. Backgrounding ends the session. If no picture appears, check Mac permissions and try H.264.
+5. Tap for a click. Hold or tap with two fingers for a right-click. Backgrounding ends the session. If no picture appears, check Mac permissions and try H.264.
 
 The Mac viewer supports full frames, clicks and keyboard input. Tile composition, audio, file transfer and clipboard sync are outside this build. Subnet checks restrict routing. They do not authenticate a physical network. Keep Mac network trust and password protection enabled.
 

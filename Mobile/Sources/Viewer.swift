@@ -106,7 +106,7 @@ struct Viewer: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if typing && canType {
+                if typing && canType && !viewport.showsGestureGuide {
                     RemoteKeyboard(
                         stream: stream,
                         onKeyboardVisibilityChanged: { visible in
@@ -137,6 +137,15 @@ struct Viewer: View {
                 },
                 onActivity: { scheduleHUDAutoHide() }
             )
+
+            HardwareKeyboardCapture(stream: stream, enabled: canType && !typing && !viewport.showsGestureGuide)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            GestureGuideOverlay(stream: stream, viewport: viewport)
+                .onChange(of: viewport.showsGestureGuide) { _, shown in
+                    if shown { typing = false }
+                }
         }
         .background(.black)
         .preferredColorScheme(.dark)

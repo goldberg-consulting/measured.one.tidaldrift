@@ -146,3 +146,87 @@ enum RFBKeyMap {
         return out.isEmpty ? nil : out
     }
 }
+
+extension RFBKeyMap {
+    /// Pasted text may hold printable Unicode, tabs, and line breaks. Other control
+    /// characters, invisible direction overrides, and unassigned code points are refused.
+    static func acceptsPaste(_ chunk: String) -> Bool {
+        for scalar in chunk.unicodeScalars {
+            switch scalar.value {
+            case 0x09, 0x0A, 0x0D: continue
+            case 0x202A...0x202E, 0x2066...0x2069: return false
+            default: break
+            }
+            switch scalar.properties.generalCategory {
+            case .control, .privateUse, .surrogate, .unassigned, .lineSeparator, .paragraphSeparator:
+                return false
+            default: break
+            }
+        }
+        return events(forText: chunk) != nil
+    }
+}
+
+/// One modifier lifecycle for Screen Sharing. Physical modifier keys stay down
+/// between events. Every other key-down is sent with exactly its own flags, so a
+/// modifier that belongs to one key never reaches another.
+struct RFBKeyboardState {
+    private static let order: [UInt64] = [MacKey.command, MacKey.option, MacKey.control, MacKey.shift]
+    private var physical: UInt64 = 0
+    private var held: [UInt16: UInt32] = [:]
+    private var sent: UInt64 = 0
+
+    private mutating func sync(to target: UInt64) -> [RFBKeyMap.Event] {
+        var events: [RFBKeyMap.Event] = []
+        for flag in Self.order.reversed() where sent & flag != 0 && target & flag == 0 {
+            events += RFBKeyMap.modifierKeysyms(for: flag).map { .init(down: false, keysym: $0) }
+        }
+        for flag in Self.order where sent & flag == 0 && target & flag != 0 {
+            events += RFBKeyMap.modifierKeysyms(for: flag).map { .init(down: true, keysym: $0) }
+        }
+        sent = target
+        return events
+    }
+
+    mutating func events(for key: MacKey, down: Bool) -> [RFBKeyMap.Event] {
+        if let flag = HardwareKeyMap.modifierFlag(forCode: key.code) {
+            if down { physical |= flag } else { physical &= ~flag }
+            return sync(to: physical)
+        }
+
+        guard down else {
+            guard let keysym = held.removeValue(forKey: key.code) else {
+                return RFBKeyMap.keysym(for: key).map { [.init(down: false, keysym: $0)] } ?? []
+            }
+            return [.init(down: false, keysym: keysym)] + sync(to: physical)
+        }
+
+        guard let keysym = RFBKeyMap.keysym(for: key) else { return [] }
+        var events: [RFBKeyMap.Event] = []
+        if let previous = held[key.code], previous != keysym {
+            events.append(.init(down: false, keysym: previous))
+        }
+        held[key.code] = keysym
+        events += sync(to: key.flags)
+        events.append(.init(down: true, keysym: keysym))
+        return events
+    }
+
+    mutating func transient(_ keys: [MacKey]) -> [RFBKeyMap.Event] {
+        transient(keys.flatMap { RFBKeyMap.events(for: $0) })
+    }
+
+    /// Sends a self-contained sequence with only its own modifiers, then restores
+    /// the physical ones. Typed text therefore never inherits a held modifier.
+    mutating func transient(_ events: [RFBKeyMap.Event]) -> [RFBKeyMap.Event] {
+        guard !events.isEmpty else { return [] }
+        return sync(to: 0) + events + sync(to: physical)
+    }
+
+    mutating func releaseAll() -> [RFBKeyMap.Event] {
+        let events = held.sorted { $0.key < $1.key }.map { RFBKeyMap.Event(down: false, keysym: $0.value) }
+        held.removeAll()
+        physical = 0
+        return events + sync(to: 0)
+    }
+}
