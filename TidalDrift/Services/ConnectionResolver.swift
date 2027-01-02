@@ -169,19 +169,23 @@ actor ConnectionResolver {
         guard !Task.isCancelled else { return [] }
         let local = Set(NetworkUtils.localNetworkAddresses().map(\.address))
         var seen = Set<String>()
-        return ([device.ipAddress] + fresh.map(\.address)).filter {
+        let candidates = ([device.ipAddress] + fresh.map(\.address)).filter {
             NetworkUtils.isValidIPAddress($0) && !local.contains($0) && seen.insert($0).inserted
         }
+        let lan = NetworkUtils.lanInterfaces()
+        let nearby = candidates.filter { ip in lan.contains { $0.contains(ip) } }
+        return nearby + candidates.filter { !nearby.contains($0) }
     }
 
     /// Quick connection test to verify an address is reachable
-    func testConnection(address: String, port: Int, timeout: TimeInterval = 3.0) async -> Bool {
+    func testConnection(address: String, port: Int, timeout: TimeInterval = 3.0, lanOnly: Bool = false) async -> Bool {
         guard !Task.isCancelled, !address.isEmpty, timeout.isFinite, timeout > 0,
               let rawPort = UInt16(exactly: port), rawPort > 0,
               let endpointPort = NWEndpoint.Port(rawValue: rawPort) else { return false }
+        guard let parameters = NetworkUtils.probeParameters(for: address, lanOnly: lanOnly) else { return false }
         if let probe { return await probe(address, port, timeout) }
         let result = AsyncCallbackResult<Bool>()
-        let connection = NWConnection(host: NWEndpoint.Host(address), port: endpointPort, using: .tcp)
+        let connection = NWConnection(host: NWEndpoint.Host(address), port: endpointPort, using: parameters)
         return await withTaskCancellationHandler {
             connection.stateUpdateHandler = { state in
                 switch state {
@@ -260,9 +264,16 @@ actor ConnectionResolver {
     /// Race freshly resolved adapters, or the single current cached address.
     private func firstReachable(_ addresses: [ResolvedAddress], timeout: TimeInterval) async -> ResolvedAddress? {
         let localIPs = Set(NetworkUtils.localNetworkAddresses().map(\.address))
+        let lan = NetworkUtils.lanInterfaces()
+        let nearby = addresses.filter { address in
+            !localIPs.contains(address.address) && lan.contains { $0.contains(address.address) }
+        }
+        // A remote interface can be faster to answer than a sleeping LAN
+        // interface. Do not let it win when DNS supplies a LAN address.
+        let candidates = nearby.isEmpty ? addresses : nearby
         return await withTaskGroup(of: ResolvedAddress?.self) { group in
             var seen = Set<String>()
-            for address in addresses where !localIPs.contains(address.address) && seen.insert(address.address).inserted {
+            for address in candidates where !localIPs.contains(address.address) && seen.insert(address.address).inserted {
                 group.addTask {
                     guard await self.testConnection(address: address.address, port: address.port, timeout: timeout),
                           !Task.isCancelled else { return nil }
@@ -348,8 +359,8 @@ actor ConnectionResolver {
         }
     }
 
-    /// Actual getaddrinfo call. Blocking; must only run on `getaddrinfoQueue`.
-    private static func blockingGetaddrinfo(hostname: String, port: Int) -> [ResolvedAddress] {
+    /// Blocking; call only on a dedicated DNS resolution queue.
+    static func blockingGetaddrinfo(hostname: String, port: Int) -> [ResolvedAddress] {
         let logger = Logger(subsystem: "com.tidaldrift", category: "ConnectionResolver")
         var hints = addrinfo()
         hints.ai_family = AF_INET // IPv4

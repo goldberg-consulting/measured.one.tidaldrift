@@ -195,26 +195,31 @@ class TidalDriftPeerService: NSObject, ObservableObject {
     //      watchdog and helper stay responsive while the app is in the
     //      background, which is always for a menu-bar accessory.
 
-    private var dnssdProcess: Process?
-    private var advertisePipe: Pipe?
+    private final class Registration {
+        let process = Process()
+        let pipe = Pipe()
+        let launchedAt = Date()
+        var confirmed = false
+
+        func stop() {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            if process.isRunning { process.terminate() }
+        }
+    }
+
+    private var registrations: [String: Registration] = [:]
     private var advertiseMonitorTimer: Timer?
 
-    /// IP currently baked into the advertised TXT record (`ip=`).
-    private var advertisedIP: String?
-    /// True once dns-sd confirms "Name now registered and active" on stdout.
-    private var advertiseRegistered = false
-    /// When the current `dns-sd -R` process launched (registration grace window).
-    private var advertiseLaunchedAt: Date?
     /// Keeps the app out of App Nap while advertising (idle sleep still allowed).
     private var advertiseActivity: NSObjectProtocol?
     private var sleepWakeObserved = false
 
     private static let advertiseWatchdogInterval: TimeInterval = 1
-    private var advertisedAddresses: [DeviceNetworkAddress] = []
+    private var advertisedLAN: [NetworkUtils.Adapter] = []
     private static let advertiseRegistrationGrace: TimeInterval = 3
 
     func startAdvertising() {
-        guard dnssdProcess == nil else {
+        guard advertiseActivity == nil else {
             Self.log("Already advertising, skipping")
             return
         }
@@ -227,15 +232,25 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             )
         }
         observeSleepWake()
-        launchAdvertiseProcess()
+        refreshAdvertisements()
         startAdvertiseMonitor()
     }
 
-    private func launchAdvertiseProcess() {
-        let currentAddresses = NetworkUtils.localNetworkAddresses()
-        let currentIP = currentAddresses.first?.address ?? "Unknown"
+    /// Register once per adapter, not per address alias. Older receivers
+    /// only read `ip=`, so put that interface's address first.
+    static func beaconArguments(for adapters: [NetworkUtils.Adapter]) -> [String: [String]] {
+        let lan = adapters.filter(\.isLAN)
+        var result: [String: [String]] = [:]
+        for link in lan where result[link.name] == nil {
+            let addresses = [link.endpoint] + lan.filter { $0 != link }.map(\.endpoint)
+            result[link.name] = ["ip=\(link.endpoint.address)", "addrs=\(DeviceNetworkAddress.txtValue(addresses))"]
+        }
+        return result
+    }
 
-        let process = Process()
+    private func launchAdvertiseProcess(interface: String, addresses: [String]) {
+        let registration = Registration()
+        let process = registration.process
         process.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
 
         let customName = AppState.shared.settings.tidalDriftDisplayName
@@ -249,23 +264,21 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             "uptime=\(Self.getUptimeHours())",
             "version=\(localInfo.tidalDriftVersion)",
             "screen=\(localInfo.screenSharingEnabled ? "1" : "0")",
-            "file=\(localInfo.fileSharingEnabled ? "1" : "0")",
-            "ip=\(currentIP)",
-            "addrs=\(DeviceNetworkAddress.txtValue(currentAddresses))"
-        ]
+            "file=\(localInfo.fileSharingEnabled ? "1" : "0")"
+        ] + addresses
         if !customName.isEmpty {
             txtParts.append("tdname=\(customName)")
         }
 
         let advName = advertisedName
-        var args = ["-R", advName, serviceType, "local.", "5959"]
+        var args = ["-i", interface, "-R", advName, serviceType, "local.", "5959"]
         args.append(contentsOf: txtParts)
         process.arguments = args
 
-        let pipe = Pipe()
+        let pipe = registration.pipe
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak registration] handle in
             let data = handle.availableData
             // EOF: the helper exited. Remove the handler so it does not spin on
             // empty reads; the watchdog relaunches with a fresh pipe.
@@ -277,24 +290,18 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             // dns-sd -R prints "Name now registered and active" once mDNSResponder
             // accepts the registration. Until then the ad is not actually live.
             if output.contains("registered and active") {
-                DispatchQueue.main.async { [weak self] in
-                    self?.advertiseRegistered = true
+                DispatchQueue.main.async { [weak self, weak registration] in
+                    guard let registration, self?.registrations[interface] === registration else { return }
+                    registration.confirmed = true
                     self?.isAdvertising = true
                 }
             }
         }
 
-        advertiseRegistered = false
-        advertiseLaunchedAt = Date()
-        advertisedIP = currentIP
-        advertisedAddresses = currentAddresses
-
         do {
             try process.run()
-            dnssdProcess = process
-            advertisePipe = pipe
-            Self.log("✅ dns-sd advertising: \(advName) on \(serviceType), ip=\(currentIP), \(txtParts.count) TXT fields")
-            DispatchQueue.main.async { self.isAdvertising = true }
+            registrations[interface] = registration
+            Self.log("dns-sd advertising \(serviceType) on \(interface)")
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
             Self.log("❌ Failed to start dns-sd: \(error)")
@@ -304,48 +311,41 @@ class TidalDriftPeerService: NSObject, ObservableObject {
     private func startAdvertiseMonitor() {
         advertiseMonitorTimer?.invalidate()
         DispatchQueue.main.async { [weak self] in
-            self?.advertiseMonitorTimer = Timer.scheduledTimer(
+            guard let self, self.advertiseActivity != nil else { return }
+            self.advertiseMonitorTimer = Timer.scheduledTimer(
                 withTimeInterval: Self.advertiseWatchdogInterval, repeats: true
             ) { [weak self] _ in
-                self?.checkAdvertiseHealth()
+                self?.refreshAdvertisements()
             }
         }
     }
 
-    /// Watchdog: restart the advertisement if the helper died, never confirmed
-    /// registration, or the local IP changed out from under the `ip=` TXT.
-    private func checkAdvertiseHealth() {
-        guard let proc = dnssdProcess else { return }
-
-        if !proc.isRunning {
-            Self.log("⚠️ Advertise process died (exit \(proc.terminationStatus)), restarting")
-            relaunchAdvertise()
-            return
+    /// Keep watching while offline, without ever spawning an unscoped helper.
+    private func refreshAdvertisements(force: Bool = false) {
+        guard advertiseActivity != nil else { return }
+        let lan = NetworkUtils.lanInterfaces()
+        if force || lan != advertisedLAN {
+            stopRegistrations()
+            advertisedLAN = lan
         }
-
-        if !advertiseRegistered,
-           let launched = advertiseLaunchedAt,
-           Date().timeIntervalSince(launched) > Self.advertiseRegistrationGrace {
-            Self.log("⚠️ Advertise registration unconfirmed after \(Int(Self.advertiseRegistrationGrace))s, restarting")
-            relaunchAdvertise()
-            return
+        for (name, fields) in Self.beaconArguments(for: lan) {
+            if let existing = registrations[name] {
+                if existing.process.isRunning &&
+                    (existing.confirmed || Date().timeIntervalSince(existing.launchedAt) <= Self.advertiseRegistrationGrace) {
+                    continue
+                }
+                registrations.removeValue(forKey: name)?.stop()
+            }
+            launchAdvertiseProcess(interface: name, addresses: fields)
         }
-
-        if NetworkUtils.localNetworkAddresses() != advertisedAddresses {
-            Self.log("Network adapters changed, refreshing advertisement and discovery")
-            relaunchAdvertise()
-            reconfirmKnownPeers()
-        }
+        if isAdvertising && !registrations.values.contains(where: \.confirmed) { isAdvertising = false }
     }
 
-    private func relaunchAdvertise() {
-        advertisePipe?.fileHandleForReading.readabilityHandler = nil
-        advertisePipe = nil
-        if let proc = dnssdProcess, proc.isRunning {
-            proc.terminate()
-        }
-        dnssdProcess = nil
-        launchAdvertiseProcess()
+    private func stopRegistrations() {
+        registrations.values.forEach { $0.stop() }
+        registrations.removeAll()
+        advertisedLAN = []
+        if isAdvertising { isAdvertising = false }
     }
 
     /// Re-register the advertisement on wake; sleep can drop the helper's
@@ -356,9 +356,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self, self.dnssdProcess != nil else { return }
-            Self.log("⏰ Woke from sleep — re-advertising")
-            self.relaunchAdvertise()
+            self?.refreshAdvertisements(force: true)
         }
     }
 
@@ -378,44 +376,30 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         }
         netService = nil
 
-        advertisePipe?.fileHandleForReading.readabilityHandler = nil
-        advertisePipe = nil
-        if let process = dnssdProcess, process.isRunning {
-            process.terminate()
-            Self.log("Terminated dns-sd process")
-        }
-        dnssdProcess = nil
-        advertiseRegistered = false
-        advertisedIP = nil
-        advertiseLaunchedAt = nil
+        stopRegistrations()
 
         if let activity = advertiseActivity {
             ProcessInfo.processInfo.endActivity(activity)
             advertiseActivity = nil
         }
 
-        DispatchQueue.main.async {
-            self.isAdvertising = false
-        }
         Self.log("Stopped advertising")
     }
     
     func restartAdvertising() {
         stopAdvertising()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            guard AppState.shared.settings.peerDiscoveryEnabled else { return }
             self.startAdvertising()
         }
     }
     
-    /// Full restart of advertising and discovery, e.g. after a network change.
-    func restartAll() {
-        Self.log("🔄 Full restart: network change or recovery")
-        stopAdvertising()
+    /// The watchdog may already have rebound the beacon. Reuse its snapshot.
+    func refreshForLANChange() {
+        guard AppState.shared.settings.peerDiscoveryEnabled else { return }
+        refreshAdvertisements()
         stopDiscovery()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.startAdvertising()
-            self?.startDiscovery()
-        }
+        startDiscovery()
     }
     
     private func createTXTRecord() -> NWTXTRecord {
@@ -520,6 +504,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         process.standardError = FileHandle.nullDevice
         
         browseOutputPipe = pipe
+        let lines = DiscoveryLineBuffer()
         
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -529,8 +514,11 @@ class TidalDriftPeerService: NSObject, ObservableObject {
                 handle.readabilityHandler = nil
                 return
             }
-            guard let output = String(data: data, encoding: .utf8) else { return }
-            self?.parseBrowseOutput(output)
+            for line in lines.append(data) {
+                guard let event = BonjourParsing.BrowseEvent(line, type: "_tidaldrift._tcp."),
+                      event.added, event.onLAN else { continue }
+                self?.resolveServiceViaDnsSd(name: event.name)
+            }
         }
         
         do {
@@ -638,40 +626,6 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         }
     }
     
-    private func parseBrowseOutput(_ output: String) {
-        // Parse dns-sd -B output format:
-        // Timestamp     A/R    Flags  if Domain               Service Type         Instance Name
-        // 21:22:27.364  Add        3   1 local.               _tidaldrift._tcp.    Eli's-MacBook-Pro
-        
-        let lines = output.components(separatedBy: "\n")
-        for line in lines {
-            // Skip header lines and empty lines
-            if line.contains("Browsing for") || line.contains("DATE:") || 
-               line.contains("Timestamp") || line.contains("STARTING") || line.trimmingCharacters(in: .whitespaces).isEmpty {
-                continue
-            }
-            
-            // Check if this is an "Add" line
-            if line.contains("Add") {
-                // Extract the instance name (last column)
-                let components = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if components.count >= 7 {
-                    // Instance name is everything after the service type
-                    let serviceTypeIndex = components.firstIndex { $0.contains("_tidaldrift") }
-                    if let idx = serviceTypeIndex, idx + 1 < components.count {
-                        let instanceName = components[(idx + 1)...].joined(separator: " ")
-                        
-                        let isSelf = instanceName == advertisedName
-                        Self.log("🔎 Discovered via dns-sd: '\(instanceName)'\(isSelf ? " (self)" : "")")
-                        
-                        // Resolve the service to get IP
-                        resolveServiceViaDnsSd(name: instanceName)
-                    }
-                }
-            }
-        }
-    }
-    
     private var resolveProcesses: [String: Process] = [:]
     private var resolvePipes: [String: Pipe] = [:]
     private let resolveLock = NSLock()  // Thread-safe access to resolve dictionaries
@@ -717,16 +671,17 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         do {
             try process.run()
             DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
-                self?.cleanupResolve(name: name)
+                self?.cleanupResolve(name: name, process: process)
             }
         } catch {
             Self.log("❌ Failed to resolve \(name): \(error)")
-            cleanupResolve(name: name)
+            cleanupResolve(name: name, process: process)
         }
     }
     
-    private func cleanupResolve(name: String) {
+    private func cleanupResolve(name: String, process: Process) {
         resolveLock.lock()
+        guard resolveProcesses[name] === process else { resolveLock.unlock(); return }
         
         // Remove handler before terminating
         resolvePipes[name]?.fileHandleForReading.readabilityHandler = nil
@@ -796,18 +751,16 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             if resolvedTXTRecords[name] == nil { resolvedTXTRecords[name] = [:] }
             resolvedTXTRecords[name]?["resolvedHost"] = resolvedHostname
         }
-        let txtIP = resolvedTXTRecords[name]?["ip"]
         let txt = resolvedTXTRecords[name]
         txtRecordsLock.unlock()
 
-        if let txt = txt {
-            Self.log("  TXT: \(txt)")
-        }
-
-        if let ip = txtIP, !ip.isEmpty, ip != "Unknown" {
+        let addresses = DeviceNetworkAddress.fromTXT(txt?["addrs"]) ?? []
+        let lan = NetworkUtils.lanInterfaces()
+        if let ip = NetworkUtils.preferredAddress([txt?["ip"] ?? ""] + addresses.map(\.address), on: lan),
+           lan.contains(where: { $0.contains(ip) }) {
             Self.log("✅ Using IP from TXT record: \(ip)")
             addDiscoveredPeer(name: name, ip: ip)
-        } else if let resolvedHostname {
+        } else if let resolvedHostname = txt?["resolvedHost"], resolvedHostname.lowercased().hasSuffix(".local.") {
             Self.log("Resolved \(name) -> host: \(resolvedHostname)")
             lookupIP(for: name, hostname: resolvedHostname)
         }
@@ -851,10 +804,12 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             
             // Parse IP from output
             let lines = output.components(separatedBy: "\n")
+            let lan = NetworkUtils.lanInterfaces()
             for line in lines {
                 // Look for IPv4 address pattern
                 if let match = line.range(of: "\\d+\\.\\d+\\.\\d+\\.\\d+", options: .regularExpression) {
                     let ip = String(line[match])
+                    guard lan.contains(where: { $0.contains(ip) }) else { continue }
                     
                     // Mark as completed FIRST
                     self.lookupLock.lock()
@@ -866,7 +821,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
                     self.lookupLock.unlock()
                     
                     // Clean up
-                    self.cleanupLookup(name: name)
+                    self.cleanupLookup(name: name, process: process)
                     
                     // Add the discovered peer
                     self.addDiscoveredPeer(name: name, ip: ip)
@@ -878,16 +833,17 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         do {
             try process.run()
             DispatchQueue.global().asyncAfter(deadline: .now() + 8) { [weak self] in
-                self?.cleanupLookup(name: name)
+                self?.cleanupLookup(name: name, process: process)
             }
         } catch {
             Self.log("❌ Failed to lookup IP for \(hostname): \(error)")
-            cleanupLookup(name: name)
+            cleanupLookup(name: name, process: process)
         }
     }
     
-    private func cleanupLookup(name: String) {
+    private func cleanupLookup(name: String, process: Process) {
         lookupLock.lock()
+        guard lookupProcesses[name] === process else { lookupLock.unlock(); return }
         
         // Remove handler before terminating
         lookupPipes[name]?.fileHandleForReading.readabilityHandler = nil
@@ -952,7 +908,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             )
         }
         
-        peer.networkAddresses = isSelf ? NetworkUtils.localNetworkAddresses() : DeviceNetworkAddress.fromTXT(txt?["addrs"])
+        peer.networkAddresses = isSelf ? NetworkUtils.lanInterfaces().map(\.endpoint) : DeviceNetworkAddress.fromTXT(txt?["addrs"])
         peer.resolvedHostname = txt?["resolvedHost"]
         let updatedPeer = peer
         DispatchQueue.main.async {
@@ -1278,7 +1234,7 @@ extension TidalDriftPeerService: NetServiceBrowserDelegate {
             guard inet_ntop(AF_INET, &address.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
             return DeviceNetworkAddress(address: String(cString: buffer), kind: .other)
         }
-        guard let ipAddress = resolvedAddresses.first?.address else {
+        guard !resolvedAddresses.isEmpty else {
             Self.log("Could not extract IP for \(sender.name)")
             return
         }
@@ -1294,6 +1250,11 @@ extension TidalDriftPeerService: NetServiceBrowserDelegate {
             }
         }
         
+        let advertised = DeviceNetworkAddress.fromTXT(txtValues["addrs"]) ?? []
+        let candidates = [txtValues["ip"] ?? ""] + (advertised + resolvedAddresses).map(\.address)
+        let lan = NetworkUtils.lanInterfaces()
+        guard let ipAddress = NetworkUtils.preferredAddress(candidates, on: lan),
+              lan.contains(where: { $0.contains(ipAddress) }) else { return }
         Self.log("✅ Resolved \(sender.name) -> \(ipAddress)")
         
         let peer = PeerInfo(
@@ -1311,7 +1272,7 @@ extension TidalDriftPeerService: NetServiceBrowserDelegate {
             screenSharingEnabled: txtValues["screen"] == "1",
             fileSharingEnabled: txtValues["file"] == "1",
             tidalDriftName: txtValues["tdname"],
-            networkAddresses: DeviceNetworkAddress.fromTXT(txtValues["addrs"]) ?? resolvedAddresses,
+            networkAddresses: advertised.isEmpty ? resolvedAddresses : advertised,
             resolvedHostname: sender.hostName
         )
         

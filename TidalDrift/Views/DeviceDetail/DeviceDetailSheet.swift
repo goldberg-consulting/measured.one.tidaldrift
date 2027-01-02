@@ -863,9 +863,16 @@ struct DeviceDetailSheet: View {
 
     private var footer: some View {
         HStack {
-            Text("Last seen: \(device.lastSeen.formatted())")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            if device.isManualDevice {
+                Button("Remove Saved Device", role: .destructive) {
+                    NetworkDiscoveryService.shared.removeDevice(ipAddress: device.ipAddress, manualID: device.id)
+                    dismiss()
+                }
+            } else {
+                Text("Last seen: \(device.lastSeen.formatted())")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
 
             Spacer()
 

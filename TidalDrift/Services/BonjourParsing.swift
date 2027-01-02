@@ -37,6 +37,29 @@ final class DiscoveryLineBuffer: @unchecked Sendable {
 }
 
 enum BonjourParsing {
+    struct BrowseEvent {
+        let name: String
+        let interface: UInt32
+        let added: Bool
+
+        var onLAN: Bool {
+            interface != 0 && NetworkUtils.lanInterfaces().contains { if_nametoindex($0.name) == interface }
+        }
+
+        /// dns-sd -B: timestamp, Add/Rmv, flags, interface, domain, type, name.
+        /// Match columns, not substrings in an untrusted instance name.
+        init?(_ line: String, type: String) {
+            let fields = line.split(maxSplits: 6, whereSeparator: \.isWhitespace)
+            guard fields.count == 7, fields[1] == "Add" || fields[1] == "Rmv",
+                  let index = UInt32(fields[3]), fields[4] == "local.", fields[5] == type else { return nil }
+            let instance = fields[6].trimmingCharacters(in: .whitespaces)
+            guard !instance.isEmpty, instance.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            interface = index
+            name = instance
+            added = fields[1] == "Add"
+        }
+    }
+
     static func normalizedServiceName(_ name: String) -> String {
         var normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.hasSuffix(".") { normalized.removeLast() }

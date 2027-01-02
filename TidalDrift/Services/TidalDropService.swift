@@ -451,7 +451,7 @@ class TidalDropService: ObservableObject {
         content.sound = .default
         
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { error in
+        NotificationGate.post(request) { error in
             if let error = error {
                 print("⚠️ TidalDrop: Failed to send completion notification: \(error.localizedDescription)")
             }
@@ -470,7 +470,7 @@ class TidalDropService: ObservableObject {
         content.sound = .default
         
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { error in
+        NotificationGate.post(request) { error in
             if let error = error {
                 print("⚠️ TidalDrop: Failed to send start notification: \(error.localizedDescription)")
             }

@@ -26,12 +26,17 @@ struct AppSettings: Codable, Equatable {
     // Bonjour display name (persists across IP changes)
     var tidalDriftDisplayName: String
 
+    // Optional system-wide menu bar shortcut (off by default)
+    var globalShortcutEnabled: Bool
+    var globalShortcut: GlobalHotKeyShortcut?
+
     private enum CodingKeys: String, CodingKey {
         case launchAtLogin, scanIntervalSeconds, showNotifications, useBiometrics
         case enableConnectionLogging, showMenuBarIcon, autoConnectTrustedDevices
         case peerDiscoveryEnabled, sshDiscoveryEnabled, showExperimentalFeatures, theme
         case wakeOnLANEnabled, wakeOnLANPort, wakeOnLANRetries, autoWakeBeforeConnect
         case tidalDropDestination, tidalDropDestinationBookmark, tidalDriftDisplayName
+        case globalShortcutEnabled, globalShortcut
     }
 
     /// Preserve existing preferences when older files omit settings introduced later.
@@ -58,6 +63,12 @@ struct AppSettings: Codable, Equatable {
         tidalDropDestination = try values.decodeIfPresent(String.self, forKey: .tidalDropDestination) ?? tidalDropDestination
         tidalDropDestinationBookmark = try values.decodeIfPresent(Data.self, forKey: .tidalDropDestinationBookmark)
         tidalDriftDisplayName = try values.decodeIfPresent(String.self, forKey: .tidalDriftDisplayName) ?? tidalDriftDisplayName
+        globalShortcutEnabled = try values.decodeIfPresent(Bool.self, forKey: .globalShortcutEnabled) ?? globalShortcutEnabled
+        globalShortcut = try values.decodeIfPresent(GlobalHotKeyShortcut.self, forKey: .globalShortcut)
+        if let shortcut = globalShortcut, !shortcut.isValid {
+            globalShortcut = nil
+            globalShortcutEnabled = false
+        }
         if !(15...300).contains(scanIntervalSeconds) { scanIntervalSeconds = 30 }
         if !(1...65535).contains(wakeOnLANPort) { wakeOnLANPort = 9 }
         if !(1...10).contains(wakeOnLANRetries) { wakeOnLANRetries = 3 }
@@ -80,7 +91,9 @@ struct AppSettings: Codable, Equatable {
          autoWakeBeforeConnect: Bool = true,
          tidalDropDestination: String = "",
          tidalDropDestinationBookmark: Data? = nil,
-         tidalDriftDisplayName: String = "") {
+         tidalDriftDisplayName: String = "",
+         globalShortcutEnabled: Bool = false,
+         globalShortcut: GlobalHotKeyShortcut? = nil) {
         self.launchAtLogin = launchAtLogin
         self.scanIntervalSeconds = scanIntervalSeconds
         self.showNotifications = showNotifications
@@ -99,6 +112,8 @@ struct AppSettings: Codable, Equatable {
         self.tidalDropDestination = tidalDropDestination
         self.tidalDropDestinationBookmark = tidalDropDestinationBookmark
         self.tidalDriftDisplayName = tidalDriftDisplayName
+        self.globalShortcutEnabled = globalShortcutEnabled
+        self.globalShortcut = globalShortcut
     }
     
     /// Returns the TidalDrop destination folder, defaulting to ~/Public/Drop Box
