@@ -284,6 +284,58 @@ final class SavedHostsTests: XCTestCase {
         XCTAssertFalse(manual.canReuse(mode: .metal, port: 5904, defaults: defaults))
     }
 
+    func testScreenSharingAsksWhenKnownPeerIsNotAdvertised() throws {
+        let defaults = try testDefaults()
+        let address = "192.168.1.100"
+        let saved = SavedHost(name: "Desk", address: address, mode: .screenSharing, port: 5900, peerId: "desk")
+        LoginPeers.noteSaved("desk", address: address, mode: .screenSharing, port: 5900, defaults: defaults)
+        LoginPeers.noteSaved("desk", address: address, mode: .metal, port: 5904, defaults: defaults)
+
+        let anonymous = Discovery.Mac(name: "Other", address: address, ready: false, screenSharingReady: true,
+                                      services: ["Screen Sharing"])
+        let undiscovered = try XCTUnwrap(SavedHosts.cards(discovered: [], recents: [saved]) { _ in true }.first)
+        for mac in [anonymous, undiscovered] {
+            let target = ConnectionTarget(mac, recents: [saved])
+            XCTAssertTrue(target.needsConfirmation(mode: .screenSharing))
+            XCTAssertNil(target.directLogin(defaults: defaults) { _ in XCTFail("Sent without asking"); return true })
+            XCTAssertNil(target.directLogin(mode: .screenSharing, defaults: defaults) { _ in
+                XCTFail("Fallback sent without asking")
+                return true
+            })
+            // The sheet still offers the saved login, and LocalCast still connects directly.
+            XCTAssertTrue(target.canReuse(mode: .screenSharing, port: 5900, defaults: defaults))
+            XCTAssertEqual(target.directLogin(mode: .metal, defaults: defaults) { $0 }, .metal)
+
+            var pinned = saved
+            pinned.mode = nil
+            XCTAssertNil(ConnectionTarget(mac, recents: [pinned]).directLogin(defaults: defaults) { mode -> Bool? in
+                if mode == .screenSharing { XCTFail("Sent without asking") }
+                return nil
+            })
+        }
+    }
+
+    func testOneTapRemainsForMatchingPeerAndHostsWithoutIdentity() throws {
+        let defaults = try testDefaults()
+        let address = "192.168.1.101"
+        var saved = SavedHost(name: "Desk", address: address, mode: .screenSharing, port: 5900, peerId: "desk")
+        let matching = Discovery.Mac(name: "Desk", address: address, screenSharingReady: true,
+                                     services: ["Screen Sharing", "TidalDrift"], peerId: "desk")
+        let target = ConnectionTarget(matching, recents: [saved])
+        XCTAssertFalse(target.needsConfirmation(mode: .screenSharing))
+        XCTAssertEqual(target.directLogin(defaults: defaults) { $0 }, .screenSharing)
+        XCTAssertEqual(target.directLogin(mode: .screenSharing, defaults: defaults) { $0 }, .screenSharing)
+
+        saved.peerId = nil
+        let plain = Discovery.Mac(name: "VNC", address: address, ready: false, screenSharingReady: true,
+                                  services: ["Screen Sharing"])
+        let undiscovered = try XCTUnwrap(SavedHosts.cards(discovered: [], recents: [saved]) { _ in true }.first)
+        for mac in [plain, undiscovered] {
+            let target = ConnectionTarget(mac, recents: [saved])
+            XCTAssertEqual(target.directLogin(defaults: defaults) { $0 }, .screenSharing)
+        }
+    }
+
     func testPinsDoNotConsumeHistoryAndDesktopNameIsSearchable() throws {
         let defaults = try testDefaults()
         let address = "192.168.1.10"

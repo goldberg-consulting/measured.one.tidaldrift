@@ -162,6 +162,8 @@ struct LoginView: View {
                         if moveFrom != nil {
                             Button("Use saved \(mode.title) login…") { confirmMove = true }
                         }
+                    } else if stored, request.target.needsConfirmation(mode: mode) {
+                        Text("TidalDrift couldn’t confirm that this is the same computer. Check the address before connecting.")
                     } else if request.target.access == .manualOnly || blocked {
                         Text("This address was used by another computer. Verify the address and enter a fresh login.")
                     }

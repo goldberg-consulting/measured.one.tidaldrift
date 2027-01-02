@@ -184,14 +184,12 @@ struct Viewer: View {
         }
         .onAppear {
             viewport.touchMode = TouchInputMode(rawValue: storedTouchMode) ?? .direct
-            UIApplication.shared.isIdleTimerDisabled = true
             stream.setInputPaused(phase != .active)
             stream.start()
         }
         .onDisappear {
             hudAutoHideTask?.cancel()
             typing = false
-            UIApplication.shared.isIdleTimerDisabled = false
             stream.stop()
         }
     }

@@ -185,12 +185,22 @@ struct ConnectionTarget {
         )
     }
 
+    /// Screen Sharing hands credentials to whatever answers, so a host with a known
+    /// peer ID must advertise it before one tap sends them. LocalCast needs no such
+    /// check because its host proves it knows the password first. Cards built from
+    /// recents have no services and only repeat the saved ID.
+    func needsConfirmation(mode: ConnectionMode) -> Bool {
+        guard mode == .screenSharing, access == .currentAddress, let known = saved?.peerId else { return false }
+        return mac.services.isEmpty || mac.peerId != known
+    }
+
     func directLogin<Login>(
         mode: ConnectionMode? = nil, defaults: UserDefaults = .standard, read: (ConnectionMode) -> Login?
     ) -> Login? {
         guard access == .currentAddress else { return nil }
         func allowed(_ mode: ConnectionMode) -> Login? {
-            guard canReuse(mode: mode, port: screenSharingPort, defaults: defaults) else { return nil }
+            guard !needsConfirmation(mode: mode),
+                  canReuse(mode: mode, port: screenSharingPort, defaults: defaults) else { return nil }
             return read(mode)
         }
         if let mode = mode ?? saved?.mode { return allowed(mode) }

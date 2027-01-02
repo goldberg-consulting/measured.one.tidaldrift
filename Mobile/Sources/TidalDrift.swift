@@ -298,6 +298,10 @@ private struct Home: View {
                 connect(req.target, login: login, remember: remember, moveFrom: source)
             }
         }
+        // Owned here because a replaced viewer's onDisappear runs after its successor appears.
+        .onChange(of: connection != nil) { _, active in
+            UIApplication.shared.isIdleTimerDisabled = active
+        }
         .onChange(of: phase) { _, next in
             if next == .background { connection?.stream.stop(); connection = nil; loginRequest = nil; discovery.stop() }
             if next == .active && connection == nil {
