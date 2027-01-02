@@ -38,25 +38,62 @@ listener_pid_from_ss_line() {
     printf '%s' "$1" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1
 }
 
-pid_belongs_to_unit_main() {
+# True when listen_pid is in the systemd cgroup for unit (MainPID ancestry is unreliable
+# for Type=forking tigervncserver).
+pid_belongs_to_unit_cgroup() {
     _listen_pid=$1
     _unit=$2
-    _main_pid=$(systemctl show -p MainPID --value "$_unit" 2>/dev/null || true)
-    case "$_main_pid" in
-        ''|0) return 1 ;;
-    esac
-    _cur=$_listen_pid
-    while [ -n "$_cur" ] && [ "$_cur" -gt 0 ] 2>/dev/null; do
-        if [ "$_cur" -eq "$_main_pid" ]; then
-            return 0
-        fi
-        _cur=$(ps -o ppid= -p "$_cur" 2>/dev/null | tr -d ' ')
-    done
-    return 1
+    [ -n "$_listen_pid" ] || return 1
+
+    _cgroup=$(systemctl show -p ControlGroup --value "$_unit" 2>/dev/null || true)
+    if [ -n "$_cgroup" ] && [ "$_cgroup" != "/" ]; then
+        for _procs in "/sys/fs/cgroup${_cgroup}/cgroup.procs" \
+            "/sys/fs/cgroup/systemd${_cgroup}/cgroup.procs"; do
+            if [ -f "$_procs" ] && grep -qx "$_listen_pid" "$_procs" 2>/dev/null; then
+                return 0
+            fi
+        done
+    fi
+
+    if [ ! -r "/proc/$_listen_pid/cgroup" ]; then
+        return 1
+    fi
+    if grep -qF "$_unit" "/proc/$_listen_pid/cgroup" 2>/dev/null; then
+        return 0
+    fi
+    _escaped=$(printf '%s' "$_unit" | sed 's/@/\\x40/g')
+    grep -qF "$_escaped" "/proc/$_listen_pid/cgroup" 2>/dev/null
 }
 
 owning_unit_for_pid() {
     _pid=$1
     [ -n "$_pid" ] || return 1
+    if command -v systemctl >/dev/null 2>&1; then
+        _u=$(systemctl show -p Id --value "$_pid" 2>/dev/null || true)
+        if [ -n "$_u" ] && [ "$_u" != "[not set]" ]; then
+            printf '%s' "$_u"
+            return 0
+        fi
+    fi
     systemctl status "$_pid" 2>/dev/null | sed -n 's/^● \([^ ]*\).*/\1/p' | head -n 1
+}
+
+# Only stop manager-owned *.service units (e.g. wayvnc.service), not scopes or user slices.
+is_system_stoppable_service() {
+    _unit=$1
+    [ -n "$_unit" ] || return 1
+    case "$_unit" in
+        *.service)
+            case "$_unit" in
+                user@*|session-*|*.scope|*.slice|*.socket|*.target|*.path|*.timer|*.mount)
+                    return 1
+                    ;;
+            esac
+            if [ "$(systemctl show -p LoadState --value "$_unit" 2>/dev/null)" = "not-found" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+    esac
+    return 1
 }

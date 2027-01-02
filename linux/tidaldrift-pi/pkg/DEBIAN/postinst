@@ -5,10 +5,11 @@ set -eu
 # running tidaldrift-vnc@ instance publishes _rfb._tcp.
 RFB_CONFFILE=/etc/avahi/services/tidaldrift-rfb.service
 if [ -f "$RFB_CONFFILE" ]; then
-    cp -a "$RFB_CONFFILE" "${RFB_CONFFILE}.dpkg-ws9-bak" 2>/dev/null || true
+    cp -a "$RFB_CONFFILE" "${RFB_CONFFILE}.dpkg-bak" 2>/dev/null || true
     rm -f "$RFB_CONFFILE"
-    echo "Removed static $RFB_CONFFILE (backup: ${RFB_CONFFILE}.dpkg-ws9-bak). VNC is advertised only while tidaldrift-vnc@ runs."
+    echo "Removed static $RFB_CONFFILE (backup: ${RFB_CONFFILE}.dpkg-bak). VNC is advertised only while tidaldrift-vnc@ runs."
 fi
+rm -f "${RFB_CONFFILE}.dpkg-ws9-bak"
 
 xml_escape() {
     printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'

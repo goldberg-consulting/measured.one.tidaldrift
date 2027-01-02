@@ -40,7 +40,7 @@ foreign_listeners_on_5900() {
 "
             continue
         fi
-        if pid_belongs_to_unit_main "$_pid" "$UNIT"; then
+        if pid_belongs_to_unit_cgroup "$_pid" "$UNIT"; then
             continue
         fi
         _foreign="${_foreign}${_line}
@@ -55,15 +55,15 @@ stop_foreign_listener_line() {
     _line=$1
     _pid=$(listener_pid_from_ss_line "$_line")
     [ -n "$_pid" ] || return 1
-    _own_unit=$(owning_unit_for_pid "$_pid" || true)
-    case "$_own_unit" in
-        tidaldrift-vnc@*.service) return 0 ;;
-    esac
-    if [ -n "$_own_unit" ] && [ "$_own_unit" != "tidaldrift-vnc@${USER_NAME}.service" ]; then
-        systemctl stop "$_own_unit" 2>/dev/null || true
+    if pid_belongs_to_unit_cgroup "$_pid" "$UNIT"; then
         return 0
     fi
-    kill "$_pid" 2>/dev/null || true
+    _own_unit=$(owning_unit_for_pid "$_pid" || true)
+    if is_system_stoppable_service "$_own_unit"; then
+        systemctl stop "$_own_unit" 2>/dev/null || kill "$_pid" 2>/dev/null || true
+    else
+        kill "$_pid" 2>/dev/null || true
+    fi
 }
 
 wait_port_free() {
@@ -87,7 +87,7 @@ our_vnc_listening() {
         echo "$_line" | grep -q LISTEN || continue
         _pid=$(listener_pid_from_ss_line "$_line")
         [ -n "$_pid" ] || return 1
-        if pid_belongs_to_unit_main "$_pid" "$UNIT"; then
+        if pid_belongs_to_unit_cgroup "$_pid" "$UNIT"; then
             return 0
         fi
     done <<EOF

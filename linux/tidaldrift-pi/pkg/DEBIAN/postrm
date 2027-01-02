@@ -5,6 +5,8 @@ case "$1" in
     remove|purge)
         rm -f /etc/avahi/services/tidaldrift-peer.service
         rm -f /etc/avahi/services/tidaldrift-rfb.service
+        rm -f /etc/avahi/services/tidaldrift-rfb.service.dpkg-bak
+        rm -f /etc/avahi/services/tidaldrift-rfb.service.dpkg-ws9-bak
         if [ "$1" = "purge" ]; then
             # The peer ID is this machine's saved-credential identity on the
             # Mac side; only purge discards it.
