@@ -818,13 +818,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             _ = TidalDropService.shared
 
             if LocalCastConfiguration.autoHostEnabled() {
-                Task {
-                    do {
-                        try await LocalCastService.shared.startHosting()
-                    } catch {
-                        print("LocalCast: Auto-host failed: \(error.localizedDescription)")
-                    }
-                }
+                LocalCastService.shared.startHostingAtLaunch()
             }
         }
     }

@@ -291,4 +291,43 @@ final class TrustedNetworksTests: XCTestCase {
         XCTAssertNil(manager.suspendedRoute)
         XCTAssertEqual(changes, [.temporarilyOffline, .trustRevoked])
     }
+
+    @MainActor
+    func testRenamingLiveOrSuspendedTrustDoesNotRevokeIt() throws {
+        let suite = "trust-rename-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var changes: [TrustedNetworks.TrustChange] = []
+        let manager = TrustedNetworks(defaults: defaults, monitorChanges: false, updateGlobalTrust: false) {
+            changes.append($0)
+        }
+        manager.save(home)
+        let link = MetalRoute(network: home, source: "192.168.1.20", interface: "en0")
+        let inventory = NetworkInventory(home: [link])
+        manager.apply(inventory: inventory)
+
+        manager.rename(home, to: "  Studio  ")
+        XCTAssertEqual(manager.active?.network.displayName, "Studio")
+        XCTAssertEqual(manager.active?.listenerSources, link.listenerSources)
+        XCTAssertEqual(manager.active?.network.vpn, home.vpn)
+        XCTAssertEqual(manager.apply(inventory: inventory), .unchanged)
+        XCTAssertTrue(changes.isEmpty)
+        let reloaded = TrustedNetworks(defaults: defaults, monitorChanges: false, updateGlobalTrust: false)
+        XCTAssertEqual(reloaded.saved.first?.displayName, "Studio")
+
+        manager.apply(inventory: NetworkInventory())
+        manager.rename(home, to: "Office")
+        XCTAssertEqual(manager.suspendedRoute?.network.displayName, "Office")
+        XCTAssertEqual(manager.apply(inventory: inventory), .trustedRestored)
+        XCTAssertEqual(changes, [.temporarilyOffline, .trustedRestored])
+
+        var edited = try XCTUnwrap(manager.saved.first)
+        edited.vpn = nil
+        manager.save(edited)
+        XCTAssertNil(manager.active)
+        XCTAssertEqual(changes.last, .trustRevoked)
+        manager.save(edited, remove: true)
+        manager.rename(edited, to: "Not trusted again")
+        XCTAssertTrue(manager.saved.isEmpty)
+    }
 }

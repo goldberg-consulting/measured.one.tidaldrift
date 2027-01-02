@@ -85,6 +85,15 @@ struct LocalCastSettingsView: View {
                         .disabled(service.isStartingHosting)
                     }
 
+                    if service.isAutoHostPending {
+                        HStack {
+                            Text(service.isStartingHosting ? "Starting LocalCast…" : "Waiting for a trusted network…")
+                                .font(.caption)
+                            Spacer()
+                            Button("Cancel Auto-host") { service.stopHosting() }
+                        }
+                    }
+
                     HStack(spacing: 8) {
                         Image(systemName: trust.active == nil ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
                             .foregroundStyle(trust.active == nil ? Color.orange : Color.green)
@@ -378,12 +387,13 @@ struct MetalPasswordControls: View {
             Text(service.isHosting ? "Changing the password disconnects viewers. Stop hosting to change networks." :
                  "Choose a separate password on this Mac. On the viewer, enter it once and select Remember in Keychain.")
                 .font(.caption).foregroundStyle(.secondary)
-            TrustedNetworkControls().disabled(service.isHosting || service.isStartingHosting)
+            TrustedNetworkControls(locksTrustChanges: service.isHosting || service.isStartingHosting)
         }
     }
 }
 
 struct TrustedNetworkControls: View {
+    let locksTrustChanges: Bool
     @ObservedObject private var trust = TrustedNetworks.shared
 
     var body: some View {
@@ -396,12 +406,12 @@ struct TrustedNetworkControls: View {
                  ?? "LocalCast blocked · No trusted network")
                 .foregroundStyle(trust.active == nil ? Color.orange : Color.green)
             ForEach(trust.saved, id: \.self) { network in
-                TrustedNetworkRow(network: network)
+                TrustedNetworkRow(network: network, locksTrustChanges: locksTrustChanges)
             }
             ForEach(trust.inventory.networks) { lan in
                 if !trust.saved.contains(where: { $0.matches(lan.network) }) {
                     Button("Trust \(lan.title) · \(lan.network.mac)") { trust.trust(lan) }
-                        .disabled(trust.checking)
+                        .disabled(trust.checking || locksTrustChanges)
                 }
             }
             if trust.inventory.home.isEmpty && trust.active == nil {
@@ -414,6 +424,7 @@ struct TrustedNetworkControls: View {
 
 private struct TrustedNetworkRow: View {
     let network: TrustedNetwork
+    let locksTrustChanges: Bool
     @ObservedObject private var trust = TrustedNetworks.shared
     @State private var range = ""
     @State private var label = ""
@@ -424,9 +435,7 @@ private struct TrustedNetworkRow: View {
                 if renaming {
                     TextField("Network name", text: $label)
                     Button("Save") {
-                        var edited = network
-                        edited.name = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
-                        trust.save(edited)
+                        trust.rename(network, to: label)
                         renaming = false
                     }
                     Button("Cancel") { renaming = false }
@@ -439,6 +448,7 @@ private struct TrustedNetworkRow: View {
                     }
                 }
                 Button("Forget", role: .destructive) { trust.save(network, remove: true) }
+                    .disabled(locksTrustChanges)
             }
             HStack {
                 TextField("VPN client subnet (CIDR, e.g. 192.168.10.0/24)", text: $range)
@@ -455,7 +465,7 @@ private struct TrustedNetworkRow: View {
                         trust.save(edited)
                     }
                 }
-            }
+            }.disabled(locksTrustChanges)
             if !range.isEmpty && !network.acceptsVPN(range) {
                 Text("Use a private IPv4 network outside this LAN, /16 to /32.").foregroundStyle(.orange)
             }

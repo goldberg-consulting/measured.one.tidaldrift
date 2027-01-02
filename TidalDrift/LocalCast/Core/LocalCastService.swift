@@ -163,7 +163,10 @@ class LocalCastService: ObservableObject {
     private var pendingRecovery: PendingHostingRecovery?
     private var wakeRecoveryTask: Task<Void, Never>?
     private var wakeRecoveryGeneration: UInt64 = 0
-    var isRecoveringHosting: Bool { pendingRecovery != nil || wakeRecoveryTask != nil }
+    @Published private var autoHostTask: Task<Void, Never>?
+    private var autoHostGeneration: UInt64 = 0
+    var isAutoHostPending: Bool { autoHostTask != nil }
+    var isRecoveringHosting: Bool { pendingRecovery != nil || wakeRecoveryTask != nil || isAutoHostPending }
 
     /// Strong references to active viewer window controllers so they (and their
     /// input-capture event monitors) survive for the lifetime of the window.
@@ -279,10 +282,11 @@ class LocalCastService: ObservableObject {
 
     private func handleSystemWillSleep() {
         resumeDetector.noteSleep()
-        guard isHosting || isStartingHosting || isRecoveringHosting else { return }
+        guard isHosting || isStartingHosting || pendingRecovery != nil || wakeRecoveryTask != nil else { return }
         if pendingRecovery == nil {
             pendingRecovery = PendingHostingRecovery(target: currentHostTarget, shareTargetName: shareTargetName)
         }
+        cancelAutoHost()
         wakeRecoveryGeneration &+= 1
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
@@ -326,6 +330,40 @@ class LocalCastService: ObservableObject {
     }
 
     // MARK: - Host Mode
+
+    func startHostingAtLaunch() {
+        guard !isHosting, !isStartingHosting, !isRecoveringHosting else { return }
+        hostingError = nil
+        let generation = autoHostGeneration
+        autoHostTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.autoHostGeneration == generation { self.autoHostTask = nil }
+            }
+            do {
+                try await AutoHostRecovery.run(
+                    hasPassword: { try LocalCastPasswordStore.host.load()?.isEmpty == false },
+                    refreshTrust: {
+                        await TrustedNetworks.shared.refresh()
+                        return TrustedNetworks.shared.active != nil
+                    },
+                    wait: { try await Task.sleep(for: .seconds(5)) },
+                    start: { try await self.startHosting(target: .fullDisplay, fromRecovery: true, trustAlreadyRefreshed: true) }
+                )
+            } catch is CancellationError {
+                // Manual stop/start superseded the launch request.
+            } catch {
+                guard !Task.isCancelled, self.autoHostGeneration == generation else { return }
+                self.hostingError = error.localizedDescription
+            }
+        }
+    }
+
+    private func cancelAutoHost() {
+        autoHostGeneration &+= 1
+        autoHostTask?.cancel()
+        autoHostTask = nil
+    }
 
     func startHosting(display: CGDirectDisplayID? = nil) async throws {
         try await startHosting(target: .fullDisplay)
@@ -381,9 +419,12 @@ class LocalCastService: ObservableObject {
         }
     }
 
-    private func startHosting(target: HostCaptureTarget, fromRecovery: Bool = false) async throws {
+    private func startHosting(
+        target: HostCaptureTarget, fromRecovery: Bool = false, trustAlreadyRefreshed: Bool = false
+    ) async throws {
         guard !isHosting, !isStartingHosting else { return }
         if !fromRecovery {
+            cancelAutoHost()
             pendingRecovery = nil
             wakeRecoveryGeneration &+= 1
             wakeRecoveryTask?.cancel()
@@ -394,7 +435,11 @@ class LocalCastService: ObservableObject {
         let generation = hostingGeneration
         defer { isStartingHosting = false }
         hostingError = nil
-        try await TrustedNetworks.shared.requireTrust()
+        if trustAlreadyRefreshed {
+            try TrustedNetworks.shared.requireCurrentTrust()
+        } else {
+            try await TrustedNetworks.shared.requireTrust()
+        }
         guard generation == hostingGeneration else { throw CancellationError() }
         reloadConfigurationFromDefaults()
         if configuration.requireAuthentication, try LocalCastPasswordStore.host.load() == nil {
@@ -404,6 +449,7 @@ class LocalCastService: ObservableObject {
         }
         // Let any in-flight stop release port 5904 before rebinding.
         await stopTask?.value
+        guard generation == hostingGeneration, !Task.isCancelled else { throw CancellationError() }
         stopTask = nil
 
         currentHostTarget = target
@@ -650,7 +696,8 @@ class LocalCastService: ObservableObject {
     }
 
     func stopHosting() {
-        let hadRecovery = pendingRecovery != nil || wakeRecoveryTask != nil
+        let hadRecovery = isRecoveringHosting
+        cancelAutoHost()
         pendingRecovery = nil
         wakeRecoveryGeneration &+= 1
         wakeRecoveryTask?.cancel()

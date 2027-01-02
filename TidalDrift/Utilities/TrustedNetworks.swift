@@ -41,7 +41,7 @@ struct TrustedNetwork: Codable, Equatable, Hashable {
 }
 
 struct MetalRoute: Equatable {
-    let network: TrustedNetwork
+    var network: TrustedNetwork
     let source: String
     let interface: String
     var additionalSources: [String] = []
@@ -159,30 +159,23 @@ struct NetworkInventory: Equatable {
     }
 
     static func gateways(table: String) -> [(String, String, String)] {
-        let entries = table.split(separator: "\n").map { $0.split(whereSeparator: \.isWhitespace) }
-        return entries.compactMap { fields in
-            guard fields.count >= 4, fields[0] == "default", fields[3].hasPrefix("en"),
-                  NetworkUtils.isLocalNetworkAddress(String(fields[1])),
-                  let entry = entries.first(where: {
-                      $0.count >= 4 && $0[0] == fields[1] && $0[3] == fields[3] && $0[1].contains(":")
-                  }) else { return nil }
-            let parts = entry[1].split(separator: ":", omittingEmptySubsequences: false)
-            guard parts.count == 6 else { return nil }
-            let bytes = parts.compactMap { UInt8($0, radix: 16) }
-            guard bytes.count == 6, bytes[0] & 1 == 0, bytes.contains(where: { $0 != 0 }) else { return nil }
-            return (String(fields[3]), String(fields[1]), bytes.map { String(format: "%02x", $0) }.joined(separator: ":"))
+        let routes = GatewayDetection.RouteTable(table)
+        return routes.defaults.compactMap { name, gateway in
+            routes.mac(for: gateway, on: name).map { (name, gateway, $0) }
         }
     }
 
     static func read(_ saved: [TrustedNetwork], routingTable: String? = nil) -> Self {
         var result = Self()
-        let table = routingTable ?? ShellExecutor.execute(executable: "/usr/sbin/netstat", arguments: ["-rn", "-f", "inet"], timeout: 2).output
         let addresses = LocalLink.addresses()
-        for (name, ip, mac) in gateways(table: table) {
-            guard let link = addresses[name], link.contains(ip) else { continue }
-            let network = TrustedNetwork(gateway: ip, mac: mac, mask: link.mask, vpn: nil)
-            result.home.append(.init(network: network, source: link.address, interface: name))
-        }
+        let table = GatewayDetection.RouteTable(routingTable ?? GatewayDetection.routingTable())
+        let routers = routingTable == nil ? GatewayDetection.systemRouters(addresses: addresses) : [:]
+        let candidates = GatewayDetection.candidates(addresses: addresses, routers: routers, table: table)
+        result.home = GatewayDetection.routes(
+            candidates: candidates, table: table,
+            resolve: { if routingTable == nil { GatewayDetection.resolve($0) } },
+            recheck: { routingTable == nil ? GatewayDetection.RouteTable(GatewayDetection.routingTable()) : table }
+        )
         for wifi in CWWiFiClient.shared().interfaces() ?? [] {
             guard let name = wifi.interfaceName, addresses[name] != nil else { continue }
             result.wifiInterfaces.insert(name)
@@ -285,6 +278,25 @@ final class TrustedNetworks: ObservableObject {
         if monitorChanges { Task { await refresh() } }
     }
 
+    /// A rename is cosmetic. Mutate the latest matching saved profile rather
+    /// than writing settings from the row's possibly stale copy.
+    func rename(_ network: TrustedNetwork, to name: String) {
+        guard let index = saved.firstIndex(where: { $0.matches(network) }) else { return }
+        let label = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        let newName = label.isEmpty ? nil : label
+        guard saved[index].name != newName else { return }
+        saved[index].name = newName
+        let renamed = saved[index]
+        defaults.set(try? JSONEncoder().encode(saved), forKey: key)
+        if var active, active.network.matches(renamed) {
+            active.network.name = newName
+            setActiveRoute(active)
+        }
+        if suspendedRoute?.network.matches(renamed) == true {
+            suspendedRoute?.network.name = newName
+        }
+    }
+
     func trust(_ selected: DetectedLAN) {
         guard !checking else { return }
         checking = true
@@ -385,6 +397,10 @@ final class TrustedNetworks: ObservableObject {
 
     func requireTrust() async throws {
         await refresh()
+        try requireCurrentTrust()
+    }
+
+    func requireCurrentTrust() throws {
         guard active != nil else {
             throw LocalCastError.connectionFailed("LocalCast is blocked on this network. Trust this network in the menu bar or Settings → Security.")
         }

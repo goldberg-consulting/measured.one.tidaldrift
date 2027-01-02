@@ -1,30 +1,22 @@
 import Foundation
 import OSLog
 
-/// Keeps the home LAN subnet routed directly over the physical interface so
-/// TidalDrift (and other local) traffic bypasses a full-tunnel VPN (e.g. Palo
-/// Alto GlobalProtect) while at home. It installs a small root LaunchDaemon
-/// that adds a subnet route pinned to the physical interface; longest-prefix
-/// match makes it win over the VPN's broader routes, and the daemon re-asserts
-/// it every 15s and on network changes (the VPN watchdog can reclaim routes).
-///
-/// The daemon only fires when the recorded home subnet AND gateway MAC are
-/// present, so it is inert on other networks. Install/remove each take one
-/// admin authorization; afterward the daemon runs as root on its own.
-///
-/// Mirrors the standalone `unas-direct-route` utility, whole-subnet scope.
+/// Manages the existing opt-in home LAN route. The daemon only adds a missing
+/// route when the recorded interface, subnet, and gateway MAC are present.
+/// It leaves routes managed by macOS, the VPN, or another tool untouched.
 final class LocalDirectRouteService {
     static let shared = LocalDirectRouteService()
     private let logger = Logger(subsystem: "com.tidaldrift", category: "DirectRoute")
 
     static let label = "com.tidaldrift.direct-route"
+    private static let scriptMarker = "# TidalDrift Direct Route v2"
     /// Root-owned home for the daemon script. /usr/local/bin is admin-user
     /// writable on Homebrew Macs, so a script there that root runs every 15 s
     /// is a promptless root escalation for any process running as that user.
     /// /Library/PrivilegedHelperTools is root:wheel 755 by convention.
     private let binDirectory = "/Library/PrivilegedHelperTools"
     private var binPath: String { "\(binDirectory)/tidaldrift-direct-route.sh" }
-    /// Location used by earlier builds; removed on disable and on re-enable.
+    /// Location used by earlier builds; never executed as part of removal.
     private let legacyBinPath = "/usr/local/bin/tidaldrift-direct-route.sh"
     private var plistPath: String { "/Library/LaunchDaemons/\(Self.label).plist" }
 
@@ -32,23 +24,59 @@ final class LocalDirectRouteService {
     private let gatewayKey = "directRouteGateway"
 
     struct HomeNetwork {
-        let interface: String     // e.g. en0
-        let ipv4: String          // e.g. 192.168.1.50
-        let subnetCIDR: String    // e.g. 192.168.1.0/24
-        let subnetPrefix: String  // e.g. 192.168.1.
-        let gatewayIP: String     // e.g. 192.168.1.1
-        let gatewayMAC: String    // e.g. aa:bb:cc:dd:ee:ff (as `arp` prints it)
+        let interface: String
+        let subnet: String
+        let mask: String
+        let prefix: Int
+        let gatewayIP: String
+        let gatewayMAC: String
+        var subnetCIDR: String { "\(subnet)/\(prefix)" }
+        var hexMask: String { String(format: "0x%08x", UInt32.max << (32 - prefix)) }
+
+        init?(route: MetalRoute) {
+            guard GatewayDetection.isLANInterface(route.interface),
+                  let address = Self.ipv4(route.source), let gateway = Self.ipv4(route.network.gateway),
+                  let bits = Self.ipv4(route.network.mask), let mac = GatewayDetection.canonicalMAC(route.network.mac)
+            else { return nil }
+            let prefix = bits.nonzeroBitCount
+            guard (1...30).contains(prefix), UInt32.max << (32 - prefix) == bits else { return nil }
+            let network = address & bits
+            let broadcast = network | ~bits
+            guard gateway != address, network < gateway, gateway < broadcast,
+                  network < address, address < broadcast,
+                  // Keep the entire route inside one RFC 1918 range.
+                  [(0x0a000000, 0x0affffff), (0xac100000, 0xac1fffff), (0xc0a80000, 0xc0a8ffff)]
+                    .contains(where: { network >= $0.0 && broadcast <= $0.1 }) else { return nil }
+            interface = route.interface
+            self.prefix = prefix
+            subnet = Self.dotted(network)
+            mask = Self.dotted(bits)
+            gatewayIP = Self.dotted(gateway)
+            gatewayMAC = mac
+        }
+
+        private static func ipv4(_ text: String) -> UInt32? {
+            var value = in_addr()
+            guard inet_pton(AF_INET, text, &value) == 1 else { return nil }
+            let number = UInt32(bigEndian: value.s_addr)
+            return text == dotted(number) ? number : nil
+        }
+
+        private static func dotted(_ value: UInt32) -> String {
+            [24, 16, 8, 0].map { String((value >> $0) & 255) }.joined(separator: ".")
+        }
     }
 
     struct Status {
         let installed: Bool
+        let needsReenable: Bool
         let subnet: String?
         /// Interface the home gateway currently routes through (en* = direct,
         /// utun* = still in the VPN tunnel), or nil if unknown / away.
         let routingInterface: String?
         var isActive: Bool {
             guard let iface = routingInterface else { return false }
-            return !iface.hasPrefix("utun")
+            return !needsReenable && GatewayDetection.isLANInterface(iface)
         }
     }
 
@@ -58,102 +86,57 @@ final class LocalDirectRouteService {
         let subnet = UserDefaults.standard.string(forKey: subnetKey)
         var iface: String?
         if let gateway = UserDefaults.standard.string(forKey: gatewayKey),
-           let out = run("/sbin/route", ["-n", "get", gateway])?.out {
-            iface = value(of: "interface", in: out)
+           NetworkUtils.isLocalNetworkAddress(gateway) {
+            let result = ShellExecutor.execute(executable: "/sbin/route", arguments: ["-n", "get", gateway], timeout: 2)
+            if result.exitCode == 0 { iface = value(of: "interface", in: result.output) }
         }
-        return Status(installed: isInstalled, subnet: subnet, routingInterface: iface)
+        let installed = isInstalled
+        let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: binPath))
+        defer { try? handle?.close() }
+        let header = (try? handle?.read(upToCount: 128)) ?? Data()
+        let current = String(bytes: header, encoding: .utf8)?.hasPrefix("#!/bin/bash\n\(Self.scriptMarker)\n") == true
+        return Status(installed: installed, needsReenable: installed && !current, subnet: subnet, routingInterface: iface)
     }
 
     // MARK: - Detection (user level)
 
-    /// Find the physical LAN interface, its IPv4, the /24 subnet, and the gateway
-    /// + its MAC. Deliberately does NOT use the default route: behind a
-    /// full-tunnel VPN the default route is the tunnel (utun), while the physical
-    /// interface still holds its home IP. We scan physical interfaces directly so
-    /// detection works even while the VPN is up (the whole point of this tool).
-    func detectHomeNetwork() -> HomeNetwork? {
-        guard let (iface, ip) = physicalPrivateInterface() else { return nil }
-        let octets = ip.split(separator: ".")
-        guard octets.count == 4 else { return nil }
-        let prefix = "\(octets[0]).\(octets[1]).\(octets[2])."
-        let cidr = "\(prefix)0/24"
-
-        // Home gateway from this interface's DHCP lease (still correct with the
-        // VPN up), falling back to the conventional .1 of the subnet.
-        var gateway = "\(prefix)1"
-        if let router = run("/usr/sbin/ipconfig", ["getoption", iface, "router"])?.out
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           NetworkUtils.isValidIPAddress(router) {
-            gateway = router
-        }
-
-        // Gateway MAC (best effort), captured in the same format `arp` prints so
-        // the daemon's comparison against live `arp` output matches.
-        // Only a well-formed MAC is accepted: the value is interpolated into a
-        // script that runs as root, and an unresolved entry prints
-        // "(incomplete)" here.
-        var mac = ""
-        if let arp = run("/usr/sbin/arp", ["-n", gateway])?.out,
-           let at = arp.range(of: " at "),
-           let candidate = arp[at.upperBound...].split(separator: " ").first.map(String.init),
-           candidate.range(of: #"^[0-9a-fA-F]{1,2}(:[0-9a-fA-F]{1,2}){5}$"#, options: .regularExpression) != nil {
-            mac = candidate
-        }
-
-        return HomeNetwork(interface: iface, ipv4: ip, subnetCIDR: cidr,
-                           subnetPrefix: prefix, gatewayIP: gateway, gatewayMAC: mac)
-    }
-
-    /// A physical (en*) interface currently holding a private, non-link-local
-    /// IPv4. Prefers en0. Ignores VPN (utun/ipsec) and virtual interfaces.
-    private func physicalPrivateInterface() -> (iface: String, ip: String)? {
-        var result: (String, String)?
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
-        defer { freeifaddrs(ifaddr) }
-
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = ptr {
-            let ifa = cur.pointee
-            ptr = ifa.ifa_next
-            guard ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let name = String(cString: ifa.ifa_name)
-            guard name.hasPrefix("en") else { continue }  // Wi-Fi / Ethernet only
-
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            getnameinfo(ifa.ifa_addr, socklen_t(ifa.ifa_addr.pointee.sa_len),
-                        &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-            let ip = String(cString: host)
-            guard NetworkUtils.isLocalNetworkAddress(ip), !ip.hasPrefix("169.254.") else { continue }
-
-            if name == "en0" { return (name, ip) }
-            if result == nil { result = (name, ip) }
-        }
-        return result
+    func detectHomeNetwork() async -> HomeNetwork? {
+        await Task.detached {
+            let matches = NetworkInventory.read([]).home.compactMap(HomeNetwork.init(route:))
+            return matches.first(where: { $0.interface == "en0" }) ?? matches.first
+        }.value
     }
 
     // MARK: - Enable / disable (privileged)
 
     @discardableResult
     func enable(_ home: HomeNetwork) async -> Bool {
-        let scriptB64 = Data(makeDaemonScript(home).utf8).base64EncodedString()
+        let scriptB64 = Data(Self.makeDaemonScript(home).utf8).base64EncodedString()
         let plistB64 = Data(makePlist().utf8).base64EncodedString()
 
-        // Root creates the files itself from inline base64 (no user-owned
-        // executable is run as root), then loads the daemon. base64 contains
-        // only [A-Za-z0-9+/=], so there are no quotes to escape.
-        let command = [
-            "install -d -o root -g wheel -m 755 \(binDirectory)",
-            "rm -f \(legacyBinPath)",
-            "printf %s '\(scriptB64)' | base64 -D > \(binPath)",
-            "chmod 755 \(binPath)",
-            "chown root:wheel \(binPath)",
-            "printf %s '\(plistB64)' | base64 -D > \(plistPath)",
-            "chown root:wheel \(plistPath)",
-            "chmod 644 \(plistPath)",
-            "launchctl bootout system/\(Self.label) 2>/dev/null; launchctl bootstrap system \(plistPath)",
-            "launchctl enable system/\(Self.label)"
-        ].joined(separator: " && ")
+        // Stage both files as root. An older install must be turned off first.
+        // No user-owned executable or preference is used by the root command.
+        let command = """
+        set -eu
+        export PATH=/usr/sbin:/sbin:/usr/bin:/bin
+        test ! -e '\(plistPath)'
+        install -d -o root -g wheel -m 755 '\(binDirectory)'
+        dir="$(mktemp -d '\(binDirectory)/.tidaldrift-route.XXXXXX')"
+        trap 'rm -rf "$dir"' EXIT
+        printf %s '\(scriptB64)' | base64 -D > "$dir/script"
+        printf %s '\(plistB64)' | base64 -D > "$dir/plist"
+        chown root:wheel "$dir/script" "$dir/plist"
+        chmod 755 "$dir/script"
+        chmod 644 "$dir/plist"
+        mv -f "$dir/script" '\(binPath)'
+        mv -f "$dir/plist" '\(plistPath)'
+        if ! launchctl enable 'system/\(Self.label)' || ! launchctl bootstrap system '\(plistPath)'; then
+            if ! launchctl print 'system/\(Self.label)' >/dev/null 2>&1; then
+                rm -f '\(plistPath)' '\(binPath)'
+            fi
+            exit 1
+        fi
+        """
 
         let ok = await runAdmin(command)
         if ok {
@@ -166,76 +149,113 @@ final class LocalDirectRouteService {
 
     @discardableResult
     func disable() async -> Bool {
-        var parts = ["launchctl bootout system/\(Self.label) 2>/dev/null; rm -f \(plistPath) \(binPath) \(legacyBinPath)"]
-        // The stored subnet is interpolated into a root shell command, and
-        // UserDefaults is writable by any process running as this user, so it
-        // is re-validated as a plain a.b.c.d/nn before use.
-        if let subnet = UserDefaults.standard.string(forKey: subnetKey),
-           subnet.range(of: #"^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$"#, options: .regularExpression) != nil {
-            parts.append("route -n delete -net \(subnet) 2>/dev/null")
+        let ok = await runAdmin("""
+        set -eu
+        export PATH=/usr/sbin:/sbin:/usr/bin:/bin
+        if launchctl print 'system/\(Self.label)' >/dev/null 2>&1; then
+            launchctl bootout 'system/\(Self.label)'
+        fi
+        if test -f '\(binPath)' && test ! -L '\(binPath)' &&
+            test "$(stat -f '%u:%Sp' '\(binPath)')" = '0:-rwxr-xr-x' &&
+            grep -Fxq '\(Self.scriptMarker)' '\(binPath)'; then
+            /bin/bash '\(binPath)' --remove
+        fi
+        rm -f '\(plistPath)' '\(binPath)' '\(legacyBinPath)'
+        """)
+        if ok {
+            UserDefaults.standard.removeObject(forKey: subnetKey)
+            UserDefaults.standard.removeObject(forKey: gatewayKey)
+            logger.info("Direct routing disabled")
         }
-        parts.append("true")
-        let ok = await runAdmin(parts.joined(separator: "; "))
-        if ok { logger.info("Direct routing disabled") }
         return ok
     }
 
     // MARK: - Daemon templates
 
-    private func makeDaemonScript(_ home: HomeNetwork) -> String {
-        """
+    static func makeDaemonScript(_ home: HomeNetwork) -> String {
+        #"""
         #!/bin/bash
-        # Managed by TidalDrift. Pins the home subnet to the physical interface
-        # so local traffic bypasses a full-tunnel VPN, only while on this network.
+        \#(scriptMarker)
         set -u
         export PATH=/usr/sbin:/sbin:/usr/bin:/bin
+        export LC_ALL=C
 
-        DESTS=( "\(home.subnetCIDR)" )
-        HOME_SUBNET_PREFIX="\(home.subnetPrefix)"
-        HOME_GATEWAY_IP="\(home.gatewayIP)"
-        HOME_GATEWAY_MAC="\(home.gatewayMAC)"
-        LOG="/var/log/tidaldrift-direct-route.log"
+        IFACE='\#(home.interface)'
+        SUBNET='\#(home.subnet)'
+        CIDR='\#(home.subnetCIDR)'
+        MASK='\#(home.mask)'
+        HEXMASK='\#(home.hexMask)'
+        PREFIX='\#(home.prefix)'
+        GATEWAY='\#(home.gatewayIP)'
+        MAC='\#(home.gatewayMAC)'
 
-        log() { echo "$(date '+%Y-%m-%dT%H:%M:%S') $*" >>"$LOG" 2>/dev/null; }
+        \#(daemonFunctions)
 
-        find_home_iface() {
-          local iface=""
-          while IFS= read -r line; do
-            case "$line" in
-              [a-z]*:*) iface="${line%%:*}" ;;
-              *"inet ${HOME_SUBNET_PREFIX}"*)
-                case "$iface" in
-                  utun*|lo*|gif*|stf*|bridge*|"") : ;;
-                  *) echo "$iface"; return 0 ;;
-                esac
-                ;;
-            esac
-          done < <(ifconfig)
-          return 1
+        case "${1-}" in
+          --remove)
+            # A user-requested uninstall may happen away from home. Delete
+            # only our marked route; the normal kernel/VPN route was never removed.
+            if exact_route 1; then route -n delete -net "$CIDR" -interface "$IFACE"; fi
+            ;;
+          "")
+            home_subnet_present && gateway_mac_ok || exit 0
+            exact_route 0 && exit 0
+            route -n add -net "$CIDR" -interface "$IFACE" -proto1 -proto2
+            ;;
+          *) exit 2 ;;
+        esac
+        """#
+    }
+
+    private static let daemonFunctions = #"""
+        home_subnet_present() {
+          ifconfig "$IFACE" inet 2>/dev/null |
+            awk -v subnet="$SUBNET" -v mask="$HEXMASK" -v prefix="$PREFIX" '
+              function ipv4(s,  a) {
+                if (split(s, a, /[.]/) != 4) return -1
+                return ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
+              }
+              NR == 1 { up = ($0 ~ /[<,]UP[,>]/) }
+              $1 == "inet" && $3 == "netmask" && $4 == mask {
+                size = 2 ^ (32 - prefix)
+                if (int(ipv4($2) / size) * size == ipv4(subnet)) found = 1
+              }
+              END { exit !(up && found) }
+            '
         }
 
         gateway_mac_ok() {
-          [ -z "$HOME_GATEWAY_MAC" ] && return 0
-          local mac
-          mac="$(arp -n "$HOME_GATEWAY_IP" 2>/dev/null | awk '{print $4}' | head -1)"
-          [ "$mac" = "$HOME_GATEWAY_MAC" ]
+          arp -n -i "$IFACE" "$GATEWAY" 2>/dev/null |
+            awk -v iface="$IFACE" -v gateway="($GATEWAY)" -v expected="$MAC" '
+              $2 == gateway && $3 == "at" && $5 == "on" && $6 == iface {
+                if (split(tolower($4), bytes, ":") != 6) next
+                actual = ""
+                for (i = 1; i <= 6; i++) {
+                  if (bytes[i] !~ /^[0-9a-f][0-9a-f]?$/) next
+                  actual = actual (i == 1 ? "" : ":") (length(bytes[i]) == 1 ? "0" : "") bytes[i]
+                }
+                if (actual == expected) found = 1
+              }
+              END { exit !found }
+            '
         }
 
-        IFACE="$(find_home_iface)" || { log "not on home network; no changes"; exit 0; }
-
-        if ! gateway_mac_ok; then
-          log "home subnet present on $IFACE but gateway MAC mismatch; skipping"
-          exit 0
-        fi
-
-        for d in "${DESTS[@]}"; do
-          route -n delete -net "$d" >/dev/null 2>&1
-          route -n add -net "$d" -interface "$IFACE" >/dev/null 2>&1
-        done
-
-        log "pinned direct via $IFACE: ${DESTS[*]}"
-        """
-    }
+        # Darwin's -net get supplies the destination and mask of the candidate
+        # route. The two protocol bits mark only routes this daemon installed.
+        exact_route() {
+          route -n get -net "$CIDR" 2>/dev/null |
+            awk -v subnet="$SUBNET" -v mask="$MASK" -v iface="$IFACE" -v owned="$1" '
+              $1 == "destination:" { dest = $2 }
+              $1 == "mask:" { bits = $2 }
+              $1 == "interface:" { link = $2 }
+              $1 == "flags:" {
+                ours = ($2 ~ /[<,]PROTO1[,>]/ && $2 ~ /[<,]PROTO2[,>]/ &&
+                        $2 ~ /[<,]STATIC[,>]/ && $2 !~ /[<,]GATEWAY[,>]/)
+              }
+              END { exit !(dest == subnet && bits == mask && (!owned || (link == iface && ours))) }
+            '
+        }
+        """#
 
     private func makePlist() -> String {
         """
@@ -274,31 +294,7 @@ final class LocalDirectRouteService {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let source = "do shell script \"\(escaped)\" with administrator privileges"
-        return await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = self.run("/usr/bin/osascript", ["-e", source])
-                cont.resume(returning: result?.code == 0)
-            }
-        }
-    }
-
-    @discardableResult
-    private func run(_ path: String, _ args: [String]) -> (code: Int32, out: String)? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = args
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
-        } catch {
-            logger.error("run \(path, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
+        return await Task.detached { ShellExecutor.osascript(source).exitCode == 0 }.value
     }
 
     /// Extract `key: value` from `route get` / `ifconfig`-style output.
