@@ -194,7 +194,7 @@ private struct Home: View {
                                 Text("Connect by address").font(.headline)
                                 Picker("Protocol", selection: $manualMode) {
                                     ForEach(ConnectionMode.allCases) { mode in
-                                        Text(mode.homeTitle).tag(mode)
+                                        Text(mode.title).tag(mode)
                                     }
                                 }
                                 .pickerStyle(.segmented)
@@ -317,7 +317,7 @@ private struct Home: View {
             if let route = manualRoute, let parsed = parsedManual {
                 let portNote = manualMode == .screenSharing ? " (TCP \(parsed.port))" : ""
                 if route.kind == .vpn {
-                    Text("Will connect via \(manualMode.homeTitle)\(portNote) over VPN (\(route.source)).")
+                    Text("Will connect via \(manualMode.title)\(portNote) over VPN (\(route.source)).")
                         .font(.footnote).foregroundStyle(.teal)
                 } else {
                     Text("On your local subnet via \(route.source)\(portNote).")

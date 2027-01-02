@@ -1,9 +1,5 @@
 import SwiftUI
 
-extension ConnectionMode {
-    var homeTitle: String { self == .metal ? "LocalCast" : title }
-}
-
 struct LoginRequest: Identifiable {
     let id = UUID()
     let target: ConnectionTarget
@@ -91,7 +87,7 @@ struct LoginView: View {
             moveFrom = source
         }
         if focusField {
-            if mode == .screenSharing && username.isEmpty && !stored && !rejected {
+            if mode == .screenSharing && username.isEmpty && password.isEmpty {
                 focus = .username
             } else {
                 focus = password.isEmpty ? .password : nil
@@ -109,7 +105,7 @@ struct LoginView: View {
             Form {
                 Section {
                     Picker("Connection", selection: $mode) {
-                        ForEach(ConnectionMode.allCases) { item in Text(item.homeTitle).tag(item) }
+                        ForEach(ConnectionMode.allCases) { item in Text(item.title).tag(item) }
                     }
                     .pickerStyle(.segmented)
                     Text(address).monospacedDigit()
@@ -120,7 +116,7 @@ struct LoginView: View {
                     if case let .confirmMove(previous) = request.target.access {
                         Text("Address changed from \(previous) to \(address). Verify the new address on your Mac.")
                         if moveFrom != nil {
-                            Button("Use saved \(mode.homeTitle) login…") { confirmMove = true }
+                            Button("Use saved \(mode.title) login…") { confirmMove = true }
                         }
                     } else if request.target.access == .manualOnly {
                         Text("A different computer is using this address. Verify it before signing in.")
@@ -161,7 +157,7 @@ struct LoginView: View {
                         if port == nil { Text("Enter a port from 1 to 65535.") }
                     }
                 }
-                Button("Connect via \(mode.homeTitle)", action: submit)
+                Button("Connect via \(mode.title)", action: submit)
                     .disabled(port == nil || (mode == .metal && password.isEmpty))
             }
             .navigationTitle(request.target.name).navigationBarTitleDisplayMode(.inline)
@@ -178,7 +174,7 @@ struct LoginView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { source in
-                Text("Only continue if you verified this Mac. This sends the saved \(mode.homeTitle) login from \(source) to \(address) and moves it in Keychain after connecting.")
+                Text("Only continue if you verified this Mac. This sends the saved \(mode.title) login from \(source) to \(address) and moves it in Keychain after connecting.")
             }
         }
     }
