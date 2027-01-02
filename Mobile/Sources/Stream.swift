@@ -226,25 +226,41 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private var lastStats = 0.0
     private var rttMilliseconds = 0.0
     private var timer: DispatchSourceTimer?
-    private var activeRoute: MobileLAN.Route?
+    private let preferLAN: Bool
+    private var lanOverrideToken: MobileLAN.LANOverrideToken?
+    private var routeMonitor: MobileLAN.RouteMonitor?
     private var routeKind: MobileLAN.Route.Kind = .lan
     private var vpnSource: String?
 
-    init(address: String, hostName: String = "Mac", password: String, remember: Bool) {
+    init(address: String, hostName: String = "Mac", password: String, remember: Bool, preferLAN: Bool = false) {
         self.password = password
         self.remember = remember
+        self.preferLAN = preferLAN
         self.endpoint = .hostPort(host: .init(address), port: 5904)
         super.init(address: address, port: 5904, hostName: hostName, mode: .metal)
+    }
+
+    deinit {
+        if let token = lanOverrideToken {
+            MobileLAN.endLANOverride(token)
+        }
     }
 
     override func start() {
         worker.async { [self] in
             guard phase == .idle else { return }
-            guard let route = MobileLAN.route(for: address) else {
+            if preferLAN {
+                lanOverrideToken = MobileLAN.beginLANOverride(for: address)
+                if lanOverrideToken == nil {
+                    end("Local Wi-Fi route to \(address) is no longer available.")
+                    return
+                }
+            }
+            guard let route = MobileLAN.route(for: address, preferLAN: preferLAN) else {
                 end("Join the same Wi-Fi subnet or connect your VPN to reach your Mac.")
                 return
             }
-            activeRoute = route
+            routeMonitor = MobileLAN.RouteMonitor(initialRoute: route)
             routeKind = route.kind
             vpnSource = route.kind == .vpn ? route.source : nil
             DispatchQueue.main.async {
@@ -272,17 +288,10 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     }
 
     private func tick() {
-        let current = MobileLAN.route(for: address)
-        if let initial = activeRoute, let reason = MobileLAN.routeChangeReason(from: initial, to: current) {
+        if let reason = routeMonitor?.check(for: address, preferLAN: preferLAN) {
             end(reason)
             return
         }
-        guard let current else {
-            end(routeKind == .vpn ? "VPN connection lost." : "Local network changed.")
-            return
-        }
-        routeKind = current.kind
-        if current.kind == .vpn { vpnSource = current.source }
         if phase == .watching {
             let wallTime = Date()
             guard wallTime.timeIntervalSince(lastReply) < 9 else { end("The Mac stopped responding."); return }
@@ -679,6 +688,10 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         }
         phase = .ended
         password = ""
+        if let token = lanOverrideToken {
+            MobileLAN.endLANOverride(token)
+            lanOverrideToken = nil
+        }
         timer?.cancel()
         timer = nil
         buffer.reset()

@@ -13,6 +13,7 @@ private struct LoginRequest: Identifiable {
     let initialMode: ConnectionMode
     let initialPort: UInt16
     var replacingPassword = false
+    var preferLAN = false
 }
 
 @main
@@ -77,11 +78,19 @@ private struct Home: View {
     }
 
     private func openLogin(
-        for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil, replacingPassword: Bool = false
+        for mac: Discovery.Mac,
+        mode: ConnectionMode,
+        port: UInt16? = nil,
+        replacingPassword: Bool = false,
+        preferLAN: Bool = false
     ) {
         let resolvedPort = port ?? mac.screenSharingPort
         loginRequest = LoginRequest(
-            mac: mac, initialMode: mode, initialPort: resolvedPort, replacingPassword: replacingPassword
+            mac: mac,
+            initialMode: mode,
+            initialPort: resolvedPort,
+            replacingPassword: replacingPassword,
+            preferLAN: preferLAN
         )
     }
 
@@ -248,7 +257,7 @@ private struct Home: View {
         .sheet(item: $loginRequest) { req in
             Login(
                 mac: req.mac,
-                route: MobileLAN.route(for: req.mac.address),
+                route: MobileLAN.route(for: req.mac.address, preferLAN: req.preferLAN),
                 initialMode: req.initialMode,
                 initialPort: req.initialPort,
                 replacingPassword: req.replacingPassword,
@@ -258,7 +267,8 @@ private struct Home: View {
                         address: req.mac.address,
                         hostName: req.mac.name,
                         password: password,
-                        remember: save
+                        remember: save,
+                        preferLAN: req.preferLAN
                     )
                 },
                 connectScreenSharing: { port, username, password, save in
@@ -269,7 +279,8 @@ private struct Home: View {
                         hostName: req.mac.name,
                         username: username,
                         password: password,
-                        remember: save
+                        remember: save,
+                        preferLAN: req.preferLAN
                     )
                 }
             )
@@ -479,22 +490,11 @@ private struct Home: View {
         .buttonStyle(.plain)
         .contextMenu {
             if !mac.services.isEmpty && MobileLAN.hasOverlappingLANRoute(for: mac.address) {
-                if !MobileLAN.prefersLAN(for: mac.address) {
-                    Button {
-                        MobileLAN.setPreferLAN(true, for: mac.address)
-                        discovery.reEvaluateRoutes()
-                        let mode: ConnectionMode = mac.ready ? .metal : (mac.screenSharingReady ? .screenSharing : .metal)
-                        openLogin(for: mac, mode: mode)
-                    } label: {
-                        Label("Connect over Wi-Fi", systemImage: "wifi")
-                    }
-                } else {
-                    Button {
-                        MobileLAN.setPreferLAN(false, for: mac.address)
-                        discovery.reEvaluateRoutes()
-                    } label: {
-                        Label("Use Default VPN Route", systemImage: "network.badge.shield.half.filled")
-                    }
+                Button {
+                    let mode: ConnectionMode = mac.ready ? .metal : (mac.screenSharingReady ? .screenSharing : .metal)
+                    openLogin(for: mac, mode: mode, preferLAN: true)
+                } label: {
+                    Label("Connect over Wi-Fi", systemImage: "wifi")
                 }
             }
             Button {

@@ -27,7 +27,7 @@ struct ShareScreen: View {
     }
 
     private var currentRoute: MobileLAN.Route? {
-        MobileLAN.route(for: trimmedAddress)
+        MobileLAN.sharingRoute(for: trimmedAddress)
     }
 
     private var blockingReason: String? {
@@ -131,7 +131,7 @@ struct ShareScreen: View {
         if let reason = MobileLAN.shareBlockingReason(
             address: trimmedAddress,
             code: password,
-            route: MobileLAN.route(for: trimmedAddress),
+            route: MobileLAN.sharingRoute(for: trimmedAddress),
             alphabet: MobileMirror.alphabet
         ) {
             error = reason

@@ -104,33 +104,77 @@ enum MobileLAN {
             host != 0 && host != ~mask && peer >> 24 != 127 && peer >> 28 < 14
     }
 
-    private static let preferLANLock = NSLock()
-    private static var preferredLANAddresses: Set<String> = []
+    struct LANOverrideToken: Equatable, Hashable {
+        fileprivate let id = UUID()
+    }
 
-    static func setPreferLAN(_ prefer: Bool, for ip: String) {
+    private struct ScopedLANOverride {
+        let token: LANOverrideToken
+        let address: String
+        let expectedLANInterface: String
+        let expectedLANSource: String
+    }
+
+    private static let overrideLock = NSLock()
+    private static var activeLANOverrides: [LANOverrideToken: ScopedLANOverride] = [:]
+
+    /// Registers a scoped LAN override for a single connection attempt, pinned to the
+    /// currently active same-subnet LAN interface and source IP. Moving to another LAN
+    /// interface or IP automatically invalidates the override even before `endLANOverride` runs.
+    @discardableResult
+    static func beginLANOverride(
+        for ip: String,
+        interfaces: [Interface],
+        routedSource: UInt32? = nil
+    ) -> LANOverrideToken? {
         let normalized = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidIPv4(normalized) else { return }
-        preferLANLock.lock()
-        if prefer {
-            preferredLANAddresses.insert(normalized)
-        } else {
-            preferredLANAddresses.remove(normalized)
+        guard isValidIPv4(normalized),
+              let lan = lanRoute(for: normalized, interfaces: interfaces, routedSource: routedSource)
+        else { return nil }
+        let token = LANOverrideToken()
+        let entry = ScopedLANOverride(
+            token: token,
+            address: normalized,
+            expectedLANInterface: lan.interface,
+            expectedLANSource: lan.source
+        )
+        overrideLock.lock()
+        activeLANOverrides[token] = entry
+        overrideLock.unlock()
+        return token
+    }
+
+    @discardableResult
+    static func beginLANOverride(for ip: String) -> LANOverrideToken? {
+        guard let peer = parseIPv4(ip) else { return nil }
+        let interfaces = currentInterfaces()
+        guard !interfaces.isEmpty else { return nil }
+        return beginLANOverride(for: ip, interfaces: interfaces, routedSource: kernelRouteSource(for: peer))
+    }
+
+    static func endLANOverride(_ token: LANOverrideToken) {
+        overrideLock.lock()
+        activeLANOverrides.removeValue(forKey: token)
+        overrideLock.unlock()
+    }
+
+    static func clearLANOverrides() {
+        overrideLock.lock()
+        activeLANOverrides.removeAll()
+        overrideLock.unlock()
+    }
+
+    static func hasActiveLANOverride(for ip: String, interfaces: [Interface]) -> Bool {
+        let normalized = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        overrideLock.lock()
+        let matching = activeLANOverrides.values.filter { $0.address == normalized }
+        overrideLock.unlock()
+        guard !matching.isEmpty else { return false }
+        return matching.contains { entry in
+            interfaces.contains {
+                $0.isLAN && $0.name == entry.expectedLANInterface && $0.dottedAddress == entry.expectedLANSource
+            }
         }
-        preferLANLock.unlock()
-    }
-
-    static func prefersLAN(for ip: String) -> Bool {
-        let normalized = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        preferLANLock.lock()
-        let result = preferredLANAddresses.contains(normalized)
-        preferLANLock.unlock()
-        return result
-    }
-
-    static func clearLANPreferences() {
-        preferLANLock.lock()
-        preferredLANAddresses.removeAll()
-        preferLANLock.unlock()
     }
 
     static func activeLANInterfaces(in interfaces: [Interface]) -> [Interface] {
@@ -300,7 +344,7 @@ enum MobileLAN {
             for: ip,
             interfaces: interfaces,
             routedSource: kernelRouteSource(for: peer),
-            preferLAN: prefersLAN(for: ip)
+            preferLAN: false
         )
     }
 
@@ -351,16 +395,151 @@ enum MobileLAN {
         return Route(kind: .vpn, interface: fallback.name, source: fallback.dottedAddress)
     }
 
-    static func route(for ip: String) -> Route? {
+    static func route(for ip: String, preferLAN: Bool) -> Route? {
         guard let peer = parseIPv4(ip) else { return nil }
         let interfaces = currentInterfaces()
         guard !interfaces.isEmpty else { return nil }
         let routed = kernelRouteSource(for: peer)
-        return route(for: ip, interfaces: interfaces, routedSource: routed, preferLAN: prefersLAN(for: ip))
+        let useLAN = preferLAN || hasActiveLANOverride(for: ip, interfaces: interfaces)
+        return route(for: ip, interfaces: interfaces, routedSource: routed, preferLAN: useLAN)
+    }
+
+    static func route(for ip: String) -> Route? {
+        route(for: ip, preferLAN: false)
+    }
+
+    /// Preference-independent route lookup for Share My Screen (main app sheet,
+    /// iOS 27 ScreenCaptureKit sender, and iOS 17–26 ReplayKit broadcast extension).
+    /// Always ignores any viewer-scoped LAN override so preflight validation matches
+    /// the separate Broadcast Extension process identically.
+    static func sharingRoute(
+        for ip: String,
+        interfaces: [Interface],
+        routedSource: UInt32? = nil
+    ) -> Route? {
+        route(for: ip, interfaces: interfaces, routedSource: routedSource, preferLAN: false)
+    }
+
+    static func sharingRoute(for ip: String) -> Route? {
+        guard let peer = parseIPv4(ip) else { return nil }
+        let interfaces = currentInterfaces()
+        guard !interfaces.isEmpty else { return nil }
+        return sharingRoute(for: ip, interfaces: interfaces, routedSource: kernelRouteSource(for: peer))
     }
 
     static func source(for ip: String) -> String? {
         route(for: ip)?.source
+    }
+
+    enum RouteRecheck: Equatable {
+        case unchanged
+        case indeterminate
+        case changed(reason: String)
+    }
+
+    /// Distinguishes a confirmed mid-session route change or interface loss from a
+    /// transient failed kernel route probe (`routedSource == nil`) while the original
+    /// interface and source IP are still present.
+    static func recheckRoute(
+        for ip: String,
+        from initial: Route,
+        interfaces: [Interface],
+        routedSource: UInt32?,
+        preferLAN: Bool = false
+    ) -> RouteRecheck {
+        guard let peer = parseIPv4(ip) else {
+            return .changed(reason: routeChangeReason(from: initial, to: nil)!)
+        }
+
+        let initialPresent: Bool
+        switch initial.kind {
+        case .lan:
+            initialPresent = interfaces.contains {
+                $0.isLAN && $0.name == initial.interface && $0.dottedAddress == initial.source &&
+                accepts(peer, local: $0.address, mask: $0.mask)
+            }
+        case .vpn:
+            initialPresent = activeVPNInterfaces(in: interfaces).contains {
+                $0.name == initial.interface && $0.dottedAddress == initial.source
+            }
+        }
+
+        guard initialPresent else {
+            let current = route(for: ip, interfaces: interfaces, routedSource: routedSource, preferLAN: preferLAN)
+            return .changed(reason: routeChangeReason(from: initial, to: current) ?? (
+                initial.kind == .vpn
+                    ? "VPN connection lost. Reconnect once your VPN is back."
+                    : "Local network connection lost. Reconnect once you’re back on Wi-Fi or Ethernet."
+            ))
+        }
+
+        if initial.kind == .lan && preferLAN {
+            return .unchanged
+        }
+
+        guard let routedSource else {
+            if initial.kind == .lan && activeVPNInterfaces(in: interfaces).isEmpty {
+                return .unchanged
+            }
+            return .indeterminate
+        }
+
+        let current = route(for: ip, interfaces: interfaces, routedSource: routedSource, preferLAN: preferLAN)
+        if current == initial {
+            return .unchanged
+        }
+        return .changed(reason: routeChangeReason(from: initial, to: current)!)
+    }
+
+    /// Tracks consecutive indeterminate kernel probes on a live session so a single
+    /// transient probe failure does not disconnect a healthy stream while confirmed
+    /// route changes and interface losses fail immediately.
+    struct RouteMonitor {
+        let initialRoute: Route
+        let maxConsecutiveIndeterminate: Int
+        private(set) var consecutiveIndeterminate = 0
+
+        init(initialRoute: Route, maxConsecutiveIndeterminate: Int = 3) {
+            self.initialRoute = initialRoute
+            self.maxConsecutiveIndeterminate = max(1, maxConsecutiveIndeterminate)
+        }
+
+        mutating func evaluate(
+            for ip: String,
+            interfaces: [Interface],
+            routedSource: UInt32?,
+            preferLAN: Bool = false
+        ) -> String? {
+            switch MobileLAN.recheckRoute(
+                for: ip,
+                from: initialRoute,
+                interfaces: interfaces,
+                routedSource: routedSource,
+                preferLAN: preferLAN
+            ) {
+            case .unchanged:
+                consecutiveIndeterminate = 0
+                return nil
+            case .indeterminate:
+                consecutiveIndeterminate += 1
+                if consecutiveIndeterminate >= maxConsecutiveIndeterminate {
+                    return initialRoute.kind == .vpn
+                        ? "Could not confirm the VPN route (\(initialRoute.interface)). Reconnect to continue."
+                        : "Could not confirm the local network route (\(initialRoute.interface)). Reconnect to continue."
+                }
+                return nil
+            case .changed(let reason):
+                consecutiveIndeterminate = 0
+                return reason
+            }
+        }
+
+        mutating func check(for ip: String, preferLAN: Bool = false) -> String? {
+            let interfaces = MobileLAN.currentInterfaces()
+            let routed = MobileLAN.parseIPv4(ip).flatMap { MobileLAN.kernelRouteSource(for: $0) }
+            let effectivePreferLAN = preferLAN && MobileLAN.hasActiveLANOverride(for: ip, interfaces: interfaces)
+            return evaluate(for: ip, interfaces: interfaces, routedSource: routed, preferLAN: effectivePreferLAN)
+        }
     }
 
     /// Returns a clear user-facing disconnect reason if an active session's route is lost
@@ -465,7 +644,7 @@ enum MobileLAN {
             for: bare,
             interfaces: interfaces,
             routedSource: routedSource,
-            preferLAN: prefersLAN(for: bare)
+            preferLAN: hasActiveLANOverride(for: bare, interfaces: interfaces)
         ) else { return false }
         return bind(params, to: endpoint, route: selected)
     }

@@ -72,6 +72,153 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         let offSubnetHosts: Set<String>
     }
 
+    struct CandidateStore {
+        struct Entry: Equatable {
+            let name: String
+            let type: String
+            var ready: Bool
+            var hostName: String?
+            var peerId: String?
+            var displayName: String?
+            var port: UInt16?
+            var txtAddresses: [String] = []
+            var resolvedAddresses: [String] = []
+
+            var rawCandidate: RawCandidate {
+                var merged: [String] = []
+                var seen: Set<String> = []
+                for ip in txtAddresses + resolvedAddresses where seen.insert(ip).inserted {
+                    merged.append(ip)
+                }
+                return RawCandidate(
+                    name: name,
+                    type: type,
+                    ready: ready,
+                    hostName: hostName,
+                    peerId: peerId,
+                    displayName: displayName,
+                    candidateAddresses: merged,
+                    port: port
+                )
+            }
+        }
+
+        private(set) var entries: [Key: Entry] = [:]
+
+        mutating func applyTXT(key: Key, txt: [String: String]) {
+            let cast = key.type == "_tidaldrift-cast._udp"
+            let peerBeacon = key.type == "_tidaldrift._tcp"
+            var freshTXT: [String] = []
+            if (cast || peerBeacon), let ip = txt["ip"], MobileLAN.isValidIPv4(ip) {
+                freshTXT.append(ip)
+            }
+            if cast || peerBeacon {
+                freshTXT.append(contentsOf: Discovery.parseAddrsTXT(txt["addrs"]))
+            }
+
+            var entry = entries[key] ?? Entry(
+                name: key.name,
+                type: key.type,
+                ready: false,
+                hostName: nil,
+                peerId: nil,
+                displayName: nil,
+                port: nil
+            )
+            entry.txtAddresses = freshTXT
+            entry.peerId = txt["peerId"]
+            entry.displayName = txt["tdname"]
+            let portOK = entry.port == 5904 || (entry.port == nil && cast && txt["ip"] != nil)
+            entry.ready = cast && portOK && txt["auth"] != "0"
+
+            if entry.txtAddresses.isEmpty && entry.resolvedAddresses.isEmpty {
+                entries.removeValue(forKey: key)
+            } else {
+                entries[key] = entry
+            }
+        }
+
+        mutating func applyResolution(
+            key: Key,
+            hostName: String?,
+            port: UInt16?,
+            resolvedAddresses: [String],
+            txt: [String: String]?
+        ) {
+            let cast = key.type == "_tidaldrift-cast._udp"
+            let peerBeacon = key.type == "_tidaldrift._tcp"
+            let existing = entries[key]
+
+            let freshTXT: [String]
+            let peerId: String?
+            let displayName: String?
+            let authValue: String?
+            let hasTXTIP: Bool
+            if let txt {
+                var parsed: [String] = []
+                if (cast || peerBeacon), let ip = txt["ip"], MobileLAN.isValidIPv4(ip) {
+                    parsed.append(ip)
+                }
+                if cast || peerBeacon {
+                    parsed.append(contentsOf: Discovery.parseAddrsTXT(txt["addrs"]))
+                }
+                freshTXT = parsed
+                peerId = txt["peerId"]
+                displayName = txt["tdname"]
+                authValue = txt["auth"]
+                hasTXTIP = txt["ip"] != nil
+            } else {
+                freshTXT = existing?.txtAddresses ?? []
+                peerId = existing?.peerId
+                displayName = existing?.displayName
+                authValue = nil
+                hasTXTIP = !freshTXT.isEmpty
+            }
+
+            let validResolved = resolvedAddresses.filter { MobileLAN.isValidIPv4($0) }
+            let portOK = port == 5904 || (port == nil && cast && hasTXTIP)
+            let ready = cast && portOK && authValue != "0"
+
+            if freshTXT.isEmpty && validResolved.isEmpty {
+                entries.removeValue(forKey: key)
+            } else {
+                entries[key] = Entry(
+                    name: key.name,
+                    type: key.type,
+                    ready: ready,
+                    hostName: hostName,
+                    peerId: peerId,
+                    displayName: displayName,
+                    port: port,
+                    txtAddresses: freshTXT,
+                    resolvedAddresses: validResolved
+                )
+            }
+        }
+
+        mutating func clearTXT(for key: Key) {
+            guard var entry = entries[key] else { return }
+            entry.txtAddresses = []
+            if entry.resolvedAddresses.isEmpty {
+                entries.removeValue(forKey: key)
+            } else {
+                entries[key] = entry
+            }
+        }
+
+        mutating func remove(key: Key) {
+            entries.removeValue(forKey: key)
+        }
+
+        mutating func removeAll() {
+            entries.removeAll()
+        }
+
+        var allCandidates: [RawCandidate] {
+            entries.values.map(\.rawCandidate)
+        }
+    }
+
     struct Key: Hashable {
         let name: String
         let type: String
@@ -244,7 +391,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
 
     static func lanShareTargets(
         from hosts: [Mac],
-        routeLookup: (String) -> MobileLAN.Route? = { MobileLAN.route(for: $0) }
+        routeLookup: (String) -> MobileLAN.Route? = { MobileLAN.sharingRoute(for: $0) }
     ) -> [ShareTarget] {
         var targets: [ShareTarget] = []
         var seenAddresses: Set<String> = []
@@ -379,7 +526,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
     private var pathMonitor: NWPathMonitor?
     private var resolving: [Key: NetService] = [:]
     private var txtCache: [Key: [String: String]] = [:]
-    private var rawCandidates: [Key: RawCandidate] = [:]
+    private var candidateStore = CandidateStore()
     private var retryState = RetryState()
     private var retryWorkItems: [Key: DispatchWorkItem] = [:]
     private var lastLANInterfaces: [MobileLAN.Interface] = []
@@ -492,14 +639,16 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             liveKeys.insert(key)
             if case .bonjour(let txtRecord) = result.metadata {
                 let dict = txtRecord.dictionary
-                if !dict.isEmpty {
+                if dict.isEmpty {
+                    txtCache.removeValue(forKey: key)
+                } else {
                     txtCache[key] = dict
                 }
             }
             if let service = resolving[key], service.addresses?.isEmpty == false || service.port > 0 {
                 updateRecord(for: service, txtOverride: nil)
-            } else if let txt = txtCache[key] {
-                synthesizeRecordFromTXT(key: key, txt: txt)
+            } else {
+                synthesizeRecordFromTXT(key: key, txt: txtCache[key] ?? [:])
             }
         }
         for change in changes {
@@ -508,7 +657,11 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 let key = Key(name: name, type: type)
                 if !liveKeys.contains(key) {
                     txtCache.removeValue(forKey: key)
-                    rawCandidates.removeValue(forKey: key)
+                    if resolving[key] != nil {
+                        candidateStore.clearTXT(for: key)
+                    } else {
+                        candidateStore.remove(key: key)
+                    }
                     retryWorkItems.removeValue(forKey: key)?.cancel()
                     retryState.reset(for: key)
                 }
@@ -518,28 +671,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
     }
 
     private func synthesizeRecordFromTXT(key: Key, txt: [String: String]) {
-        let cast = key.type == "_tidaldrift-cast._udp"
-        var candidates: [String] = []
-        if let ip = txt["ip"], MobileLAN.isValidIPv4(ip) { candidates.append(ip) }
-        candidates.append(contentsOf: Self.parseAddrsTXT(txt["addrs"]))
-        let existing = rawCandidates[key]
-        if let previous = existing?.candidateAddresses {
-            for ip in previous where !candidates.contains(ip) {
-                candidates.append(ip)
-            }
-        }
-        guard !candidates.isEmpty else { return }
-        let ready = cast && txt["auth"] != "0"
-        rawCandidates[key] = RawCandidate(
-            name: key.name,
-            type: key.type,
-            ready: ready,
-            hostName: existing?.hostName,
-            peerId: txt["peerId"] ?? existing?.peerId,
-            displayName: txt["tdname"] ?? existing?.displayName,
-            candidateAddresses: candidates,
-            port: existing?.port
-        )
+        candidateStore.applyTXT(key: key, txt: txt)
     }
 
     func stop() {
@@ -558,7 +690,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
         resolving.removeAll()
         txtCache.removeAll()
-        rawCandidates.removeAll()
+        candidateStore.removeAll()
         lastLANInterfaces.removeAll()
         lastVPNInterfaces.removeAll()
         offSubnetHosts.removeAll()
@@ -594,7 +726,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             existing.stop()
         }
         txtCache.removeValue(forKey: key)
-        rawCandidates.removeValue(forKey: key)
+        candidateStore.remove(key: key)
         publish()
     }
 
@@ -636,53 +768,43 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
 
     private func updateRecord(for sender: NetService, txtOverride: Data?) {
         let key = Key(sender)
-        var txt = txtCache[key] ?? [:]
+        let txt: [String: String]?
         if let data = txtOverride ?? sender.txtRecordData() {
             let parsed = NetService.dictionary(fromTXTRecord: data)
+            var fresh: [String: String] = [:]
             for (k, v) in parsed {
                 if let str = String(data: v, encoding: .utf8) {
-                    txt[k] = str
+                    fresh[k] = str
                 }
             }
-            if !txt.isEmpty { txtCache[key] = txt }
+            if fresh.isEmpty {
+                txtCache.removeValue(forKey: key)
+            } else {
+                txtCache[key] = fresh
+            }
+            txt = fresh
+        } else {
+            txt = txtCache[key]
         }
 
-        let cast = key.type == "_tidaldrift-cast._udp"
-        let peerBeacon = key.type == "_tidaldrift._tcp"
-        let portOK = sender.port == 5904 || (sender.port <= 0 && cast && txt["ip"] != nil)
-        let ready = cast && portOK && txt["auth"] != "0"
-
-        var addresses: [String] = []
-        if (cast || peerBeacon), let ip = txt["ip"], MobileLAN.isValidIPv4(ip) {
-            addresses.append(ip)
-        }
-        if peerBeacon {
-            addresses.append(contentsOf: Self.parseAddrsTXT(txt["addrs"]))
-        }
+        var resolvedAddresses: [String] = []
         for data in sender.addresses ?? [] where data.count >= MemoryLayout<sockaddr_in>.size {
             var socket = data.withUnsafeBytes { $0.loadUnaligned(as: sockaddr_in.self) }
             guard socket.sin_family == UInt8(AF_INET) else { continue }
             var bytes = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             if inet_ntop(AF_INET, &socket.sin_addr, &bytes, socklen_t(bytes.count)) != nil {
-                addresses.append(String(cString: bytes))
+                resolvedAddresses.append(String(cString: bytes))
             }
         }
 
         let resolvedPort: UInt16? = (sender.port > 0 && sender.port <= Int(UInt16.max)) ? UInt16(sender.port) : nil
-        if !addresses.isEmpty {
-            rawCandidates[key] = RawCandidate(
-                name: sender.name,
-                type: key.type,
-                ready: ready,
-                hostName: sender.hostName,
-                peerId: txt["peerId"],
-                displayName: txt["tdname"],
-                candidateAddresses: addresses,
-                port: resolvedPort
-            )
-        } else {
-            rawCandidates.removeValue(forKey: key)
-        }
+        candidateStore.applyResolution(
+            key: key,
+            hostName: sender.hostName,
+            port: resolvedPort,
+            resolvedAddresses: resolvedAddresses,
+            txt: txt
+        )
     }
 
     private func publish(interfaces: [MobileLAN.Interface]? = nil) {
@@ -696,10 +818,10 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
 
         let evaluation = Self.evaluate(
-            candidates: Array(rawCandidates.values),
+            candidates: candidateStore.allCandidates,
             interfaces: activeInterfaces,
             routedSource: kernelSource,
-            preferLAN: { MobileLAN.prefersLAN(for: $0) }
+            preferLAN: { _ in false }
         )
         offSubnetHosts = evaluation.offSubnetHosts
         hosts = Self.computers(evaluation.records) { ip in
@@ -708,7 +830,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 for: ip,
                 interfaces: activeInterfaces,
                 routedSource: source,
-                preferLAN: MobileLAN.prefersLAN(for: ip)
+                preferLAN: false
             ) ?? Int.max
         }
         if permissionDenied {

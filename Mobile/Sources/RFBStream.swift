@@ -24,7 +24,9 @@ final class RFBStream: RemoteSession {
     private var password: String
     private let remember: Bool
 
-    private var activeRoute: MobileLAN.Route?
+    private let preferLAN: Bool
+    private var lanOverrideToken: MobileLAN.LANOverrideToken?
+    private var routeMonitor: MobileLAN.RouteMonitor?
     private var routeKind: MobileLAN.Route.Kind = .lan
     private var timer: DispatchSourceTimer?
     private var connectingSince = 0.0
@@ -65,12 +67,20 @@ final class RFBStream: RemoteSession {
         hostName: String = "Mac",
         username: String = "",
         password: String = "",
-        remember: Bool = false
+        remember: Bool = false,
+        preferLAN: Bool = false
     ) {
         self.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
         self.password = password
         self.remember = remember
+        self.preferLAN = preferLAN
         super.init(address: address, port: port, hostName: hostName, mode: .screenSharing)
+    }
+
+    deinit {
+        if let token = lanOverrideToken {
+            MobileLAN.endLANOverride(token)
+        }
     }
 
     // MARK: - Lifecycle
@@ -78,7 +88,14 @@ final class RFBStream: RemoteSession {
     override func start() {
         worker.async { [self] in
             guard phase == .idle else { return }
-            guard let route = MobileLAN.route(for: address) else {
+            if preferLAN {
+                lanOverrideToken = MobileLAN.beginLANOverride(for: address)
+                if lanOverrideToken == nil {
+                    end("Local Wi-Fi route to \(address) is no longer available.")
+                    return
+                }
+            }
+            guard let route = MobileLAN.route(for: address, preferLAN: preferLAN) else {
                 end("Join the same Wi-Fi subnet or connect your VPN to reach your Mac.")
                 return
             }
@@ -87,7 +104,7 @@ final class RFBStream: RemoteSession {
                 return
             }
 
-            activeRoute = route
+            routeMonitor = MobileLAN.RouteMonitor(initialRoute: route)
             routeKind = route.kind
             DispatchQueue.main.async {
                 self.viaVPN = route.kind == .vpn
@@ -143,16 +160,10 @@ final class RFBStream: RemoteSession {
 
     private func tick() {
         guard phase != .ended else { return }
-        let current = MobileLAN.route(for: address)
-        if let initial = activeRoute, let reason = MobileLAN.routeChangeReason(from: initial, to: current) {
+        if let reason = routeMonitor?.check(for: address, preferLAN: preferLAN) {
             end(reason)
             return
         }
-        guard let current else {
-            end(routeKind == .vpn ? "VPN connection lost." : "Local network changed.")
-            return
-        }
-        routeKind = current.kind
 
         let now = ProcessInfo.processInfo.systemUptime
         if phase == .readingAuthFailureReason {
@@ -917,6 +928,10 @@ final class RFBStream: RemoteSession {
         phase = .ended
         username = ""
         password = ""
+        if let token = lanOverrideToken {
+            MobileLAN.endLANOverride(token)
+            lanOverrideToken = nil
+        }
         timer?.cancel()
         timer = nil
         pendingReadHandler = nil

@@ -30,7 +30,7 @@ final class MirrorSender {
         queue.async { [self] in
             let params = NWParameters.tcp
             let endpoint = NWEndpoint.hostPort(host: .init(address), port: MobileMirror.port)
-            guard let route = MobileLAN.route(for: address) else {
+            guard let route = MobileLAN.sharingRoute(for: address) else {
                 onError("Connect to the same local network as your Mac.")
                 return
             }
@@ -42,6 +42,7 @@ final class MirrorSender {
                 onError("Connect to the same local network as your Mac.")
                 return
             }
+            var routeMonitor = MobileLAN.RouteMonitor(initialRoute: route)
             let link = NWConnection(to: endpoint, using: params)
             connection = link
             lastReply = Date()
@@ -51,13 +52,8 @@ final class MirrorSender {
             clock.schedule(deadline: .now() + 1, repeating: 1)
             clock.setEventHandler { [weak self] in
                 guard let self else { return }
-                let current = MobileLAN.route(for: address)
-                if let reason = MobileLAN.routeChangeReason(from: route, to: current) {
+                if let reason = routeMonitor.check(for: address, preferLAN: false) {
                     self.fail(reason)
-                    return
-                }
-                guard current?.kind == .lan else {
-                    self.fail("Share My Screen requires a direct local network connection. VPN routes are not supported.")
                     return
                 }
                 guard Date().timeIntervalSince(self.lastReply) < 12

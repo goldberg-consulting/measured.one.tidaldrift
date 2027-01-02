@@ -9,7 +9,7 @@ final class RoutePolicyTests: XCTestCase {
     }
 
     override func tearDown() {
-        MobileLAN.clearLANPreferences()
+        MobileLAN.clearLANOverrides()
         super.tearDown()
     }
 
@@ -84,7 +84,7 @@ final class RoutePolicyTests: XCTestCase {
         XCTAssertEqual(record.addresses, ["192.168.1.16", "10.9.0.5"])
     }
 
-    // MARK: - AC2: LAN change re-evaluation and bounded retries
+    // MARK: - AC2: LAN change re-evaluation, TXT freshness, and bounded retries
 
     func testLANChangeReEvaluatesPreviouslyFilteredOffSubnetCandidates() throws {
         let hotelWifi = iface("en0", "172.20.10.3", "255.255.255.0")
@@ -104,6 +104,60 @@ final class RoutePolicyTests: XCTestCase {
         XCTAssertTrue(after.offSubnetHosts.isEmpty)
         XCTAssertEqual(after.records.count, 1)
         XCTAssertEqual(after.records.first?.address, "192.168.1.16")
+    }
+
+    func testCandidateStoreReplacesWithdrawnTXTAddressesAndTracksLiveResolutionsSeparately() throws {
+        let homeWifi = iface("en0", "192.168.1.42", "255.255.255.0")
+        let remoteWifi = iface("en0", "192.168.9.42", "255.255.255.0")
+        let vpn = iface("utun4", "10.8.0.2", "255.255.255.0")
+        let key = Discovery.Key(name: "Studio", type: "_tidaldrift-cast._udp")
+
+        var store = Discovery.CandidateStore()
+        store.applyTXT(key: key, txt: ["ip": "192.168.1.16", "auth": "1"])
+        XCTAssertEqual(store.entries[key]?.txtAddresses, ["192.168.1.16"])
+
+        // Replace .1.16 with .9.16 on the same service key: stale .1.16 MUST NOT remain.
+        store.applyTXT(key: key, txt: ["ip": "192.168.9.16", "auth": "1"])
+        XCTAssertEqual(store.entries[key]?.txtAddresses, ["192.168.9.16"])
+
+        // On 192.168.1.0/24 without VPN, withdrawn .1.16 is NOT published; .9.16 is off-subnet.
+        let onOldLAN = Discovery.evaluate(candidates: store.allCandidates, interfaces: [homeWifi])
+        XCTAssertTrue(onOldLAN.records.isEmpty)
+        XCTAssertEqual(onOldLAN.offSubnetHosts, ["Studio"])
+
+        // On 192.168.1.0/24 with VPN, withdrawn .1.16 cannot outrank the valid VPN address .9.16.
+        let onOldLANWithVPN = Discovery.evaluate(
+            candidates: store.allCandidates,
+            interfaces: [homeWifi, vpn],
+            routedSource: { _ in vpn.address }
+        )
+        XCTAssertEqual(onOldLANWithVPN.records.first?.address, "192.168.9.16")
+        XCTAssertEqual(onOldLANWithVPN.records.first?.addresses, ["192.168.9.16"])
+
+        // When Wi-Fi switches to 192.168.9.0/24, re-evaluation surfaces .9.16 on LAN.
+        let onNewLAN = Discovery.evaluate(candidates: store.allCandidates, interfaces: [remoteWifi])
+        XCTAssertEqual(onNewLAN.records.first?.address, "192.168.9.16")
+        XCTAssertTrue(onNewLAN.offSubnetHosts.isEmpty)
+
+        // Empty TXT withdraws an unresolved service completely.
+        store.applyTXT(key: key, txt: [:])
+        XCTAssertTrue(store.entries.isEmpty)
+
+        // Independently live NetService resolution survives TXT replacement and clearTXT.
+        store.applyResolution(
+            key: key,
+            hostName: "Studio.local.",
+            port: 5904,
+            resolvedAddresses: ["192.168.1.63"],
+            txt: ["ip": "192.168.1.16", "auth": "1"]
+        )
+        XCTAssertEqual(store.entries[key]?.rawCandidate.candidateAddresses, ["192.168.1.16", "192.168.1.63"])
+
+        store.applyTXT(key: key, txt: ["ip": "192.168.9.16", "auth": "1"])
+        XCTAssertEqual(store.entries[key]?.rawCandidate.candidateAddresses, ["192.168.9.16", "192.168.1.63"])
+
+        store.clearTXT(for: key)
+        XCTAssertEqual(store.entries[key]?.rawCandidate.candidateAddresses, ["192.168.1.63"])
     }
 
     func testRetryStateIsBoundedAndResets() {
@@ -176,57 +230,62 @@ final class RoutePolicyTests: XCTestCase {
         )
     }
 
-    // MARK: - AC5: Per-address LAN override honored by route lookup and UDP bind
+    // MARK: - AC5: Scoped Connect over Wi-Fi override honored by session & UDP bind, never leaks
 
-    func testConnectOverWiFiOverrideHonoredByRouteAndUDPBind() {
+    func testScopedConnectOverWiFiOverrideDoesNotLeakAcrossNetworksOrManualVPN() throws {
         let homeWifi = iface("en0", "192.168.1.42", "255.255.255.0")
+        let overlappingHotelWifi = iface("en0", "192.168.1.67", "255.255.255.0")
         let vpn = iface("utun4", "192.168.2.5")
-        let interfaces = [homeWifi, vpn]
+        let homeInterfaces = [homeWifi, vpn]
+        let hotelInterfaces = [overlappingHotelWifi, vpn]
         let endpoint = NWEndpoint.hostPort(host: "192.168.1.16", port: 5904)
 
         XCTAssertTrue(
-            MobileLAN.hasOverlappingLANRoute(for: "192.168.1.16", interfaces: interfaces, routedSource: vpn.address)
+            MobileLAN.hasOverlappingLANRoute(for: "192.168.1.16", interfaces: homeInterfaces, routedSource: vpn.address)
         )
         XCTAssertFalse(
-            MobileLAN.hasOverlappingLANRoute(for: "10.0.0.9", interfaces: interfaces, routedSource: vpn.address)
+            MobileLAN.hasOverlappingLANRoute(for: "10.0.0.9", interfaces: homeInterfaces, routedSource: vpn.address)
         )
 
         // Default: kernel routes through VPN.
-        let defaultRoute = MobileLAN.route(for: "192.168.1.16", interfaces: interfaces, routedSource: vpn.address)
-        XCTAssertEqual(defaultRoute, MobileLAN.Route(kind: .vpn, interface: "utun4", source: "192.168.2.5"))
-
         let defaultParams = NWParameters.udp
-        XCTAssertTrue(MobileLAN.bind(defaultParams, to: endpoint, interfaces: interfaces, routedSource: vpn.address))
+        XCTAssertTrue(MobileLAN.bind(defaultParams, to: endpoint, interfaces: homeInterfaces, routedSource: vpn.address))
         XCTAssertEqual(defaultParams.requiredLocalEndpoint, .hostPort(host: "192.168.2.5", port: .any))
         XCTAssertNil(defaultParams.prohibitedInterfaceTypes)
 
-        // User chooses Connect over Wi-Fi: both route(for:) and bind(_:to:) switch to direct LAN.
-        MobileLAN.setPreferLAN(true, for: "192.168.1.16")
-        XCTAssertTrue(MobileLAN.prefersLAN(for: "192.168.1.16"))
-
-        let preferredRoute = MobileLAN.route(
-            for: "192.168.1.16",
-            interfaces: interfaces,
-            routedSource: vpn.address,
-            preferLAN: MobileLAN.prefersLAN(for: "192.168.1.16")
+        // Active scoped override on home Wi-Fi: both route lookup and UDP bind use en0 192.168.1.42.
+        let token = try XCTUnwrap(
+            MobileLAN.beginLANOverride(for: "192.168.1.16", interfaces: homeInterfaces, routedSource: vpn.address)
         )
-        XCTAssertEqual(preferredRoute, MobileLAN.Route(kind: .lan, interface: "en0", source: "192.168.1.42"))
-
+        XCTAssertTrue(MobileLAN.hasActiveLANOverride(for: "192.168.1.16", interfaces: homeInterfaces))
         let lanParams = NWParameters.udp
-        XCTAssertTrue(MobileLAN.bind(lanParams, to: endpoint, interfaces: interfaces, routedSource: vpn.address))
+        XCTAssertTrue(MobileLAN.bind(lanParams, to: endpoint, interfaces: homeInterfaces, routedSource: vpn.address))
         XCTAssertEqual(lanParams.requiredLocalEndpoint, .hostPort(host: "192.168.1.42", port: .any))
         XCTAssertEqual(lanParams.prohibitedInterfaceTypes?.contains(.cellular), true)
         XCTAssertEqual(lanParams.prohibitedInterfaceTypes?.contains(.other), true)
 
-        // Off-subnet target still cannot fabricate a LAN route even if preferLAN is set.
-        MobileLAN.setPreferLAN(true, for: "10.0.0.9")
-        XCTAssertEqual(
-            MobileLAN.route(for: "10.0.0.9", interfaces: interfaces, routedSource: vpn.address, preferLAN: true),
-            MobileLAN.Route(kind: .vpn, interface: "utun4", source: "192.168.2.5")
-        )
+        // Switching to another overlapping 192.168.1.0/24 network (.67) immediately invalidates
+        // the pinned home override, so manual/recent VPN traffic uses utun4, NOT the hotel LAN.
+        XCTAssertFalse(MobileLAN.hasActiveLANOverride(for: "192.168.1.16", interfaces: hotelInterfaces))
+        let hotelParams = NWParameters.udp
+        XCTAssertTrue(MobileLAN.bind(hotelParams, to: endpoint, interfaces: hotelInterfaces, routedSource: vpn.address))
+        XCTAssertEqual(hotelParams.requiredLocalEndpoint, .hostPort(host: "192.168.2.5", port: .any))
+        XCTAssertNil(hotelParams.prohibitedInterfaceTypes)
+
+        // Ending the session token restores VPN even back on the original home Wi-Fi for a later
+        // manual VPN connection with no discovered Bonjour card.
+        MobileLAN.endLANOverride(token)
+        XCTAssertFalse(MobileLAN.hasActiveLANOverride(for: "192.168.1.16", interfaces: homeInterfaces))
+        let manualAfterEnd = NWParameters.udp
+        XCTAssertTrue(MobileLAN.bind(manualAfterEnd, to: endpoint, interfaces: homeInterfaces, routedSource: vpn.address))
+        XCTAssertEqual(manualAfterEnd.requiredLocalEndpoint, .hostPort(host: "192.168.2.5", port: .any))
+        XCTAssertNil(manualAfterEnd.prohibitedInterfaceTypes)
+
+        // Off-subnet target cannot register a LAN override at all.
+        XCTAssertNil(MobileLAN.beginLANOverride(for: "10.0.0.9", interfaces: homeInterfaces, routedSource: vpn.address))
     }
 
-    // MARK: - AC6: Mid-session route changes produce clear reasons
+    // MARK: - AC6: Mid-session route changes & indeterminate kernel probe tolerance
 
     func testRouteChangeReasonCoversLossKindInterfaceAndSourceChanges() {
         let lanEn0 = MobileLAN.Route(kind: .lan, interface: "en0", source: "192.168.1.42")
@@ -248,7 +307,64 @@ final class RoutePolicyTests: XCTestCase {
         XCTAssertEqual(MobileLAN.routeChangeReason(from: lanEn0, to: lanNewIP)?.contains("address"), true)
     }
 
-    // MARK: - AC7: Share My Screen LAN targets, blocking reasons, and VPN rejection
+    func testRouteMonitorToleratesTransientUnknownProbeAndFailsImmediatelyOnConfirmedChangeOrLoss() {
+        let homeWifi = iface("en0", "192.168.1.42", "255.255.255.0")
+        let utun3 = iface("utun3", "10.8.0.2")
+        let utun4 = iface("utun4", "192.168.2.5")
+
+        // 1. Overlapping LAN + VPN: VPN -> unknown -> VPN stays alive (no false switch to LAN).
+        let vpnRoute = MobileLAN.Route(kind: .vpn, interface: "utun4", source: "192.168.2.5")
+        var overlapMonitor = MobileLAN.RouteMonitor(initialRoute: vpnRoute, maxConsecutiveIndeterminate: 3)
+        XCTAssertNil(overlapMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi, utun4], routedSource: utun4.address))
+        XCTAssertNil(overlapMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi, utun4], routedSource: nil))
+        XCTAssertEqual(overlapMonitor.consecutiveIndeterminate, 1)
+        XCTAssertNil(overlapMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi, utun4], routedSource: utun4.address))
+        XCTAssertEqual(overlapMonitor.consecutiveIndeterminate, 0)
+
+        // Confirmed switch from VPN to LAN fails immediately on sample 1.
+        let switchReason = overlapMonitor.evaluate(
+            for: "192.168.1.16",
+            interfaces: [homeWifi, utun4],
+            routedSource: homeWifi.address
+        )
+        XCTAssertEqual(switchReason?.contains("local network"), true)
+
+        // 2. Two tunnels: utun3 -> unknown -> utun3 does NOT falsely switch to utun4.
+        let tunnel3Route = MobileLAN.Route(kind: .vpn, interface: "utun3", source: "10.8.0.2")
+        var dualTunnelMonitor = MobileLAN.RouteMonitor(initialRoute: tunnel3Route, maxConsecutiveIndeterminate: 3)
+        XCTAssertNil(dualTunnelMonitor.evaluate(for: "192.168.9.16", interfaces: [utun4, utun3], routedSource: utun3.address))
+        XCTAssertNil(dualTunnelMonitor.evaluate(for: "192.168.9.16", interfaces: [utun4, utun3], routedSource: nil))
+        XCTAssertNil(dualTunnelMonitor.evaluate(for: "192.168.9.16", interfaces: [utun4, utun3], routedSource: utun3.address))
+
+        // Confirmed switch from utun3 to utun4 fails immediately on sample 1.
+        let tunnelSwitch = dualTunnelMonitor.evaluate(
+            for: "192.168.9.16",
+            interfaces: [utun4, utun3],
+            routedSource: utun4.address
+        )
+        XCTAssertEqual(tunnelSwitch?.contains("utun4"), true)
+
+        // 3. Actual interface disappearance fails immediately even when routedSource is nil.
+        var lossMonitor = MobileLAN.RouteMonitor(initialRoute: vpnRoute, maxConsecutiveIndeterminate: 3)
+        let lossReason = lossMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi], routedSource: nil)
+        XCTAssertNotNil(lossReason)
+
+        // 4. Sustained consecutive unknown probes fail after maxConsecutiveIndeterminate.
+        var sustainedMonitor = MobileLAN.RouteMonitor(initialRoute: vpnRoute, maxConsecutiveIndeterminate: 3)
+        XCTAssertNil(sustainedMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi, utun4], routedSource: nil))
+        XCTAssertNil(sustainedMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi, utun4], routedSource: nil))
+        let sustainedFailure = sustainedMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi, utun4], routedSource: nil)
+        XCTAssertEqual(sustainedFailure?.contains("VPN"), true)
+
+        // 5. Plain LAN with no active VPN stays unchanged even when kernel probe returns nil.
+        let lanRoute = MobileLAN.Route(kind: .lan, interface: "en0", source: "192.168.1.42")
+        var plainLANMonitor = MobileLAN.RouteMonitor(initialRoute: lanRoute, maxConsecutiveIndeterminate: 3)
+        for _ in 0..<5 {
+            XCTAssertNil(plainLANMonitor.evaluate(for: "192.168.1.16", interfaces: [homeWifi], routedSource: nil))
+        }
+    }
+
+    // MARK: - AC7: Share My Screen LAN targets, blocking reasons, and ReplayKit parity
 
     func testLANShareTargetsListOnlyLANMacsAndPickLANIP() {
         let lanRoute = MobileLAN.Route(kind: .lan, interface: "en0", source: "192.168.1.42")
@@ -275,6 +391,44 @@ final class RoutePolicyTests: XCTestCase {
             }
         }
         XCTAssertEqual(targets, [Discovery.ShareTarget(id: "192.168.1.16", name: "Studio", address: "192.168.1.16")])
+    }
+
+    func testSharingRouteIgnoresViewerLANOverrideForReplayKitParity() throws {
+        let homeWifi = iface("en0", "192.168.1.42", "255.255.255.0")
+        let vpn = iface("utun4", "192.168.2.5")
+        let interfaces = [homeWifi, vpn]
+        let mac = Discovery.Mac(name: "Studio", address: "192.168.1.16", ready: true, allAddresses: ["192.168.1.16"])
+
+        // Simulate an active viewer Wi-Fi override in the main app process.
+        let token = try XCTUnwrap(
+            MobileLAN.beginLANOverride(for: "192.168.1.16", interfaces: interfaces, routedSource: vpn.address)
+        )
+        defer { MobileLAN.endLANOverride(token) }
+
+        let appSharingRoute = MobileLAN.sharingRoute(for: "192.168.1.16", interfaces: interfaces, routedSource: vpn.address)
+        XCTAssertEqual(appSharingRoute, MobileLAN.Route(kind: .vpn, interface: "utun4", source: "192.168.2.5"))
+
+        // Picker and preflight both reject the VPN-claimed target before a ticket can be saved.
+        let targets = Discovery.lanShareTargets(from: [mac]) { ip in
+            MobileLAN.sharingRoute(for: ip, interfaces: interfaces, routedSource: vpn.address)
+        }
+        XCTAssertTrue(targets.isEmpty)
+        let appReason = MobileLAN.shareBlockingReason(
+            address: "192.168.1.16",
+            code: "ABCDEFGHJKLM",
+            route: appSharingRoute,
+            alphabet: Self.shareAlphabet
+        )
+        XCTAssertEqual(appReason?.contains("VPN"), true)
+
+        // Fresh ReplayKit extension process (no viewer overrides) sees the exact same VPN route.
+        MobileLAN.clearLANOverrides()
+        let extensionSharingRoute = MobileLAN.sharingRoute(
+            for: "192.168.1.16",
+            interfaces: interfaces,
+            routedSource: vpn.address
+        )
+        XCTAssertEqual(extensionSharingRoute, appSharingRoute)
     }
 
     func testShareBlockingReasonExplainsDisabledStatesAndRejectsVPNWithoutEchoingCode() {

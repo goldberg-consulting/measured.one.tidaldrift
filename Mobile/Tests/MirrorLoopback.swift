@@ -26,6 +26,8 @@ enum MobileLAN {
         return nil
     }
 
+    static func sharingRoute(for ip: String) -> Route? { route(for: ip) }
+
     static func source(for ip: String) -> String? { route(for: ip)?.source }
 
     static func bind(_ params: NWParameters, to endpoint: NWEndpoint, route: Route) -> Bool {
@@ -40,6 +42,13 @@ enum MobileLAN {
         guard let current else { return "Local network changed." }
         guard previous != current else { return nil }
         return "Local network route changed."
+    }
+
+    struct RouteMonitor {
+        let initialRoute: Route
+        mutating func check(for ip: String, preferLAN: Bool = false) -> String? {
+            MobileLAN.routeChangeReason(from: initialRoute, to: MobileLAN.sharingRoute(for: ip))
+        }
     }
 }
 
