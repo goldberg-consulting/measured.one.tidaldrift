@@ -5,7 +5,7 @@ import OSLog
 
 class NetworkDiscoveryService: NSObject, ObservableObject {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "Discovery")
-    static let shared = NetworkDiscoveryService()
+    static let shared = NetworkDiscoveryService(defaults: .standard)
 
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var lastScanDate: Date?
@@ -13,6 +13,9 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
     private var browsers: [String: NWBrowser] = [:]
     private var browseGeneration = UUID()
     private var startupScanTask: Task<Void, Never>?
+    private var manualProbeTask: Task<Void, Never>?
+    private var manualDevices: ManualDeviceStore
+    private let defaults: UserDefaults
     private var deviceCache: [String: DiscoveredDevice] = [:]
     private let deviceCacheLock = NSLock()  // Thread-safe access to deviceCache
     private var scanTimer: Timer?
@@ -51,36 +54,41 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         "_tidaldrift-cast._udp" // LocalCast Transfer
     ]
 
-    private override init() {
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        manualDevices = ManualDeviceStore(defaults: defaults)
         super.init()
         loadSavedDevices()
 
         // Clean stale devices on startup (devices not seen in 5+ minutes)
         clearStaleDevices()
-
+        publishWithManualDevices()
     }
 
     // MARK: - Persistence
 
     /// Load previously discovered devices from storage
     private func loadSavedDevices() {
-        if let data = UserDefaults.standard.data(forKey: savedDevicesKey) {
+        if let data = defaults.data(forKey: savedDevicesKey) {
             do {
                 let devices = try JSONDecoder().decode([DiscoveredDevice].self, from: data)
 
                 // Load into cache by stable identity so DHCP changes do not
                 // create duplicate saved devices.
-                deviceCacheLock.lock()
+                // Migrate before pruning: even a long-offline saved IP is
+                // an explicit user choice. Rewrite the transient cache once
+                // so a later Remove cannot resurrect it on relaunch.
                 for device in devices {
-                    deviceCache[cacheKey(for: device)] = device
+                    if device.isManualDevice {
+                        manualDevices.migrate(device)
+                    } else {
+                        deviceCache[cacheKey(for: device)] = device
+                    }
                 }
-                deviceCacheLock.unlock()
-
-                // Update published devices from the deduped cache.
-                discoveredDevices = Array(deviceCache.values).sorted { $0.name < $1.name }
+                if devices.contains(where: \.isManualDevice) { saveDevices() }
 
                 // Load last scan date
-                if let scanDate = UserDefaults.standard.object(forKey: lastScanDateKey) as? Date {
+                if let scanDate = defaults.object(forKey: lastScanDateKey) as? Date {
                     lastScanDate = scanDate
                 }
 
@@ -103,10 +111,10 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
 
         do {
             let data = try JSONEncoder().encode(devices)
-            UserDefaults.standard.set(data, forKey: savedDevicesKey)
+            defaults.set(data, forKey: savedDevicesKey)
 
             if let scanDate = lastScanDate {
-                UserDefaults.standard.set(scanDate, forKey: lastScanDateKey)
+                defaults.set(scanDate, forKey: lastScanDateKey)
             }
 
             #if DEBUG
@@ -124,20 +132,26 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         deviceCacheLock.lock()
         deviceCache.removeAll()
         deviceCacheLock.unlock()
+        manualDevices.removeAll()
         discoveredDevices.removeAll()
         lastScanDate = nil
-        UserDefaults.standard.removeObject(forKey: savedDevicesKey)
-        UserDefaults.standard.removeObject(forKey: lastScanDateKey)
+        defaults.removeObject(forKey: savedDevicesKey)
+        defaults.removeObject(forKey: lastScanDateKey)
     }
 
     /// Check if a device is stale (not seen recently)
     func isDeviceStale(_ device: DiscoveredDevice) -> Bool {
-        let staleThreshold: TimeInterval = 24 * 60 * 60 // 24 hours
-        return Date().timeIntervalSince(device.lastSeen) > staleThreshold
+        device.isStale
     }
 
     /// Remove a specific device by IP
-    func removeDevice(ipAddress: String) {
+    func removeDevice(ipAddress: String, manualID: UUID? = nil) {
+        if let manualID, manualDevices.entries[ipAddress]?.id != manualID { return }
+        if manualDevices.entries[ipAddress] != nil {
+            manualDevices.remove(ipAddress)
+            publishWithManualDevices()
+            return
+        }
         deviceCacheLock.lock()
         deviceCache = deviceCache.filter { $0.value.ipAddress != ipAddress }
         deviceCacheLock.unlock()
@@ -234,6 +248,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         guard !isBrowsingActive else { return }
         isBrowsingActive = true
         setupNetworkMonitor()
+        startManualStatusChecks()
 
         for serviceType in serviceTypes {
             // Skip UDP services in NWBrowser - use dns-sd instead.
@@ -490,6 +505,8 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
     }
 
     func stopBrowsing() {
+        manualProbeTask?.cancel()
+        manualProbeTask = nil
         stopServiceBrowsing()
 
         stopLocalCastBrowsing()
@@ -1110,15 +1127,12 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
 
             self.deviceCacheLock.lock()
             self.coalesceDuplicateComputers()
-            let devices = Array(self.deviceCache.values).sorted { a, b in
-                if a.isTidalDriftPeer != b.isTidalDriftPeer { return a.isTidalDriftPeer }
-                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
-            }
+            let devices = Array(self.deviceCache.values)
             self.deviceCacheLock.unlock()
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.discoveredDevices = devices
+                self.discoveredDevices = self.manualDevices.presenting(devices)
                 // Persisting is a full JSON encode + UserDefaults write; doing
                 // it on every 0.2s publish tick during an active scan burned
                 // CPU for a cache that only needs to be roughly current.
@@ -1241,20 +1255,42 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
     }
 
     func addManualDevice(name: String, ipAddress: String, port: Int = 5900, services: Set<DiscoveredDevice.ServiceType> = [.screenSharing]) {
-        let device = DiscoveredDevice(
-            name: name,
-            hostname: ipAddress,
-            ipAddress: ipAddress,
-            services: services,
-            lastSeen: Date(),
-            savedCredentialRef: "ip-\(ipAddress)",
-            port: port
-        )
+        let previous = manualDevices.entries[ipAddress]
+        manualDevices.save(ManualDevice(
+            id: previous?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            address: ipAddress, port: port, services: services, lastSeen: previous?.lastSeen
+        ))
+        publishWithManualDevices()
+    }
 
-        deviceCacheLock.lock()
-        deviceCache[cacheKey(for: device)] = device
-        deviceCacheLock.unlock()
-        updatePublishedDevices()
+    private func publishWithManualDevices() {
+        let discovered = deviceCacheLock.withLock { Array(deviceCache.values) }
+        discoveredDevices = manualDevices.presenting(discovered)
+    }
+
+    /// One serial pass at most every 45 seconds, independent of the cleanup
+    /// interval. Rebinding a browser cannot trigger an extra pass.
+    private func startManualStatusChecks() {
+        guard manualProbeTask == nil else { return }
+        manualProbeTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let entries = Array(self.manualDevices.entries.values)
+                for entry in entries {
+                    let ports = entry.statusPorts(sshEnabled: AppState.shared.settings.sshDiscoveryEnabled)
+                    for port in ports {
+                        guard !Task.isCancelled else { return }
+                        guard self.manualDevices.entries[entry.address]?.id == entry.id else { break }
+                        if await self.scanIP(entry.address, port: port) {
+                            self.manualDevices.confirm(entry)
+                            break
+                        }
+                    }
+                }
+                if !entries.isEmpty && !Task.isCancelled { self.publishWithManualDevices() }
+                do { try await Task.sleep(for: .seconds(45)) } catch { return }
+            }
+        }
     }
 
     /// Mark a device as a TidalDrift peer with enhanced info from TidalDriftPeerService
@@ -1345,6 +1381,11 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
     /// Record a verified route on the existing card without changing its identity.
     @MainActor
     func recordConnection(to device: DiscoveredDevice, address: String) {
+        if let saved = manualDevices.entries[address], saved.id == device.id {
+            manualDevices.confirm(saved)
+            publishWithManualDevices()
+            return
+        }
         deviceCacheLock.lock()
         let key = cacheKey(for: device)
         if var current = deviceCache[key] {
@@ -1357,7 +1398,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         updatePublishedDevices()
     }
 
-    // MARK: - Active IP Scanning (for VPNs and when Bonjour fails)
+    // MARK: - Active LAN scanning when Bonjour fails
 
     @Published var isScanningSubnet: Bool = false
     @Published var scanProgress: Double = 0

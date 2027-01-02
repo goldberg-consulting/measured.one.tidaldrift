@@ -9,7 +9,7 @@ struct AddDeviceSheet: View {
     @State private var deviceName: String = ""
     @State private var ipAddress: String = ""
     @State private var port: String = "5900"
-    @State private var isValidating = false
+    @State private var services: Set<DiscoveredDevice.ServiceType> = [.screenSharing]
     @State private var validationError: String?
     @State private var validationSuccess: String?
     @State private var isScanningIP = false
@@ -28,16 +28,18 @@ struct AddDeviceSheet: View {
     }
     
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 12) {
             header
-            
-            form
-            
-            scanSection
-            
-            #if DEBUG
-            loopbackSection
-            #endif
+            ScrollView {
+                VStack(spacing: 14) {
+                    form
+                    scanSection
+                    #if DEBUG
+                    loopbackSection
+                    #endif
+                }
+                .padding(2)
+            }
             
             if let error = validationError {
                 errorView(error)
@@ -49,21 +51,17 @@ struct AddDeviceSheet: View {
             
             buttons
         }
-        .padding(24)
-        .frame(width: 420)
+        .padding(18)
+        .frame(width: 420, height: 470)
     }
     
     private var header: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "network.badge.shield.half.filled")
-                .font(.system(size: 40))
-                .foregroundColor(.accentColor)
-            
-            Text("Add Device")
+        VStack(spacing: 4) {
+            Label("Add Device", systemImage: "network")
                 .font(.title2)
                 .fontWeight(.semibold)
             
-            Text("Enter an IP address or scan your network")
+            Text("Save an IP address even when the device is offline.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -71,7 +69,7 @@ struct AddDeviceSheet: View {
     }
     
     private var form: some View {
-        VStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Device Name")
                     .font(.caption)
@@ -79,6 +77,7 @@ struct AddDeviceSheet: View {
                 
                 TextField("e.g., Office iMac", text: $deviceName)
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Device name")
             }
             
             VStack(alignment: .leading, spacing: 6) {
@@ -88,16 +87,33 @@ struct AddDeviceSheet: View {
                 
                 TextField("e.g., 192.168.1.100", text: $ipAddress)
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("IP address")
             }
             
             VStack(alignment: .leading, spacing: 6) {
-                Text("Port (optional)")
+                Text("Services")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                
-                TextField("5900", text: $port)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 100)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 2), spacing: 8) {
+                    ForEach(ManualDevice.choices, id: \.self) { service in
+                        Toggle(service.displayName, isOn: Binding(
+                            get: { services.contains(service) },
+                            set: { selected in
+                                if selected { services.insert(service) } else { services.remove(service) }
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                    }
+                }
+            }
+            if services.contains(.screenSharing) {
+                HStack {
+                    Text("Screen Sharing port")
+                    TextField("5900", text: $port)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+                        .accessibilityLabel("Screen Sharing port")
+                }
             }
         }
     }
@@ -236,13 +252,14 @@ struct AddDeviceSheet: View {
                 addDevice()
             }
             .buttonStyle(.borderedProminent)
-            .disabled(deviceName.isEmpty || ipAddress.isEmpty || isValidating)
+            .keyboardShortcut(.defaultAction)
+            .disabled(deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ipAddress.isEmpty || services.isEmpty)
         }
     }
     
     private func scanSpecificIP() {
-        guard NetworkUtils.isValidIPAddress(ipAddress) else {
-            validationError = "Invalid IP address format"
+        guard NetworkUtils.lanInterfaces().contains(where: { $0.contains(ipAddress) }) else {
+            validationError = "Scanning requires an IPv4 address on your Wi-Fi or Ethernet network."
             validationSuccess = nil
             return
         }
@@ -288,23 +305,21 @@ struct AddDeviceSheet: View {
     }
     
     private func addDevice() {
-        guard NetworkUtils.isValidIPAddress(ipAddress) else {
-            validationError = "Invalid IP address format"
+        validationSuccess = nil
+        let address = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard NetworkUtils.isValidIPAddress(address), !NetworkUtils.localNetworkAddresses().contains(where: { $0.address == address }) else {
+            validationError = "Enter another device’s IP address."
             return
         }
 
-        let parsedPort = Int(port.trimmingCharacters(in: .whitespacesAndNewlines))
-        let resolvedPort = (parsedPort.map { (1...65535).contains($0) ? $0 : 5900 }) ?? 5900
-        if let viewModel, resolvedPort == 5900 {
-            viewModel.addManualDevice(name: deviceName, ipAddress: ipAddress)
-        } else {
-            NetworkDiscoveryService.shared.addManualDevice(
-                name: deviceName,
-                ipAddress: ipAddress,
-                port: resolvedPort
-            )
-            closeSheet()
+        let rawPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = services.contains(.screenSharing) && !rawPort.isEmpty ? Int(rawPort) : 5900
+        guard let parsed, (1...65535).contains(parsed) else {
+            validationError = "Enter a Screen Sharing port between 1 and 65535."
+            return
         }
+        discoveryService.addManualDevice(name: deviceName, ipAddress: address, port: parsed, services: services)
+        closeSheet()
     }
 }
 
