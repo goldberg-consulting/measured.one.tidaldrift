@@ -1045,7 +1045,8 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         // Parse output for host info
         // Example: "hostname.local.:5900"
         let lines = output.split(separator: "\n")
-        if let advertisedIP = Self.advertisedIPAddress(in: output) {
+        if let advertisedIP = Self.advertisedIPAddress(in: output),
+           NetworkUtils.lanInterfaces().contains(where: { $0.contains(advertisedIP) }) {
             let service = mapServiceType(serviceType)
             DispatchQueue.main.async { [weak self] in
                 self?.addOrUpdateDevice(name: name, ipAddress: advertisedIP, port: 5900, service: service)
@@ -1073,28 +1074,18 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         let value = String(dnsSdOutput[match].dropFirst(3))
         guard NetworkUtils.isValidIPAddress(value), value != "0.0.0.0", value != "::",
               value != "::1", !value.hasPrefix("127."), value != "255.255.255.255" else { return nil }
-        return value
+        let adapters = dnsSdOutput.split(whereSeparator: \.isWhitespace)
+            .first { $0.hasPrefix("addrs=") }.map { String($0.dropFirst(6)) }
+        let addresses = DeviceNetworkAddress.fromTXT(adapters) ?? []
+        return NetworkUtils.preferredAddress([value] + addresses.map(\.address))
     }
 
     /// Resolve a hostname to IP address
     private func resolveHostname(_ hostname: String, name: String, serviceType: String) {
         let cleanHostname = hostname.trimmingCharacters(in: CharacterSet(charactersIn: "."))
 
-        var hints = addrinfo()
-        hints.ai_family = AF_INET // IPv4
-        hints.ai_socktype = SOCK_STREAM
-
-        var result: UnsafeMutablePointer<addrinfo>?
-        let status = getaddrinfo(cleanHostname, nil, &hints, &result)
-
-        defer { if let result { freeaddrinfo(result) } }
-
-        guard status == 0, let addrInfo = result, let sockaddr = addrInfo.pointee.ai_addr else { return }
-
-        var addr = sockaddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-        var ipBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &addr.sin_addr, &ipBuffer, socklen_t(INET_ADDRSTRLEN))
-        let ipAddress = String(cString: ipBuffer)
+        let candidates = ConnectionResolver.blockingGetaddrinfo(hostname: cleanHostname, port: 5900)
+        guard let ipAddress = NetworkUtils.preferredAddress(candidates.map(\.address)) else { return }
 
         let service = mapServiceType(serviceType)
         DispatchQueue.main.async { [weak self] in
@@ -1150,7 +1141,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
 
     private func resolveHostnameToIP(_ hostname: String, completion: @escaping (String?) -> Void) {
         // Use getaddrinfo to resolve hostname to IP
-        queue.async {
+        resolveQueue.async {
             var hints = addrinfo()
             hints.ai_family = AF_INET  // Prefer IPv4
             hints.ai_socktype = SOCK_STREAM
@@ -1201,21 +1192,19 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 return
             }
 
-            // Extract IPv4 address
-            if let sockaddr = addrInfo.pointee.ai_addr {
+            var addresses: [String] = []
+            var next: UnsafeMutablePointer<addrinfo>? = addrInfo
+            while let item = next?.pointee {
+                next = item.ai_next
+                guard let sockaddr = item.ai_addr else { continue }
                 var ipBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                 sockaddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { addr in
                     var sin_addr = addr.pointee.sin_addr
                     inet_ntop(AF_INET, &sin_addr, &ipBuffer, socklen_t(INET_ADDRSTRLEN))
                 }
-                let ip = String(cString: ipBuffer)
-                if !ip.isEmpty {
-                    completion(ip)
-                    return
-                }
+                addresses.append(String(cString: ipBuffer))
             }
-
-            completion(nil)
+            completion(NetworkUtils.preferredAddress(addresses))
         }
     }
 
@@ -1478,8 +1467,8 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         func usable(_ ip: String) -> Bool {
             !ip.isEmpty && ip != "Unknown" && ip != "Resolving..."
         }
-        if let best = devices.first(where: { usable($0.ipAddress) && !localIPs.contains($0.ipAddress) }) {
-            return best.ipAddress
+        if let best = NetworkUtils.preferredAddress(devices.map(\.ipAddress).filter { !localIPs.contains($0) }) {
+            return best
         }
         return devices.first(where: { usable($0.ipAddress) })?.ipAddress
     }
@@ -1506,7 +1495,8 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         print("🌊 TidalDrift PEER: Attempting to mark '\(hostname)' at \(peerInfo.ipAddress) as peer")
 
         DispatchQueue.main.async {
-            let inputIP = peerInfo.ipAddress
+            let addresses = peerInfo.networkAddresses ?? []
+            let inputIP = NetworkUtils.preferredAddress([peerInfo.ipAddress] + addresses.map(\.address)) ?? peerInfo.ipAddress
             let incoming = DiscoveredDevice(
                 name: hostname.replacingOccurrences(of: ".local", with: ""),
                 hostname: peerInfo.resolvedHostname ?? hostname,
@@ -1544,7 +1534,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
 
                 // Keep the most accurate IP
                 if !inputIP.isEmpty && inputIP != "Unknown" {
-                    device.ipAddress = peerInfo.networkAddresses?.first?.address ?? inputIP
+                    device.ipAddress = inputIP
                 }
 
                 let updatedKey = self.cacheKey(for: device)
@@ -1560,7 +1550,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 var newDevice = DiscoveredDevice(
                     name: displayName,
                     hostname: hostname.hasSuffix(".local") ? hostname : "\(hostname).local",
-                    ipAddress: peerInfo.ipAddress.isEmpty || peerInfo.ipAddress == "Unknown" ? "Resolving..." : peerInfo.ipAddress,
+                    ipAddress: inputIP.isEmpty || inputIP == "Unknown" ? "Resolving..." : inputIP,
                     services: [.screenSharing, .ssh, .tidalDrift],
                     lastSeen: Date(),
                     isTrusted: false,
@@ -1577,7 +1567,6 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 )
                 newDevice.networkAddresses = peerInfo.networkAddresses
                 if let host = peerInfo.resolvedHostname { newDevice.hostname = host }
-                newDevice.ipAddress = peerInfo.networkAddresses?.first?.address ?? newDevice.ipAddress
                 self.deviceCache[self.cacheKey(for: newDevice)] = newDevice
                 self.deviceCacheLock.unlock()
                 print("🌊 TidalDrift PEER: ✅ Created new device entry for peer '\(displayName)'")
@@ -1608,7 +1597,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
 
     /// Scan a specific IP address for screen sharing service
     func scanIP(_ ipAddress: String, port: Int = 5900) async -> Bool {
-        await ConnectionResolver.shared.testConnection(address: ipAddress, port: port, timeout: 2)
+        await ConnectionResolver.shared.testConnection(address: ipAddress, port: port, timeout: 2, lanOnly: true)
     }
 
     /// Scan a range of IPs (e.g., 192.168.1.1 to 192.168.1.254)

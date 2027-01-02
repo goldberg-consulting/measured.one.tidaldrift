@@ -782,18 +782,16 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             if resolvedTXTRecords[name] == nil { resolvedTXTRecords[name] = [:] }
             resolvedTXTRecords[name]?["resolvedHost"] = resolvedHostname
         }
-        let txtIP = resolvedTXTRecords[name]?["ip"]
         let txt = resolvedTXTRecords[name]
         txtRecordsLock.unlock()
 
-        if let txt = txt {
-            Self.log("  TXT: \(txt)")
-        }
-
-        if let ip = txtIP, !ip.isEmpty, ip != "Unknown" {
+        let addresses = DeviceNetworkAddress.fromTXT(txt?["addrs"]) ?? []
+        let lan = NetworkUtils.lanInterfaces()
+        if let ip = NetworkUtils.preferredAddress([txt?["ip"] ?? ""] + addresses.map(\.address), on: lan),
+           lan.contains(where: { $0.contains(ip) }) {
             Self.log("✅ Using IP from TXT record: \(ip)")
             addDiscoveredPeer(name: name, ip: ip)
-        } else if let resolvedHostname {
+        } else if let resolvedHostname = txt?["resolvedHost"], resolvedHostname.lowercased().hasSuffix(".local.") {
             Self.log("Resolved \(name) -> host: \(resolvedHostname)")
             lookupIP(for: name, hostname: resolvedHostname)
         }
@@ -837,10 +835,12 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             
             // Parse IP from output
             let lines = output.components(separatedBy: "\n")
+            let lan = NetworkUtils.lanInterfaces()
             for line in lines {
                 // Look for IPv4 address pattern
                 if let match = line.range(of: "\\d+\\.\\d+\\.\\d+\\.\\d+", options: .regularExpression) {
                     let ip = String(line[match])
+                    guard lan.contains(where: { $0.contains(ip) }) else { continue }
                     
                     // Mark as completed FIRST
                     self.lookupLock.lock()
@@ -1264,7 +1264,7 @@ extension TidalDriftPeerService: NetServiceBrowserDelegate {
             guard inet_ntop(AF_INET, &address.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
             return DeviceNetworkAddress(address: String(cString: buffer), kind: .other)
         }
-        guard let ipAddress = resolvedAddresses.first?.address else {
+        guard !resolvedAddresses.isEmpty else {
             Self.log("Could not extract IP for \(sender.name)")
             return
         }
@@ -1280,6 +1280,11 @@ extension TidalDriftPeerService: NetServiceBrowserDelegate {
             }
         }
         
+        let advertised = DeviceNetworkAddress.fromTXT(txtValues["addrs"]) ?? []
+        let candidates = [txtValues["ip"] ?? ""] + (advertised + resolvedAddresses).map(\.address)
+        let lan = NetworkUtils.lanInterfaces()
+        guard let ipAddress = NetworkUtils.preferredAddress(candidates, on: lan),
+              lan.contains(where: { $0.contains(ipAddress) }) else { return }
         Self.log("✅ Resolved \(sender.name) -> \(ipAddress)")
         
         let peer = PeerInfo(
@@ -1297,7 +1302,7 @@ extension TidalDriftPeerService: NetServiceBrowserDelegate {
             screenSharingEnabled: txtValues["screen"] == "1",
             fileSharingEnabled: txtValues["file"] == "1",
             tidalDriftName: txtValues["tdname"],
-            networkAddresses: DeviceNetworkAddress.fromTXT(txtValues["addrs"]) ?? resolvedAddresses,
+            networkAddresses: advertised.isEmpty ? resolvedAddresses : advertised,
             resolvedHostname: sender.hostName
         )
         

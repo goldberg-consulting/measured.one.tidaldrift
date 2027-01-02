@@ -113,6 +113,32 @@ struct NetworkUtils {
         adapters().filter(\.isLAN)
     }
 
+    /// Rank only fresh candidates; never promote historical adapters that
+    /// may now belong to a different machine.
+    static func preferredAddress(_ candidates: [String], on lan: [Adapter] = lanInterfaces()) -> String? {
+        let valid = candidates.filter {
+            isValidIPAddress($0) && $0 != "0.0.0.0" && $0 != "::" && $0 != "::1" &&
+                !$0.hasPrefix("127.") && $0 != "255.255.255.255"
+        }
+        return valid.first { ip in lan.contains { $0.contains(ip) } } ?? valid.first
+    }
+
+    /// A source address pins the adapter, even with overlapping VPN routes.
+    /// Active discovery must fail closed if the LAN has disappeared. Explicit
+    /// off-LAN connections keep their existing system routing.
+    static func probeParameters(for address: String, lanOnly: Bool = false, on lan: [Adapter] = lanInterfaces()) -> NWParameters? {
+        let parameters = NWParameters.tcp
+        if let link = lan.first(where: { $0.contains(address) }) {
+            LocalLink.restrict(parameters, routed: false)
+            parameters.requiredLocalEndpoint = .hostPort(host: .init(link.endpoint.address), port: .any)
+        } else if lanOnly {
+            return nil
+        } else if address.lowercased().hasSuffix(".local") {
+            LocalLink.restrict(parameters, routed: false)
+        }
+        return parameters
+    }
+
     /// Keep all local addresses for self-exclusion, including tunnels.
     static func localNetworkAddresses() -> [DeviceNetworkAddress] {
         adapters().map(\.endpoint)
