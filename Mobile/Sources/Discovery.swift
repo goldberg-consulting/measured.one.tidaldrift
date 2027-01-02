@@ -13,6 +13,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         var allAddresses: [String] = []
         var hostName: String? = nil
         var aliases: [String] = []
+        var peerId: String? = nil
         var id: String { address }
 
         var isConnectable: Bool { ready || screenSharingReady }
@@ -178,6 +179,9 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
 
             let hostName = entries.compactMap { normalizeHostName($0.hostName) }.first
             let labels = Set(entries.compactMap { Self.labels[$0.type] }).sorted()
+            let peerIDs = Set(entries
+                .filter { $0.type == "_tidaldrift._tcp" }
+                .compactMap { normalizePeerId($0.peerId) })
             return Mac(
                 name: chosenName,
                 address: targetAddress,
@@ -187,7 +191,8 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 services: labels,
                 allAddresses: allAddresses,
                 hostName: hostName,
-                aliases: aliases
+                aliases: aliases,
+                peerId: peerIDs.count == 1 ? peerIDs.first : nil
             )
         }.sorted {
             if $0.ready != $1.ready { return $0.ready }

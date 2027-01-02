@@ -31,7 +31,7 @@ final class HeartbeatTests: XCTestCase {
     func testDeserializedHeartbeatSlicePausedDisablesControl() throws {
         let packet = try deserializeHeartbeat([0x03, 0x01])
         let status = Pairing.parseHeartbeat(packet.payload)
-        XCTAssertEqual(status, Pairing.HeartbeatStatus(fastLAN: true, controlEnabled: false))
+        XCTAssertEqual(status, Pairing.HeartbeatStatus(fastLAN: true, controlEnabled: false, capturePaused: true))
     }
 
     func testDeserializedHeartbeatSliceNoAccessibilityDisablesControl() throws {
@@ -41,9 +41,10 @@ final class HeartbeatTests: XCTestCase {
     }
 
     func testDeserializedHeartbeatSliceWithIdleSequenceTail() throws {
-        let packet = try deserializeHeartbeat([0x01, 0x0F, 0x00, 0x00, 0x00, 0x2A])
+        let packet = try deserializeHeartbeat([0x05, 0x0F, 0x00, 0x00, 0x00, 0x2A])
         let status = Pairing.parseHeartbeat(packet.payload)
         XCTAssertEqual(status, Pairing.HeartbeatStatus(fastLAN: true, controlEnabled: true))
+        XCTAssertTrue(IdlePicture.confirms(packet.payload, sequence: 42))
     }
 
     func testDeserializedHeartbeatShortAndEmptySlices() throws {
