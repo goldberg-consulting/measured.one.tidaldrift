@@ -69,7 +69,7 @@ class AppState: ObservableObject {
     }
     
     func refreshLocalInfo() {
-        localIPAddress = NetworkUtils.getLocalIPAddress() ?? "Unknown"
+        refreshLocalAddress()
         let custom = settings.tidalDriftDisplayName
         computerName = custom.isEmpty ? NetworkUtils.computerName : custom
         
@@ -81,6 +81,21 @@ class AppState: ObservableObject {
         }
     }
     
+    /// Cheap enough to run on every menu open.
+    func refreshLocalAddress() {
+        let address = NetworkCheckAddress.preferred(
+            trusted: MetalTrust.shared.current?.source,
+            available: NetworkUtils.localNetworkAddresses()
+        )
+        if address != localIPAddress { localIPAddress = address }
+    }
+
+    @MainActor
+    func refreshForMenu() {
+        refreshLocalAddress()
+        NetworkCheckModel.shared.menuWillOpen()
+    }
+
     @MainActor
     func checkSharingStatus() async {
         screenSharingEnabled = await SharingConfigurationService.shared.isScreenSharingEnabled()

@@ -104,9 +104,7 @@ struct MenuBarView: View {
                         .help("Rename this Mac on the TidalDrift network")
                     }
                 }
-                Text(appState.localIPAddress)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(.secondary)
+                MenuBarStatusAddress(address: appState.localIPAddress)
             }
             
             Spacer()
@@ -191,6 +189,12 @@ struct MenuBarView: View {
                         }
                     } label: {
                         Label("Manage Trusted Networks…", systemImage: "lock.shield")
+                    }
+
+                    Button {
+                        MenuBarStatusActions.afterMenuCloses { NetworkCheckWindow.shared.show() }
+                    } label: {
+                        Label("Network Check…", systemImage: "stethoscope")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -290,10 +294,7 @@ struct MenuBarView: View {
                 let message = LocalCastError.permissionDenied(permission).localizedDescription
                 (NSApp.delegate as? AppDelegate)?.showMetalStreamingPermissionAlert(message: message)
             } catch {
-                let alert = NSAlert()
-                alert.messageText = "Couldn’t start LocalCast"
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
+                MenuBarStatusAlert.present(title: "Couldn’t start LocalCast", error: error, context: .hosting)
             }
         }
     }
@@ -918,13 +919,8 @@ struct MenuBarDeviceRow: View {
 
     @MainActor
     private func presentConnectionError(_ error: Error, action: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Couldn’t start \(action) with \(device.displayName)"
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .warning
-        alert.window.level = .modalPanel
-        alert.runModal()
+        MenuBarStatusAlert.present(title: "Couldn’t start \(action) with \(device.displayName)",
+                                   error: error, context: .otherService, device: device)
     }
 
     private func startMetalStreaming() {
@@ -940,12 +936,8 @@ struct MenuBarDeviceRow: View {
                 return
             } catch {
                 await MainActor.run {
-                    NSApp.activate(ignoringOtherApps: true)
-                    let alert = NSAlert()
-                    alert.messageText = "Couldn’t connect to \(device.displayName)"
-                    alert.informativeText = error.localizedDescription
-                    alert.window.level = .modalPanel
-                    alert.runModal()
+                    MenuBarStatusAlert.present(title: "Couldn’t connect to \(device.displayName)",
+                                               error: error, context: .localCast, device: device)
                 }
             }
         }
@@ -991,7 +983,7 @@ private struct MetalNetworkStatus: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if trust.checking {
+            if trust.checking && (trust.active != nil || !trust.inventory.home.isEmpty) {
                 Label("Checking network…", systemImage: "shield")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -1037,20 +1029,13 @@ private struct MetalNetworkStatus: View {
                         .help("macOS requires Location Services permission to show Wi-Fi names.")
                     }
                 }
-                HStack {
-                    if trust.inventory.home.isEmpty {
-                        Label("Network unverified · Hosting blocked", systemImage: "shield.slash")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Retry") { trust.refreshForMenu() }
-                    } else {
-                        Text("Trust a network above to host or connect.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
+                if !trust.inventory.home.isEmpty {
+                    Text("Trust a network above to host or connect.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
             }
+            MenuBarStatusList()
         }
         .font(.system(size: 12, weight: .medium))
         .controlSize(.small)

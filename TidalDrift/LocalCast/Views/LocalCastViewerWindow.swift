@@ -60,7 +60,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
     private var appControlPanel: AppControlPanelController?
     var deviceIdentity: String { device.identityKey }
     var canResumeViewing: Bool {
-        Self.canResumeViewing(
+        clientSession.reconnectableCause == nil && Self.canResumeViewing(
             didCleanup: didCleanup,
             connectionPhase: clientSession.connectionPhase,
             authError: clientSession.authError,
@@ -131,13 +131,15 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         let renderSurface: NSView = metalView ?? fallbackView
         
         var openPanel: (() -> Void)?
+        let reconnect = ViewerReconnectController(device: device)
         // Wrap in hosting view with overlay
         let contentView = LocalCastContentView(
             metalView: renderSurface,
             session: session,
             tuning: LocalCastService.shared.streamingTuning,
             overlayFrames: overlayFrameStore,
-            onOpenAppControl: { openPanel?() }
+            onOpenAppControl: { openPanel?() },
+            reconnect: reconnect
         )
         let hostingView = LocalCastDropView(rootView: contentView)
         hostingView.registerForDraggedTypes([.fileURL, .string, .rtf, .html, .png, .tiff])
@@ -146,6 +148,7 @@ class LocalCastViewerWindowController: NSWindowController, ClientSessionDelegate
         super.init(window: window)
 
         openPanel = { [weak self] in self?.showAppControlPanel() }
+        reconnect.environment = ViewerReconnectController.liveEnvironment(for: self)
 
         hostingView.acceptsDrop = { [weak self] sender in
             guard let self, self.capturesRemoteInput,
@@ -915,6 +918,7 @@ struct LocalCastContentView: View {
     @ObservedObject var tuning: StreamingTuning
     @ObservedObject var overlayFrames: ViewerOverlayFrames
     var onOpenAppControl: () -> Void = {}
+    var reconnect: ViewerReconnectController?
     @State private var showControlsPanel = false
     @State private var isHoveringHandle = false
     @State private var openingScreenSharing = false
@@ -932,6 +936,10 @@ struct LocalCastContentView: View {
                     .padding()
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .frame(maxWidth: 380)
+            } else if let reconnect, let cause = session.reconnectableCause, cause != .noResponse {
+                ViewerReconnectOverlay(reason: cause.message(hostName: session.device.displayName),
+                                       controller: reconnect, shortcutsEnabled: !showControlsPanel)
+                    .reportOverlayFrame(to: overlayFrames)
             } else if !session.isConnected {
                 connectionStatusOverlay
                     .reportOverlayFrame(to: overlayFrames)
@@ -1516,10 +1524,15 @@ extension LocalCastContentView {
                 }
             }
             
-            Text(session.pictureIssue ?? session.authError ?? session.connectionPhase.rawValue)
+            Text(session.reconnectableCause?.message(hostName: session.device.displayName)
+                 ?? session.pictureIssue ?? session.authError ?? session.connectionPhase.rawValue)
                 .font(.system(.body, design: .rounded))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.primary)
+
+            if let reconnect, session.reconnectableCause != nil {
+                ViewerReconnectActions(controller: reconnect, shortcutsEnabled: !showControlsPanel)
+            }
             
             if session.canRetryPicture || session.connectionPhase == .videoTimeout {
                 Button("Retry Video") { session.retryPicture() }
@@ -1559,6 +1572,9 @@ extension LocalCastContentView {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                    Button("Open Network Check") { NetworkCheckWindow.shared.show() }
+                        .buttonStyle(.link)
+                        .font(.caption)
                 }
                 .padding(.top, 4)
             }

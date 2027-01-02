@@ -430,6 +430,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             return
         }
         menuBarLogger.info("toggleMenu: opening panel")
+        AppState.shared.refreshForMenu()
         Task { @MainActor in TrustedNetworks.shared.refreshForMenu() }
         positionMenuPanel(panel, below: button)
         panel.alphaValue = 1

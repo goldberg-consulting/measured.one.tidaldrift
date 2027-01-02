@@ -71,7 +71,10 @@ enum DarwinBatchUDP {
         if let fn = sendMsgX {
             while true {
                 let sent = fn(fd, headers.base, UInt32(count), MSG_DONTWAIT)
-                if sent < 0, errno == EINTR { continue }
+                if sent < 0 {
+                    if errno == EINTR { continue }
+                    NetworkCheckUDPErrors.capture()
+                }
                 return max(0, sent)
             }
         }
@@ -79,7 +82,10 @@ enum DarwinBatchUDP {
         for index in 0..<count {
             var hdr = headers.header(at: index)
             let bytes = Darwin.sendmsg(fd, &hdr, MSG_DONTWAIT)
-            guard bytes >= 0 else { break }
+            guard bytes >= 0 else {
+                NetworkCheckUDPErrors.capture()
+                break
+            }
             sent += 1
         }
         return sent
@@ -134,7 +140,10 @@ extension BSDUDPSocket {
             throw POSIXError(.EINVAL)
         }
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard fd >= 0 else {
+            NetworkCheckUDPErrors.capture()
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
 
         var keepOpen = false
         defer { if !keepOpen { Darwin.close(fd) } }
@@ -147,6 +156,7 @@ extension BSDUDPSocket {
             }
         }
         guard bindResult == 0 else {
+            NetworkCheckUDPErrors.capture()
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EADDRINUSE)
         }
 
@@ -157,6 +167,7 @@ extension BSDUDPSocket {
                 }
             }
             guard connectResult == 0 else {
+                NetworkCheckUDPErrors.capture()
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENETUNREACH)
             }
         }
