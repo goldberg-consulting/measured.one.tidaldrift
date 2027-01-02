@@ -12,7 +12,7 @@ final class NetworkCheckWindow: NSObject, NSWindowDelegate {
             return
         }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -123,9 +123,7 @@ struct NetworkCheckView: View {
                                 detail: link.gateway != nil && !link.gatewayResolved ? "The router hasn’t answered yet." : nil,
                                 level: link.gateway == nil ? .problem : (link.gatewayResolved ? .good : .warning))
                 Divider()
-                NetworkCheckRow(title: "Local subnet route", value: link.routeSummary,
-                                detail: link.tunnelInterface == nil ? nil : "Allow local network access in your VPN app.",
-                                level: routeLevel(link.subnetRoute))
+                NetworkCheckRow(title: "Local subnet route", value: link.routeSummary, level: routeLevel(link.subnetRoute))
             }
             if let inspection = model.input.inspection, !inspection.tunnelInterfaces.isEmpty || inspection.tunnelCarriesDefaultRoute {
                 Divider()

@@ -134,7 +134,7 @@ struct ViewerReconnectOverlay: View {
             ViewerReconnectActions(controller: controller, shortcutsEnabled: shortcutsEnabled)
         }
         .padding(32)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         .frame(maxWidth: 420)
     }
 }
