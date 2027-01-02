@@ -52,7 +52,10 @@ struct ShareScreen: View {
                     #endif
                 } else {
                     Section("Enter the details shown on the Mac") {
-                        TextField("Mac’s IPv4 address", text: $address).keyboardType(.decimalPad)
+                        TextField("Mac’s IPv4 address", text: $address)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
                         SecureField("One-time code", text: $code).textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
                         if !trimmedAddress.isEmpty && MobileLAN.route(for: trimmedAddress) == nil {

@@ -27,6 +27,8 @@ targets:
       - path: ../TidalDrift/LocalCast/Transport/MobileMirror.swift
       - path: Sources
       - path: Assets.xcassets
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: ../TidalDrift/LocalCast/Core/NetworkTuning.swift
       - path: ../TidalDrift/LocalCast/Core/VideoColorProfile.swift
       - path: ../TidalDrift/LocalCast/Security/LocalCastAccess.swift
@@ -54,6 +56,8 @@ targets:
         SKIP_INSTALL: YES
     sources:
       - path: Broadcast/SampleHandler.swift
+      - path: Broadcast/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Sharing
       - path: Sources/MobileLAN.swift
       - path: Sources/Pairing.swift
