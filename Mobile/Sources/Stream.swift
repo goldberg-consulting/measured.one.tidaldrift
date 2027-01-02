@@ -4,41 +4,6 @@ import CoreVideo
 import Combine
 import Security
 
-enum ConnectionMode: String, CaseIterable, Equatable, Codable, Identifiable {
-    case metal
-    case screenSharing
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .metal: return "Metal"
-        case .screenSharing: return "Screen Sharing"
-        }
-    }
-
-    var detailTitle: String {
-        switch self {
-        case .metal: return "Metal Streaming"
-        case .screenSharing: return "Screen Sharing (VNC)"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .metal: return "water.waves"
-        case .screenSharing: return "display"
-        }
-    }
-
-    var defaultPort: UInt16 {
-        switch self {
-        case .metal: return 5904
-        case .screenSharing: return 5900
-        }
-    }
-}
-
 enum Credentials {
     private static func query(_ address: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "TidalDrift.Mobile.Metal",
@@ -147,12 +112,15 @@ struct StreamStats: Equatable {
     }
 }
 
-/// Shared observable base class for both Metal (`Stream`) and Screen Sharing (`RFBStream`) sessions.
+/// Shared observable base class for both LocalCast and Screen Sharing sessions.
 class RemoteSession: ObservableObject {
     @Published var status = "Connecting…"
     @Published var failed = false
     @Published var control = false
     @Published var live = false
+    @Published var isReconnecting = false
+    @Published var authFailed = false
+    @Published var serverName: String? = nil
     @Published var viaVPN = false
     @Published var warning: String?
     @Published var stats = StreamStats()
@@ -180,6 +148,8 @@ class RemoteSession: ObservableObject {
     func start() {}
     func stop() {}
     func requestPicture() {}
+    func setInputPaused(_ paused: Bool) {}
+    func keyEvent(_ key: MacKey, down: Bool) {}
     func typeKeys(_ keys: [MacKey]) {}
     @discardableResult
     func typeText(_ text: String, modifiers: UInt64) -> Bool {
@@ -209,12 +179,15 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         guard let self, self.phase == .watching else { return }
         if gap {
             self.decoder.awaitRandomAccess()
-            if !VideoAccessUnit.startsPictureSequence(packet.payload) { self.recover() }
+            self.picture.invalidatePicture()
+            self.updateReconnecting(at: Date())
+            if packet.type != .videoFrame || !VideoAccessUnit.startsPictureSequence(packet.payload) {
+                self.recover()
+            }
         }
         if packet.type == .videoFrame {
             self.receivedBytes += packet.payload.count
-            self.decodingSequence = packet.sequenceNumber
-            self.decoder.decode(packet.payload)
+            self.decoder.decode(packet.payload, sequence: packet.sequenceNumber)
         } else {
             self.sendMediaFeedback()
             self.recover()
@@ -224,15 +197,26 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private var phase = Phase.idle
     private var password: String
     private let remember: Bool
-    private let pairing = Pairing()
+    private var pairing = Pairing()
     private var proof = Data()
+    private var proofStartedAt = 0.0
     private var sequence: UInt32 = 0
-    private var ticks = 0
+    private var connectingSince = 0.0
+    private var waitingForPictureSince = Date.distantPast
+    private var sentCodecFallback = false
+    private var showingWakeStatus = false
+    private var lastConnectError: String?
+    private var lastCaptureIssue: String?
     private var lastReply = Date()
-    private var lastFrame = Date.distantPast
     private var lastRequest = Date.distantPast
-    private var canClick = false
-    private var decodingSequence: UInt32 = 0
+    private var picture = LocalCastPictureLiveness()
+    private var hostAllowsInput = false
+    private var inputPaused = false
+    private var reconnecting = false
+    private var heldKeys = LocalCastHeldKeys()
+    private var heldButtons: Set<Bool> = []
+    private var openScroll: (anchor: CGPoint, precise: Bool)?
+    private var lastPointer = CGPoint.zero
     private var decodedSequence: UInt32?
     private var losses = 0
     private var receivedBytes = 0
@@ -267,8 +251,16 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
             }
             transport.delegate = self
             decoder.delegate = self
-            decoder.onError = { [weak self] _ in self?.requestPicture() }
+            decoder.onError = { [weak self] _ in
+                self?.worker.async { [weak self] in
+                    guard let self, self.phase == .watching else { return }
+                    self.picture.invalidatePicture()
+                    self.updateReconnecting(at: Date())
+                    self.recover()
+                }
+            }
             phase = .challenge
+            connectingSince = ProcessInfo.processInfo.systemUptime
             let clock = DispatchSource.makeTimerSource(queue: worker)
             clock.setEventHandler { [weak self] in self?.tick() }
             clock.schedule(deadline: .now(), repeating: 1)
@@ -278,7 +270,6 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     }
 
     private func tick() {
-        ticks += 1
         guard let current = MobileLAN.route(for: address) else {
             end(routeKind == .vpn ? "VPN connection lost." : "Local network changed.")
             return
@@ -286,7 +277,8 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         routeKind = current.kind
         if current.kind == .vpn { vpnSource = current.source }
         if phase == .watching {
-            guard Date().timeIntervalSince(lastReply) < 9 else { end("The Mac stopped responding."); return }
+            let wallTime = Date()
+            guard wallTime.timeIntervalSince(lastReply) < 9 else { end("The Mac stopped responding."); return }
             send(.heartbeat)
             sendMediaFeedback()
             let now = ProcessInfo.processInfo.systemUptime
@@ -311,22 +303,54 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
             losses = 0
             lastStats = now
             DispatchQueue.main.async { self.stats = snapshot }
-            if Date().timeIntervalSince(lastFrame) > 2 {
-                if ticks == 5 { send(.requestH264) }
-                if ticks > 14 && lastFrame == .distantPast {
-                    end("No picture. Check Screen Recording permission on the Mac and try H.264.")
-                    return
+            if !picture.hasPicture {
+                let waiting = wallTime.timeIntervalSince(waitingForPictureSince)
+                if waiting >= 5, !sentCodecFallback {
+                    sentCodecFallback = true
+                    send(.requestH264)
                 }
-                recover()
             }
-        } else if ticks > 10 {
+            updateReconnecting(at: wallTime)
+            switch picture.check(at: wallTime, waitingSince: waitingForPictureSince) {
+            case .wait: break
+            case .request: recover()
+            case .expired:
+                let fallback = picture.hasPicture
+                    ? "The picture stopped updating. Check the Mac’s network connection and reconnect."
+                    : "No picture. Check Screen Recording permission on the Mac and try H.264."
+                end(lastCaptureIssue ?? fallback)
+            }
+            return
+        }
+
+        let uptime = ProcessInfo.processInfo.systemUptime
+        switch SessionLiveness.localCastConnection(after: uptime - connectingSince) {
+        case .timedOut:
+            let detail = lastConnectError.map { " Last network error: \($0)" } ?? ""
             if routeKind == .vpn {
                 let subnetHint = vpnSource.flatMap(MobileLAN.suggestedSubnetCIDR(for:)) ?? "your VPN subnet"
-                end("No authenticated reply over VPN. Verify your Mac’s home IP, enable Metal Streaming Host, and add \(subnetHint) under Trusted Networks in TidalDrift → Settings → Security.")
+                end("No authenticated reply over VPN. Verify your Mac’s home IP, enable LocalCast hosting, and add \(subnetHint) under Trusted Networks in TidalDrift → Settings → Security." + detail)
             } else {
-                end("No authenticated reply. Check Local Network permission, trust this LAN on your Mac and enable Metal Streaming Host.")
+                end("No authenticated reply. Check Local Network permission, trust this LAN on your Mac and enable LocalCast hosting." + detail)
             }
-        } else if phase == .challenge {
+            return
+        case .waking:
+            if !showingWakeStatus {
+                showingWakeStatus = true
+                DispatchQueue.main.async { self.status = "Waking your Mac…" }
+            }
+        case .connecting: break
+        }
+
+        // As in the Mac client, abandon an unconfirmed attempt before the
+        // host's challenge expires. This does not extend the overall deadline.
+        if phase == .proof, uptime - proofStartedAt >= SessionLiveness.localCastProofTimeout {
+            transport.sessionKey = nil
+            proof.removeAll()
+            pairing = Pairing()
+            phase = .challenge
+        }
+        if phase == .challenge {
             send(.authRequest, pairing.request)
         } else if phase == .proof {
             send(.authComplete, proof, plain: true)
@@ -352,7 +376,9 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         guard endpoint == self.endpoint else { return }
         worker.async { [weak self] in
             guard let self, self.phase == .challenge || self.phase == .proof else { return }
-            self.end("Couldn’t connect to \(self.address): \(message)")
+            // UDP failures can be transient while the Mac wakes. The next
+            // handshake tick gets a new socket; loss of the route still ends.
+            self.lastConnectError = message
         }
     }
 
@@ -364,8 +390,8 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
 
     private func completeAuthentication() {
         phase = .watching
-        ticks = 0
         lastReply = Date()
+        waitingForPictureSince = lastReply
         if remember && !Credentials.save(password, for: address) {
             DispatchQueue.main.async { self.warning = "Password could not be saved." }
         }
@@ -381,11 +407,12 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private func receive(_ packet: LocalCastPacket, secure: Bool) {
         if phase == .challenge, packet.type == .authChallenge, !secure, packet.payload.count == 93 {
             guard let reply = pairing.answer(packet.payload, password: password) else {
-                end("Couldn’t verify the Mac. Check its Metal Streaming password.")
+                end("Couldn’t verify the Mac. Check its LocalCast host password.", authenticationFailed: true)
                 return
             }
             transport.sessionKey = reply.key
             proof = reply.proof
+            proofStartedAt = ProcessInfo.processInfo.systemUptime
             phase = .proof
             send(.authComplete, proof, plain: true)
             return
@@ -408,6 +435,24 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         switch packet.type {
         case .heartbeat: handleHeartbeat(packet)
         case .videoFrame, .tileUpdate: buffer.insert(packet)
+        case .streamAppResponse:
+            if packet.payload.count <= 4_096,
+               let response = try? JSONDecoder().decode(StreamResponse.self, from: packet.payload),
+               !response.success {
+                let message = response.message.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "The Mac couldn’t start screen capture."
+                if message == StreamResponse.pausedMessage {
+                    end(message)
+                } else {
+                    // This response also carries recoverable capture failures
+                    // and settings rollbacks. Only an explicit pause is final.
+                    lastCaptureIssue = message
+                    let hasPicture = picture.hasPicture
+                    DispatchQueue.main.async {
+                        if hasPicture { self.warning = message } else { self.status = message }
+                    }
+                }
+            }
         case .disconnect: end("The host closed the stream.")
         default: break
         }
@@ -416,33 +461,55 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private func handleHeartbeat(_ packet: LocalCastPacket) {
         rttMilliseconds = max(0, (Date().timeIntervalSince1970 - packet.timestamp) * 1_000)
         let state = Pairing.parseHeartbeat(packet.payload)
-        if let fastLAN = state.fastLAN { transport.setFastLAN(fastLAN, jumbo: false) }
-        if state.controlEnabled != canClick {
-            canClick = state.controlEnabled
-            DispatchQueue.main.async { self.control = state.controlEnabled }
+        if state.capturePaused {
+            end(StreamResponse.pausedMessage)
+            return
         }
+        if let fastLAN = state.fastLAN { transport.setFastLAN(fastLAN, jumbo: false) }
+        let now = Date()
+        picture.recordPong(packet, at: now)
+        if state.controlEnabled != hostAllowsInput {
+            hostAllowsInput = state.controlEnabled
+            if !hostAllowsInput { releaseHeldInput() }
+            publishControl()
+        }
+        updateReconnecting(at: now)
     }
 
     func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer) {
+        videoDecoder(decoder, didDecode: imageBuffer, sequence: nil)
+    }
+
+    func videoDecoder(_ decoder: VideoDecoder, didDecode imageBuffer: CVImageBuffer, sequence: UInt32?) {
         let width = CVPixelBufferGetWidth(imageBuffer)
         let height = CVPixelBufferGetHeight(imageBuffer)
-        frames.push(imageBuffer)
-        let decoded = decodingSequence
         worker.async { [weak self] in
             guard let self, self.phase == .watching else { return }
-            self.decodedSequence = decoded
+            let firstPicture = !self.picture.hasPicture
+            self.frames.push(imageBuffer)
+            self.decodedSequence = sequence
+            let now = Date()
+            if self.reconnecting, let message = self.lastCaptureIssue {
+                DispatchQueue.main.async {
+                    if self.warning == message { self.warning = nil }
+                }
+            }
+            self.lastCaptureIssue = nil
+            self.picture.recordPicture(sequence: sequence, at: now)
+            self.updateReconnecting(at: now)
             self.decodedFrames += 1
             let resolutionChanged = width != self.frameWidth || height != self.frameHeight
             self.frameWidth = width
             self.frameHeight = height
-            if self.lastFrame == .distantPast {
+            if firstPicture {
                 self.sendMediaFeedback()
+                let vpn = self.routeKind == .vpn
                 DispatchQueue.main.async {
                     self.live = true
                     self.status = "Encrypted"
                     self.stats.resolutionWidth = width
                     self.stats.resolutionHeight = height
-                    self.stats.viaVPN = self.routeKind == .vpn
+                    self.stats.viaVPN = vpn
                 }
             } else if resolutionChanged {
                 DispatchQueue.main.async {
@@ -450,14 +517,59 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
                     self.stats.resolutionHeight = height
                 }
             }
-            self.lastFrame = Date()
+        }
+    }
+
+    private var allowsNewInput: Bool {
+        phase == .watching && hostAllowsInput && !inputPaused && picture.allowsInput(at: Date())
+    }
+
+    private func publishControl() {
+        let enabled = hostAllowsInput && !inputPaused && !reconnecting
+        DispatchQueue.main.async { self.control = enabled }
+    }
+
+    private func updateReconnecting(at now: Date) {
+        let stalled = picture.isStalled(at: now)
+        guard reconnecting != stalled else { return }
+        reconnecting = stalled
+        if stalled { releaseHeldInput() }
+        publishControl()
+        DispatchQueue.main.async { self.isReconnecting = stalled }
+    }
+
+    override func setInputPaused(_ paused: Bool) {
+        worker.async { [self] in
+            guard phase != .ended, inputPaused != paused else { return }
+            inputPaused = paused
+            if paused { releaseHeldInput() }
+            publishControl()
+        }
+    }
+
+    private func releaseHeldInput() {
+        guard phase == .watching else { return }
+        for key in heldKeys.releaseAll() { send(.inputEvent, key.packet(down: false)) }
+        for right in heldButtons { sendMouse(down: false, right: right, at: lastPointer) }
+        heldButtons.removeAll()
+        if let scroll = openScroll {
+            openScroll = nil
+            sendScroll(deltaX: 0, deltaY: 0, at: scroll.anchor, precise: scroll.precise,
+                       phase: Pairing.ScrollPhase.cancelled)
+        }
+    }
+
+    override func keyEvent(_ key: MacKey, down: Bool) {
+        worker.async { [self] in
+            guard phase == .watching, !down || allowsNewInput else { return }
+            let event = heldKeys.event(for: key, down: down)
+            send(.inputEvent, event.packet(down: down))
         }
     }
 
     override func typeKeys(_ keys: [MacKey]) {
         worker.async { [weak self] in
-            guard let self, self.phase == .watching, self.canClick,
-                  Date().timeIntervalSince(self.lastFrame) < 3 else { return }
+            guard let self, self.allowsNewInput else { return }
             for key in keys {
                 self.send(.inputEvent, key.packet(down: true))
                 self.send(.inputEvent, key.packet(down: false))
@@ -468,7 +580,8 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     override func moveMouse(to point: CGPoint) {
         let target = clampedNormalized(point)
         worker.async { [self] in
-            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
+            guard allowsNewInput else { return }
+            lastPointer = target
             send(.inputEvent, Pairing.mouseMove(x: target.x, y: target.y))
         }
     }
@@ -476,23 +589,32 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     override func mouseDown(at point: CGPoint, right: Bool) {
         let target = clampedNormalized(point)
         worker.async { [self] in
-            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
-            send(.inputEvent, Pairing.mouse(down: true, right: right, x: target.x, y: target.y))
+            guard allowsNewInput else { return }
+            lastPointer = target
+            heldButtons.insert(right)
+            sendMouse(down: true, right: right, at: target)
         }
     }
 
     override func mouseUp(at point: CGPoint, right: Bool) {
         let target = clampedNormalized(point)
         worker.async { [self] in
-            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
-            send(.inputEvent, Pairing.mouse(down: false, right: right, x: target.x, y: target.y))
+            guard phase == .watching else { return }
+            lastPointer = target
+            heldButtons.remove(right)
+            sendMouse(down: false, right: right, at: target)
         }
+    }
+
+    private func sendMouse(down: Bool, right: Bool, at target: CGPoint) {
+        send(.inputEvent, Pairing.mouse(down: down, right: right, x: target.x, y: target.y))
     }
 
     override func click(_ point: CGPoint, right: Bool) {
         let target = clampedNormalized(point)
         worker.async { [self] in
-            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
+            guard allowsNewInput else { return }
+            lastPointer = target
             for down in [true, false] {
                 send(.inputEvent, Pairing.mouse(down: down, right: right, x: target.x, y: target.y))
             }
@@ -508,19 +630,23 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     ) {
         let target = clampedNormalized(point)
         worker.async { [self] in
-            guard phase == .watching, canClick, Date().timeIntervalSince(lastFrame) < 3 else { return }
-            send(
-                .inputEvent,
-                Pairing.scroll(
-                    deltaX: deltaX,
-                    deltaY: deltaY,
-                    precise: precise,
-                    x: target.x,
-                    y: target.y,
-                    phase: scrollPhase
-                )
-            )
+            switch scrollPhase {
+            case Pairing.ScrollPhase.ended, Pairing.ScrollPhase.cancelled:
+                guard phase == .watching, openScroll != nil else { return }
+                openScroll = nil
+            case Pairing.ScrollPhase.began, Pairing.ScrollPhase.changed:
+                guard allowsNewInput else { return }
+                openScroll = (anchor: target, precise: precise)
+            default:
+                guard allowsNewInput else { return }
+            }
+            sendScroll(deltaX: deltaX, deltaY: deltaY, at: target, precise: precise, phase: scrollPhase)
         }
+    }
+
+    private func sendScroll(deltaX: Double, deltaY: Double, at target: CGPoint, precise: Bool, phase: UInt8) {
+        send(.inputEvent, Pairing.scroll(deltaX: deltaX, deltaY: deltaY, precise: precise,
+                                        x: target.x, y: target.y, phase: phase))
     }
 
     func udpTransportDidLoseFrames(_ transport: UDPTransport) {
@@ -538,9 +664,12 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         send(.keyframeRequest)
     }
     override func stop() { worker.async { [self] in end(nil) } }
-    private func end(_ error: String?) {
+    private func end(_ error: String?, authenticationFailed: Bool = false) {
         guard phase != .ended else { return }
-        if phase == .watching { send(.disconnect) }
+        if phase == .watching {
+            releaseHeldInput()
+            send(.disconnect)
+        }
         phase = .ended
         password = ""
         timer?.cancel()
@@ -551,7 +680,14 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
         transport.sessionKey = nil
         decoder.invalidate()
         if let error {
-            DispatchQueue.main.async { self.status = error; self.failed = true; self.live = false }
+            DispatchQueue.main.async {
+                self.status = error
+                self.authFailed = authenticationFailed
+                self.failed = true
+                self.live = false
+                self.control = false
+                self.isReconnecting = false
+            }
         }
     }
 }

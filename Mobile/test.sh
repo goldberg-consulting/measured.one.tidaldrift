@@ -16,6 +16,10 @@ xcrun swiftc -module-cache-path /tmp/td-mobtests \
     -framework XCTest \
     -lz \
     Sources/ViewportTransform.swift \
+    Sources/ConnectionMode.swift \
+    Sources/SavedHosts.swift \
+    Sources/SessionLiveness.swift \
+    Sources/SessionLivenessRFBKeys.swift \
     Sources/Pairing.swift \
     Sources/MacKey.swift \
     Sources/MobileLAN.swift \
@@ -24,10 +28,16 @@ xcrun swiftc -module-cache-path /tmp/td-mobtests \
     Sources/RFBProtocol.swift \
     Sources/RFBFramebuffer.swift \
     Sources/RFBKeyMap.swift \
+    ../TidalDrift/LocalCast/Core/IdlePicture.swift \
+    ../TidalDrift/LocalCast/Client/ViewerPictureRefresh.swift \
     ../TidalDrift/LocalCast/Security/SessionCrypto.swift \
     ../TidalDrift/LocalCast/Transport/PacketProtocol.swift \
     Tests/ViewportTransformTests.swift \
     Tests/RFBTests.swift \
     Tests/HeartbeatTests.swift \
+    Tests/RoutePolicyTests.swift \
+    Tests/SavedHostsTests.swift \
+    Tests/InputTests.swift \
+    Tests/SessionLivenessTests.swift \
     -o "$tmp/ViewportTests.xctest/Contents/MacOS/ViewportTests"
 xcrun xctest "$tmp/ViewportTests.xctest"

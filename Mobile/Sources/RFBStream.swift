@@ -26,7 +26,8 @@ final class RFBStream: RemoteSession {
 
     private var routeKind: MobileLAN.Route.Kind = .lan
     private var timer: DispatchSourceTimer?
-    private var connectTicks = 0
+    private var connectingSince = 0.0
+    private var firstPictureDeadline: TimeInterval?
 
     // Buffered TCP reader state (all accessed strictly on `worker`).
     private var readBuffer = Data()
@@ -42,7 +43,10 @@ final class RFBStream: RemoteSession {
     private var hasRenderedInitialFrame = false
 
     // Input state.
+    private var inputPaused = false
+    private var heldKeys = RFBHeldKeys()
     private var pointerButtonMask: UInt8 = 0
+    private var lastPointer = CGPoint.zero
     private var lastMoveSentUptime: Double = 0
     private var scrollAccumX: Double = 0
     private var scrollAccumY: Double = 0
@@ -108,7 +112,7 @@ final class RFBStream: RemoteSession {
             let conn = NWConnection(to: endpoint, using: params)
             self.connection = conn
             self.phase = .connecting
-            self.connectTicks = 0
+            self.connectingSince = ProcessInfo.processInfo.systemUptime
 
             conn.stateUpdateHandler = { [weak self] state in
                 self?.handleConnectionState(state)
@@ -143,9 +147,17 @@ final class RFBStream: RemoteSession {
         }
         routeKind = current.kind
 
+        let now = ProcessInfo.processInfo.systemUptime
+        if phase == .readingAuthFailureReason {
+            if now - connectingSince >= SessionLiveness.screenSharingHandshakeTimeout { authenticationRejected() }
+            return
+        }
+        if let deadline = firstPictureDeadline, now >= deadline {
+            end("Screen Sharing connected, but the Mac sent no picture. Check that its screen is awake and try again.")
+            return
+        }
         if phase == .connecting || phase == .handshaking {
-            connectTicks += 1
-            if connectTicks >= 12 {
+            if firstPictureDeadline == nil, now - connectingSince >= SessionLiveness.screenSharingHandshakeTimeout {
                 if routeKind == .vpn {
                     end("Screen Sharing timed out over VPN. Confirm Screen Sharing is enabled on your Mac and port \(port) is reachable.")
                 } else {
@@ -156,7 +168,6 @@ final class RFBStream: RemoteSession {
         }
 
         guard phase == .watching else { return }
-        let now = ProcessInfo.processInfo.systemUptime
         let interval = max(0.001, now - lastStatsUptime)
         let bitrateMbps = Double(receivedBytes) * 8 / interval / 1_000_000
         let fps = Double(decodedFrames) / interval
@@ -187,13 +198,13 @@ final class RFBStream: RemoteSession {
             beginHandshake()
 
         case .waiting(let error):
-            if phase == .connecting && connectTicks >= 4 {
+            if phase == .connecting && ProcessInfo.processInfo.systemUptime - connectingSince >= 4 {
                 end("Couldn’t reach \(address):\(port) (\(error.localizedDescription)). Confirm Screen Sharing is turned on.")
             }
 
         case .failed(let error):
             if phase == .readingAuthFailureReason {
-                end(RFBError.authenticationFailed(nil).localizedDescription)
+                authenticationRejected()
             } else {
                 end("Screen Sharing connection failed: \(error.localizedDescription)")
             }
@@ -268,7 +279,7 @@ final class RFBStream: RemoteSession {
 
             if let error {
                 if self.phase == .readingAuthFailureReason {
-                    self.end(RFBError.authenticationFailed(nil).localizedDescription)
+                    self.authenticationRejected()
                 } else {
                     self.end("Screen Sharing connection lost: \(error.localizedDescription)")
                 }
@@ -277,7 +288,7 @@ final class RFBStream: RemoteSession {
 
             if isComplete {
                 if self.phase == .readingAuthFailureReason {
-                    self.end(RFBError.authenticationFailed(nil).localizedDescription)
+                    self.authenticationRejected()
                 } else {
                     self.end("The Screen Sharing host closed the connection.")
                 }
@@ -347,7 +358,8 @@ final class RFBStream: RemoteSession {
                 let offered = Array(typesData)
                 switch RFBSecuritySelection.choose(offered: offered, username: username, password: password) {
                 case .failure(let error):
-                    self.end(error.localizedDescription)
+                    let needsCredentials = error == .usernameRequiredForARD || error == .passwordRequiredForVNC
+                    self.end(error.localizedDescription, authenticationFailed: needsCredentials)
                 case .success(let chosen):
                     self.send(Data([chosen.rawValue])) { [weak self] in
                         self?.performAuthentication(chosen)
@@ -427,12 +439,16 @@ final class RFBStream: RemoteSession {
             if version.sendsReasonOnFailure {
                 phase = .readingAuthFailureReason
                 readFailureReason { reason in
-                    self.end(RFBError.authenticationFailed(reason).localizedDescription)
+                    self.authenticationRejected(reason)
                 }
             } else {
-                end(RFBError.authenticationFailed(nil).localizedDescription)
+                authenticationRejected()
             }
         }
+    }
+
+    private func authenticationRejected(_ reason: String? = nil) {
+        end(RFBError.authenticationFailed(reason).localizedDescription, authenticationFailed: true)
     }
 
     private func readFailureReason(_ completion: @escaping (String) -> Void) {
@@ -451,6 +467,7 @@ final class RFBStream: RemoteSession {
     }
 
     private func completeAuthentication() {
+        firstPictureDeadline = ProcessInfo.processInfo.systemUptime + SessionLiveness.screenSharingFirstPictureTimeout
         if remember && (!username.isEmpty || !password.isEmpty) {
             let cred = ScreenShareCredential(username: username, password: password)
             if !ScreenShareCredentials.save(cred, address: address, port: port) {
@@ -479,7 +496,7 @@ final class RFBStream: RemoteSession {
                 self.end(RFBError.protocolViolation("ServerInit desktop name too long").localizedDescription)
                 return
             }
-            readExact(nameLen) { [self] _ in
+            readExact(nameLen) { [self] nameData in
                 do {
                     let fb = try RFBFramebuffer(width: width, height: height, pixelFormat: serverFormat)
                     self.zlibInflater = try RFBZlibInflater()
@@ -502,12 +519,14 @@ final class RFBStream: RemoteSession {
                     self.lastStatsUptime = ProcessInfo.processInfo.systemUptime
                     self.latencyMeasureStart = self.lastStatsUptime
 
+                    let name = String(data: nameData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let vpn = self.routeKind == .vpn
                     DispatchQueue.main.async {
-                        self.control = true
+                        self.serverName = name.flatMap { $0.isEmpty ? nil : $0 }
                         self.status = "Connected · Waiting for picture"
                         self.stats.resolutionWidth = width
                         self.stats.resolutionHeight = height
-                        self.stats.viaVPN = self.routeKind == .vpn
+                        self.stats.viaVPN = vpn
                     }
 
                     self.send(setupPayload)
@@ -571,10 +590,10 @@ final class RFBStream: RemoteSession {
         }
     }
 
-    private func readRectangles(remaining: Int, resized: Bool) {
+    private func readRectangles(remaining: Int, resized: Bool, receivedPixels: Bool = false) {
         guard phase == .watching, let fb = framebuffer else { return }
         if remaining == 0 {
-            publishFramebuffer(fb, requestFullFrame: resized)
+            publishFramebuffer(fb, requestFullFrame: resized, receivedPixels: receivedPixels)
             readNextServerMessage()
             return
         }
@@ -591,7 +610,8 @@ final class RFBStream: RemoteSession {
                 readExact(byteCount) { [self] pixels in
                     do {
                         try fb.applyRaw(rect: rect, data: pixels)
-                        readRectangles(remaining: remaining - 1, resized: resized)
+                        readRectangles(remaining: remaining - 1, resized: resized,
+                                       receivedPixels: receivedPixels || (rect.width > 0 && rect.height > 0))
                     } catch {
                         self.end(error.localizedDescription)
                     }
@@ -603,7 +623,7 @@ final class RFBStream: RemoteSession {
                     let srcY = Int(RFBWire.readUInt16BE(coords, at: 2))
                     do {
                         try fb.applyCopyRect(rect: rect, srcX: srcX, srcY: srcY)
-                        readRectangles(remaining: remaining - 1, resized: resized)
+                        readRectangles(remaining: remaining - 1, resized: resized, receivedPixels: receivedPixels)
                     } catch {
                         self.end(error.localizedDescription)
                     }
@@ -622,7 +642,8 @@ final class RFBStream: RemoteSession {
                                 throw RFBError.decompressionFailed("Missing Zlib inflater")
                             }
                             try fb.applyZlib(rect: rect, compressed: compressed, inflater: inflater)
-                            readRectangles(remaining: remaining - 1, resized: resized)
+                        readRectangles(remaining: remaining - 1, resized: resized,
+                                       receivedPixels: receivedPixels || (rect.width > 0 && rect.height > 0))
                         } catch {
                             self.end(error.localizedDescription)
                         }
@@ -642,7 +663,8 @@ final class RFBStream: RemoteSession {
                                 throw RFBError.decompressionFailed("Missing ZRLE inflater")
                             }
                             try fb.applyZRLE(rect: rect, compressed: compressed, inflater: inflater)
-                            readRectangles(remaining: remaining - 1, resized: resized)
+                        readRectangles(remaining: remaining - 1, resized: resized,
+                                       receivedPixels: receivedPixels || (rect.width > 0 && rect.height > 0))
                         } catch {
                             self.end(error.localizedDescription)
                         }
@@ -669,7 +691,7 @@ final class RFBStream: RemoteSession {
         }
     }
 
-    private func publishFramebuffer(_ fb: RFBFramebuffer, requestFullFrame: Bool) {
+    private func publishFramebuffer(_ fb: RFBFramebuffer, requestFullFrame: Bool, receivedPixels: Bool) {
         if let start = latencyMeasureStart {
             let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - start) * 1_000)
             if elapsedMs < 2_500 {
@@ -681,17 +703,20 @@ final class RFBStream: RemoteSession {
         }
 
         // Convert BGRA framebuffer to immutable CGImage/CIImage off the main thread.
-        if !requestFullFrame, let ciImage = fb.makeCIImage() {
+        if !requestFullFrame, receivedPixels || hasRenderedInitialFrame, let ciImage = fb.makeCIImage() {
             frames.push(ciImage, width: fb.width, height: fb.height)
             decodedFrames += 1
 
             if !hasRenderedInitialFrame {
                 hasRenderedInitialFrame = true
+                firstPictureDeadline = nil
                 let w = fb.width
                 let h = fb.height
                 let vpn = routeKind == .vpn
+                let control = !inputPaused
                 DispatchQueue.main.async {
                     self.live = true
+                    self.control = control
                     self.status = "Screen Sharing"
                     self.stats.resolutionWidth = w
                     self.stats.resolutionHeight = h
@@ -700,10 +725,11 @@ final class RFBStream: RemoteSession {
             }
         }
 
-        if requestFullFrame {
+        let needsFullFrame = requestFullFrame || !hasRenderedInitialFrame
+        if needsFullFrame {
             latencyMeasureStart = ProcessInfo.processInfo.systemUptime
         }
-        sendUpdateRequest(incremental: !requestFullFrame, width: fb.width, height: fb.height)
+        sendUpdateRequest(incremental: !needsFullFrame, width: fb.width, height: fb.height)
     }
 
     // MARK: - Pointer & Keyboard Input
@@ -725,12 +751,51 @@ final class RFBStream: RemoteSession {
         }
     }
 
+    private var allowsNewInput: Bool { phase == .watching && hasRenderedInitialFrame && !inputPaused }
+
+    override func setInputPaused(_ paused: Bool) {
+        worker.async { [self] in
+            guard phase != .ended, inputPaused != paused else { return }
+            inputPaused = paused
+            if paused { releaseHeldInput() }
+            let enabled = allowsNewInput
+            DispatchQueue.main.async { self.control = enabled }
+        }
+    }
+
+    private func releaseHeldInput() {
+        guard phase == .watching else { return }
+        if pointerButtonMask != 0, let (x, y) = pixelCoords(for: lastPointer) {
+            pointerButtonMask = 0
+            send(RFBWire.pointerEvent(buttonMask: 0, x: x, y: y))
+        }
+        scrollAccumX = 0
+        scrollAccumY = 0
+        sendKeyEvents(heldKeys.releaseAll())
+    }
+
+    override func keyEvent(_ key: MacKey, down: Bool) {
+        worker.async { [self] in
+            guard phase == .watching, !down || allowsNewInput else { return }
+            sendKeyEvents(heldKeys.events(for: key, down: down))
+        }
+    }
+
+    private func sendKeyEvents(_ events: [RFBKeyMap.Event]) {
+        guard !events.isEmpty else { return }
+        var batch = Data(capacity: events.count * 8)
+        for event in events { batch.append(RFBWire.keyEvent(down: event.down, keysym: event.keysym)) }
+        noteInputForLatency()
+        send(batch)
+    }
+
     override func moveMouse(to point: CGPoint) {
         worker.async { [self] in
-            guard phase == .watching, let (x, y) = pixelCoords(for: point) else { return }
+            guard allowsNewInput, let (x, y) = pixelCoords(for: point) else { return }
             let now = ProcessInfo.processInfo.systemUptime
             guard now - lastMoveSentUptime >= 0.012 else { return }
             lastMoveSentUptime = now
+            lastPointer = point
             noteInputForLatency()
             send(RFBWire.pointerEvent(buttonMask: pointerButtonMask, x: x, y: y))
         }
@@ -738,7 +803,8 @@ final class RFBStream: RemoteSession {
 
     override func mouseDown(at point: CGPoint, right: Bool) {
         worker.async { [self] in
-            guard phase == .watching, let (x, y) = pixelCoords(for: point) else { return }
+            guard allowsNewInput, let (x, y) = pixelCoords(for: point) else { return }
+            lastPointer = point
             pointerButtonMask |= right ? 0x04 : 0x01
             noteInputForLatency()
             send(RFBWire.pointerEvent(buttonMask: pointerButtonMask, x: x, y: y))
@@ -748,6 +814,7 @@ final class RFBStream: RemoteSession {
     override func mouseUp(at point: CGPoint, right: Bool) {
         worker.async { [self] in
             guard phase == .watching, let (x, y) = pixelCoords(for: point) else { return }
+            lastPointer = point
             pointerButtonMask &= ~(right ? 0x04 : 0x01)
             noteInputForLatency()
             send(RFBWire.pointerEvent(buttonMask: pointerButtonMask, x: x, y: y))
@@ -756,7 +823,8 @@ final class RFBStream: RemoteSession {
 
     override func click(_ point: CGPoint, right: Bool) {
         worker.async { [self] in
-            guard phase == .watching, let (x, y) = pixelCoords(for: point) else { return }
+            guard allowsNewInput, let (x, y) = pixelCoords(for: point) else { return }
+            lastPointer = point
             let bit: UInt8 = right ? 0x04 : 0x01
             let downMask = pointerButtonMask | bit
             let upMask = pointerButtonMask & ~bit
@@ -777,7 +845,7 @@ final class RFBStream: RemoteSession {
         phase scrollPhase: UInt8 = Pairing.ScrollPhase.none
     ) {
         worker.async { [self] in
-            guard phase == .watching, let (x, y) = pixelCoords(for: point) else { return }
+            guard allowsNewInput, let (x, y) = pixelCoords(for: point) else { return }
             if scrollPhase == Pairing.ScrollPhase.ended || scrollPhase == Pairing.ScrollPhase.cancelled {
                 scrollAccumX = 0
                 scrollAccumY = 0
@@ -819,16 +887,8 @@ final class RFBStream: RemoteSession {
 
     override func typeKeys(_ keys: [MacKey]) {
         worker.async { [self] in
-            guard phase == .watching else { return }
-            var batch = Data()
-            for key in keys {
-                for ev in RFBKeyMap.events(for: key) {
-                    batch.append(RFBWire.keyEvent(down: ev.down, keysym: ev.keysym))
-                }
-            }
-            guard !batch.isEmpty else { return }
-            noteInputForLatency()
-            send(batch)
+            guard allowsNewInput else { return }
+            sendKeyEvents(keys.flatMap { RFBKeyMap.events(for: $0) })
         }
     }
 
@@ -836,21 +896,17 @@ final class RFBStream: RemoteSession {
     override func typeText(_ text: String, modifiers: UInt64) -> Bool {
         guard let events = RFBKeyMap.events(forText: text, modifiers: modifiers) else { return false }
         worker.async { [self] in
-            guard phase == .watching else { return }
-            var batch = Data(capacity: events.count * 8)
-            for ev in events {
-                batch.append(RFBWire.keyEvent(down: ev.down, keysym: ev.keysym))
-            }
-            noteInputForLatency()
-            send(batch)
+            guard allowsNewInput else { return }
+            sendKeyEvents(events)
         }
         return true
     }
 
     // MARK: - Shutdown
 
-    private func end(_ error: String?) {
+    private func end(_ error: String?, authenticationFailed: Bool = false) {
         guard phase != .ended else { return }
+        releaseHeldInput()
         phase = .ended
         username = ""
         password = ""
@@ -869,6 +925,7 @@ final class RFBStream: RemoteSession {
         if let error {
             DispatchQueue.main.async {
                 self.status = error
+                self.authFailed = authenticationFailed
                 self.failed = true
                 self.live = false
                 self.control = false

@@ -30,7 +30,9 @@ targets:
       - path: PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: ../TidalDrift/LocalCast/Core/NetworkTuning.swift
+      - path: ../TidalDrift/LocalCast/Core/IdlePicture.swift
       - path: ../TidalDrift/LocalCast/Core/VideoColorProfile.swift
+      - path: ../TidalDrift/Models/RemoteStreamingTypes.swift
       - path: ../TidalDrift/LocalCast/Security/LocalCastAccess.swift
       - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
       - path: ../TidalDrift/LocalCast/Transport/PacketProtocol.swift
@@ -40,6 +42,7 @@ targets:
       - path: ../TidalDrift/LocalCast/Client/VideoAccessUnit.swift
       - path: ../TidalDrift/LocalCast/Client/MediaReorderBuffer.swift
       - path: ../TidalDrift/LocalCast/Client/VideoDecoder.swift
+      - path: ../TidalDrift/LocalCast/Client/ViewerPictureRefresh.swift
   TidalDriftBroadcast:
     type: app-extension
     platform: iOS
@@ -81,7 +84,15 @@ targets:
       - path: Tests/ViewportTransformTests.swift
       - path: Tests/RFBTests.swift
       - path: Tests/HeartbeatTests.swift
+      - path: Tests/RoutePolicyTests.swift
+      - path: Tests/SavedHostsTests.swift
+      - path: Tests/InputTests.swift
+      - path: Tests/SessionLivenessTests.swift
       - path: Sources/ViewportTransform.swift
+      - path: Sources/ConnectionMode.swift
+      - path: Sources/SavedHosts.swift
+      - path: Sources/SessionLiveness.swift
+      - path: Sources/SessionLivenessRFBKeys.swift
       - path: Sources/Pairing.swift
       - path: Sources/MacKey.swift
       - path: Sources/MobileLAN.swift
@@ -90,6 +101,8 @@ targets:
       - path: Sources/RFBProtocol.swift
       - path: Sources/RFBFramebuffer.swift
       - path: Sources/RFBKeyMap.swift
+      - path: ../TidalDrift/LocalCast/Core/IdlePicture.swift
+      - path: ../TidalDrift/LocalCast/Client/ViewerPictureRefresh.swift
       - path: ../TidalDrift/LocalCast/Security/SessionCrypto.swift
       - path: ../TidalDrift/LocalCast/Transport/PacketProtocol.swift
 schemes:
