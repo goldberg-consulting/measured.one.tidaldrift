@@ -18,24 +18,68 @@ final class UpdateCheckTests: XCTestCase {
         XCTAssertNil(SemanticVersion("1"))
         XCTAssertNil(SemanticVersion("1.2.abc"))
         XCTAssertNil(SemanticVersion("1..2"))
+        XCTAssertNil(SemanticVersion("v1.13.0-../../evil"))
+        XCTAssertNil(SemanticVersion("v1.13.0-rc.1?next=evil"))
+        XCTAssertNil(SemanticVersion("v1.13.0-rc..1"))
     }
 
-    func test_validatedReleaseURL_allowsOnlyTidalDriftGitHubReleases() {
-        let valid = "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.13.0"
-        XCTAssertEqual(UpdateCheckService.validatedReleaseURL(from: valid).absoluteString, valid)
+    func test_releaseURL_buildsTrustedTagURLAndIgnoresTamperedPayloadHTMLURL() {
+        let version = SemanticVersion("v1.13.0")!
+        XCTAssertEqual(
+            UpdateCheckService.releaseURL(for: version, rawTagName: "v1.13.0").absoluteString,
+            "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.13.0"
+        )
+        XCTAssertEqual(
+            UpdateCheckService.releaseURL(for: version, rawTagName: "1.13.0").absoluteString,
+            "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/1.13.0"
+        )
 
-        for unsafe in [
-            nil,
-            "",
-            "http://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.13.0",
+        let response = HTTPURLResponse(
+            url: UpdateCheckService.latestReleaseAPIURL,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+
+        // Even with dot-segment traversal or untrusted html_url in payload, evaluate constructs the local tag URL.
+        for tamperedHTMLURL in [
+            "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/../../../../evil",
+            "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/%2e%2e/%2e%2e/evil",
             "https://evil.example.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.13.0",
-            "https://github.com/other/repo/releases/tag/v1.13.0",
             "javascript:alert(1)"
         ] {
-            XCTAssertEqual(
-                UpdateCheckService.validatedReleaseURL(from: unsafe),
-                UpdateCheckService.defaultReleasesURL
+            let payload = Data(
+                #"{"tag_name":"v1.13.0","html_url":"\#(tamperedHTMLURL)"}"#.utf8
             )
+            let result = UpdateCheckService.evaluate(
+                data: payload,
+                response: response,
+                currentVersionString: "1.12.6"
+            )
+            XCTAssertEqual(
+                result,
+                .updateAvailable(
+                    currentVersion: "1.12.6",
+                    latestVersion: "1.13.0",
+                    releaseURL: URL(
+                        string: "https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/tag/v1.13.0"
+                    )!
+                )
+            )
+        }
+
+        // Unparseable tag with tampered html_url falls back to the hardcoded defaultReleasesURL.
+        let badTagPayload = Data(
+            #"{"tag_name":"v1.13.0-../../evil","html_url":"https://github.com/goldberg-consulting/measured.one.tidaldrift/releases/../../../../evil"}"#.utf8
+        )
+        if case let .failed(_, url) = UpdateCheckService.evaluate(
+            data: badTagPayload,
+            response: response,
+            currentVersionString: "1.12.6"
+        ) {
+            XCTAssertEqual(url, UpdateCheckService.defaultReleasesURL)
+        } else {
+            XCTFail("Expected failure for malformed tag_name")
         }
     }
 

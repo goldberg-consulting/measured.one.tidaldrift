@@ -55,8 +55,11 @@ struct SemanticVersion: Equatable, Comparable, Sendable {
             let preSegments = parts[1].split(separator: ".", omittingEmptySubsequences: false)
             guard !preSegments.isEmpty else { return nil }
             for segment in preSegments {
-                guard !segment.isEmpty else { return nil }
-                if segment.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(segment) {
+                guard !segment.isEmpty,
+                      segment.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
+                    return nil
+                }
+                if segment.allSatisfy(\.isNumber), let number = Int(segment) {
                     parsedPrerelease.append(.numeric(number))
                 } else {
                     parsedPrerelease.append(.text(String(segment)))
@@ -123,11 +126,9 @@ final class UpdateCheckService: ObservableObject {
 
     private struct GitHubReleaseResponse: Decodable {
         let tagName: String
-        let htmlURL: String?
 
         private enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
-            case htmlURL = "html_url"
         }
     }
 
@@ -198,18 +199,38 @@ final class UpdateCheckService: ObservableObject {
         return request
     }
 
-    nonisolated static func validatedReleaseURL(from rawURL: String?) -> URL {
-        guard let rawURL,
-              let url = URL(string: rawURL),
-              url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == "github.com",
-              url.path.hasPrefix("/goldberg-consulting/measured.one.tidaldrift/releases/") else {
+    nonisolated static func releaseURL(for version: SemanticVersion, rawTagName: String? = nil) -> URL {
+        let prefix: String
+        if let rawTagName {
+            let trimmed = rawTagName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("V") {
+                prefix = "V"
+            } else if trimmed.hasPrefix("v") {
+                prefix = "v"
+            } else {
+                prefix = ""
+            }
+        } else {
+            prefix = "v"
+        }
+
+        let tag = "\(prefix)\(version.rawValue)"
+        guard !tag.isEmpty,
+              tag != ".",
+              tag != "..",
+              !tag.contains(".."),
+              tag.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) else {
             return defaultReleasesURL
         }
-        return url
+
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "github.com"
+        components.path = "/goldberg-consulting/measured.one.tidaldrift/releases/tag/\(tag)"
+        return components.url ?? defaultReleasesURL
     }
 
-    static func evaluate(
+    nonisolated static func evaluate(
         data: Data,
         response: URLResponse,
         currentVersionString: String
@@ -240,11 +261,11 @@ final class UpdateCheckService: ObservableObject {
               let current = SemanticVersion(currentVersionString) else {
             return .failed(
                 message: "Could not compare version \(currentVersionString) with release \(payload.tagName).",
-                releasesURL: validatedReleaseURL(from: payload.htmlURL)
+                releasesURL: defaultReleasesURL
             )
         }
 
-        let releaseURL = validatedReleaseURL(from: payload.htmlURL)
+        let releaseURL = releaseURL(for: latest, rawTagName: payload.tagName)
         if latest > current {
             return .updateAvailable(
                 currentVersion: current.rawValue,
