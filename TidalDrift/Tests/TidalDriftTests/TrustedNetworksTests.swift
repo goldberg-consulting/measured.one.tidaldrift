@@ -291,4 +291,51 @@ final class TrustedNetworksTests: XCTestCase {
         XCTAssertNil(manager.suspendedRoute)
         XCTAssertEqual(changes, [.temporarilyOffline, .trustRevoked])
     }
+
+    @MainActor
+    func testRenamingLiveOrSuspendedTrustDoesNotRevokeIt() throws {
+        let suite = "trust-rename-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previousTrust = MetalTrust.shared.current
+        defer { MetalTrust.shared.update(previousTrust) }
+        var changes: [TrustedNetworks.TrustChange] = []
+        let manager = TrustedNetworks(defaults: defaults, monitorChanges: false) {
+            changes.append($0)
+        }
+        var namedHome = home
+        namedHome.name = "Home"
+        manager.save(namedHome)
+        let link = MetalRoute(network: home, source: "192.168.1.20", interface: "en0")
+        let inventory = NetworkInventory(home: [link])
+        manager.apply(inventory: inventory)
+        // MobileReceiver compares its captured snapshot against current trust.
+        let liveSnapshot = try XCTUnwrap(MetalTrust.shared.current)
+
+        manager.rename(home, to: "  Studio  ")
+        XCTAssertEqual(manager.active?.network.displayName, "Studio")
+        XCTAssertEqual(manager.active?.listenerSources, link.listenerSources)
+        XCTAssertEqual(manager.active?.network.vpn, home.vpn)
+        XCTAssertEqual(manager.apply(inventory: inventory), .unchanged)
+        XCTAssertEqual(MetalTrust.shared.current, liveSnapshot)
+        XCTAssertTrue(changes.isEmpty)
+        let reloaded = TrustedNetworks(defaults: defaults, monitorChanges: false, updateGlobalTrust: false)
+        XCTAssertEqual(reloaded.saved.first?.displayName, "Studio")
+
+        manager.apply(inventory: NetworkInventory())
+        manager.rename(home, to: "Office")
+        XCTAssertEqual(manager.suspendedRoute?.network.displayName, "Office")
+        XCTAssertEqual(manager.apply(inventory: inventory), .trustedRestored)
+        XCTAssertEqual(changes, [.temporarilyOffline, .trustedRestored])
+
+        var edited = try XCTUnwrap(manager.saved.first)
+        edited.vpn = nil
+        manager.save(edited)
+        XCTAssertNil(manager.active)
+        XCTAssertNil(MetalTrust.shared.current)
+        XCTAssertEqual(changes.last, .trustRevoked)
+        manager.save(edited, remove: true)
+        manager.rename(edited, to: "Not trusted again")
+        XCTAssertTrue(manager.saved.isEmpty)
+    }
 }

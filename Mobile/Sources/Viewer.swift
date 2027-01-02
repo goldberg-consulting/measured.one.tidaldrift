@@ -6,6 +6,7 @@ struct Viewer: View {
     @AppStorage("viewerTouchMode") private var storedTouchMode = TouchInputMode.direct.rawValue
     let onFallbackToScreenSharing: (() -> Void)?
     var onChangePassword: (() -> Void)? = nil
+    var peerId: String? = nil
     let close: () -> Void
 
     @Environment(\.scenePhase) var phase
@@ -151,7 +152,9 @@ struct Viewer: View {
                     name: stream.hostName,
                     address: stream.address,
                     mode: stream.mode,
-                    port: stream.port
+                    port: stream.port,
+                    peerId: peerId,
+                    serverName: stream.serverName
                 )
                 scheduleHUDAutoHide(delay: 4.5)
             } else {
@@ -181,14 +184,12 @@ struct Viewer: View {
         }
         .onAppear {
             viewport.touchMode = TouchInputMode(rawValue: storedTouchMode) ?? .direct
-            UIApplication.shared.isIdleTimerDisabled = true
             stream.setInputPaused(phase != .active)
             stream.start()
         }
         .onDisappear {
             hudAutoHideTask?.cancel()
             typing = false
-            UIApplication.shared.isIdleTimerDisabled = false
             stream.stop()
         }
     }

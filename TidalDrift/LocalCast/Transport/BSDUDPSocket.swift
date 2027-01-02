@@ -220,9 +220,12 @@ final class BSDUDPSocket {
                             Darwin.sendto(rawFD, base, raw.count, MSG_DONTWAIT, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
                         }
                     }
+                    if sent < 0 { NetworkCheckUDPErrors.capture() }
                     return sent == raw.count
                 }
-                return Darwin.send(rawFD, base, raw.count, MSG_DONTWAIT) == raw.count
+                let sent = Darwin.send(rawFD, base, raw.count, MSG_DONTWAIT)
+                if sent < 0 { NetworkCheckUDPErrors.capture() }
+                return sent == raw.count
             }
         }
     }

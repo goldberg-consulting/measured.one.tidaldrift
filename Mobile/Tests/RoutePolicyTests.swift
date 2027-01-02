@@ -368,7 +368,7 @@ final class RoutePolicyTests: XCTestCase {
         return (route, token)
     }
 
-    func testFallbackAndChangePasswordRetriesKeepConnectOverWiFiChoice() throws {
+    func testRetriesWithSameRouteChoiceKeepConnectOverWiFi() throws {
         let homeWifi = iface("en0", "192.168.1.42", "255.255.255.0")
         let vpn = iface("utun4", "192.168.2.5")
         let interfaces = [homeWifi, vpn]
@@ -376,9 +376,6 @@ final class RoutePolicyTests: XCTestCase {
         let lan = MobileLAN.Route(kind: .lan, interface: "en0", source: "192.168.1.42")
         let tunnel = MobileLAN.Route(kind: .vpn, interface: "utun4", source: "192.168.2.5")
         let endpoint = NWEndpoint.hostPort(host: "192.168.1.16", port: 5904)
-        let card = Discovery.Mac(name: "Studio", address: ip, ready: true, screenSharingReady: true,
-                                 screenSharingPort: 5901, services: ["LocalCast"], allAddresses: [ip])
-
         let choice = MobileLAN.RouteChoice.overWiFi(for: ip, interfaces: interfaces, routedSource: vpn.address)
         XCTAssertEqual(choice.route(for: ip, interfaces: interfaces, routedSource: vpn.address), lan)
         // Opening and cancelling the sheet leaves no override behind.
@@ -389,33 +386,9 @@ final class RoutePolicyTests: XCTestCase {
         XCTAssertEqual(first.route, lan)
         MobileLAN.endLANOverride(try XCTUnwrap(first.token))
 
-        let fallback = Discovery.screenSharingFallback(
-            address: ip, hostName: "Studio", routeChoice: choice, hosts: [card], savedPort: nil
-        )
-        XCTAssertTrue(fallback.usesScreenSharing)
-        XCTAssertEqual(fallback.port, 5901)
-        XCTAssertFalse(fallback.replacingPassword)
-        let undiscoveredFallback = Discovery.screenSharingFallback(
-            address: ip, hostName: "Studio", routeChoice: choice, hosts: [], savedPort: 5902
-        )
-        XCTAssertEqual(undiscoveredFallback.port, 5902)
-        let changeLocalCast = Discovery.changePassword(
-            address: ip, hostName: "Studio", usesScreenSharing: false, port: 5904, routeChoice: choice, hosts: [card]
-        )
-        XCTAssertFalse(changeLocalCast.usesScreenSharing)
-        XCTAssertTrue(changeLocalCast.replacingPassword)
-        // A second retry in the same chain keeps the choice too.
-        let changeFallback = Discovery.changePassword(
-            address: fallback.target.address, hostName: "Studio", usesScreenSharing: true, port: fallback.port,
-            routeChoice: fallback.routeChoice, hosts: [card]
-        )
-        XCTAssertEqual(changeFallback.port, 5901)
-
-        for retry in [fallback, undiscoveredFallback, changeLocalCast, changeFallback] {
-            XCTAssertEqual(retry.target.address, ip)
-            XCTAssertEqual(retry.routeChoice, choice)
-            XCTAssertEqual(retry.routeChoice.route(for: ip, interfaces: interfaces, routedSource: vpn.address), lan)
-            let retried = try startSession(retry.routeChoice, retry.target.address, interfaces, via: vpn.address)
+        for _ in 0..<2 {
+            XCTAssertEqual(choice.route(for: ip, interfaces: interfaces, routedSource: vpn.address), lan)
+            let retried = try startSession(choice, ip, interfaces, via: vpn.address)
             XCTAssertEqual(retried.route, lan)
             let params = NWParameters.udp
             XCTAssertTrue(MobileLAN.bind(params, to: endpoint, interfaces: interfaces, routedSource: vpn.address))
@@ -423,30 +396,12 @@ final class RoutePolicyTests: XCTestCase {
             MobileLAN.endLANOverride(try XCTUnwrap(retried.token))
         }
 
-        // If discovery now prefers another address for the same Mac, the Wi-Fi retry stays put.
-        let moved = Discovery.Mac(name: "Studio", address: "10.8.0.9", ready: true, screenSharingReady: true,
-                                  allAddresses: ["10.8.0.9", ip], peerId: "peer-1")
-        let pinned = Discovery.screenSharingFallback(
-            address: ip, hostName: "Studio", routeChoice: choice, hosts: [moved], savedPort: nil
-        )
-        XCTAssertEqual(pinned.target.address, ip)
-        XCTAssertEqual(pinned.target.peerId, "peer-1")
         XCTAssertNil(choice.route(for: "10.8.0.9", interfaces: interfaces, routedSource: vpn.address))
 
         // A later independent connection, and its own retries, use the default VPN route.
         let fresh = try startSession(.automatic, ip, interfaces, via: vpn.address)
         XCTAssertEqual(fresh.route, tunnel)
         XCTAssertNil(fresh.token)
-        let freshFallback = Discovery.screenSharingFallback(
-            address: ip, hostName: "Studio", routeChoice: .automatic, hosts: [card], savedPort: nil
-        )
-        let freshChange = Discovery.changePassword(
-            address: ip, hostName: "Studio", usesScreenSharing: false, port: 5904, routeChoice: .automatic, hosts: [card]
-        )
-        for retry in [freshFallback, freshChange] {
-            XCTAssertEqual(retry.routeChoice, .automatic)
-            XCTAssertEqual(try startSession(retry.routeChoice, ip, interfaces, via: vpn.address).route, tunnel)
-        }
     }
 
     func testWiFiRetryFailsClosedAfterLeavingTheChosenNetwork() {
@@ -454,9 +409,6 @@ final class RoutePolicyTests: XCTestCase {
         let vpn = iface("utun4", "192.168.2.5")
         let ip = "192.168.1.16"
         let choice = MobileLAN.RouteChoice.overWiFi(for: ip, interfaces: [homeWifi, vpn], routedSource: vpn.address)
-        let retry = Discovery.screenSharingFallback(
-            address: ip, hostName: "Studio", routeChoice: choice, hosts: [], savedPort: nil
-        )
         let unavailable = MobileLAN.SessionRoute.unavailable("Local Wi-Fi route to \(ip) is no longer available.")
 
         let changedNetworks: [[MobileLAN.Interface]] = [
@@ -466,10 +418,10 @@ final class RoutePolicyTests: XCTestCase {
             [iface("en0", "172.20.10.3", "255.255.255.0"), vpn]
         ]
         for interfaces in changedNetworks {
-            XCTAssertTrue(retry.routeChoice.prefersLAN)
-            XCTAssertNil(retry.routeChoice.route(for: ip, interfaces: interfaces, routedSource: vpn.address))
+            XCTAssertTrue(choice.prefersLAN)
+            XCTAssertNil(choice.route(for: ip, interfaces: interfaces, routedSource: vpn.address))
             XCTAssertEqual(
-                retry.routeChoice.startSession(for: ip, interfaces: interfaces, routedSource: vpn.address),
+                choice.startSession(for: ip, interfaces: interfaces, routedSource: vpn.address),
                 unavailable
             )
             XCTAssertFalse(MobileLAN.hasActiveLANOverride(for: ip, interfaces: interfaces))

@@ -27,6 +27,7 @@ class AppState: ObservableObject {
     @Published var tidalDropListening: Bool = false
     
     private var cancellables = Set<AnyCancellable>()
+    private var menuOpenObserver: NetworkCheckMenuOpenObserver?
     
     private init() {
         self.hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
@@ -40,6 +41,9 @@ class AppState: ObservableObject {
         // to avoid circular dependency deadlock during AppState.shared init
         DispatchQueue.main.async {
             self.initializeTidalDrop()
+            MainActor.assumeIsolated {
+                self.menuOpenObserver = NetworkCheckMenuOpenObserver { [weak self] in self?.refreshForMenu() }
+            }
         }
     }
     
@@ -69,7 +73,7 @@ class AppState: ObservableObject {
     }
     
     func refreshLocalInfo() {
-        localIPAddress = NetworkUtils.getLocalIPAddress() ?? "Unknown"
+        refreshLocalAddress()
         let custom = settings.tidalDriftDisplayName
         computerName = custom.isEmpty ? NetworkUtils.computerName : custom
         
@@ -81,6 +85,21 @@ class AppState: ObservableObject {
         }
     }
     
+    /// Cheap enough to run on every menu open.
+    func refreshLocalAddress() {
+        let address = NetworkCheckAddress.preferred(
+            trusted: MetalTrust.shared.current?.source,
+            available: NetworkUtils.localNetworkAddresses()
+        )
+        if address != localIPAddress { localIPAddress = address }
+    }
+
+    @MainActor
+    func refreshForMenu() {
+        refreshLocalAddress()
+        NetworkCheckModel.shared.menuWillOpen()
+    }
+
     @MainActor
     func checkSharingStatus() async {
         screenSharingEnabled = await SharingConfigurationService.shared.isScreenSharingEnabled()
@@ -113,10 +132,24 @@ class AppState: ObservableObject {
         }
     }
     
+    @discardableResult
+    static func appendConnectionRecord(
+        _ record: ConnectionRecord,
+        to history: inout [ConnectionRecord],
+        settings: AppSettings,
+        maxEntries: Int = 100
+    ) -> Bool {
+        guard settings.enableConnectionLogging else { return false }
+        history.insert(record, at: 0)
+        if history.count > maxEntries {
+            history = Array(history.prefix(maxEntries))
+        }
+        return true
+    }
+
     func addConnectionRecord(_ record: ConnectionRecord) {
-        connectionHistory.insert(record, at: 0)
-        if connectionHistory.count > 100 {
-            connectionHistory = Array(connectionHistory.prefix(100))
+        guard Self.appendConnectionRecord(record, to: &connectionHistory, settings: settings) else {
+            return
         }
         saveConnectionHistory()
     }

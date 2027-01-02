@@ -51,9 +51,18 @@ class InputInjector {
     private var cachedAccessibilityTrusted: Bool?
     private var cachedAccessibilityUpdatedAt: TimeInterval = -.infinity
     private static let accessibilityCacheTTL: TimeInterval = 5.0
-    private var displayChangeObserver: NSObjectProtocol?
+    typealias WindowActivationHandler = (
+        _ point: CGPoint,
+        _ button: Int,
+        _ modifiers: CGEventFlags,
+        _ hasHeldButtons: Bool
+    ) -> Bool
 
-    init() {
+    private var displayChangeObserver: NSObjectProtocol?
+    private let windowActivator: WindowActivationHandler?
+
+    init(windowActivator: WindowActivationHandler? = nil) {
+        self.windowActivator = windowActivator
         displayChangeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -120,11 +129,8 @@ class InputInjector {
         set { captureBoundsLock.lock(); _captureBounds = newValue; captureBoundsLock.unlock() }
     }
 
-    /// Mouse buttons currently held down in press order (0 = left, 1 = right,
-    /// 2 = middle, 3 = back, 4 = forward, ...), so legacy `.mouseMove` packets
-    /// from older or mobile clients can still promote to drags and disconnect
-    /// cleanup can release every held button. Guarded by `heldStateLock`.
-    private var heldMouseButtons: [Int] = []
+    /// Pointer click/drag/delta/button state shares the held-input lock and resets on departure.
+    private var pointerEventBuilder = RemotePointerEventBuilder()
     /// Fractional scroll state shares the held-input lock and resets on departure.
     private var scrollEventBuilder = RemoteScrollEventBuilder()
 
@@ -355,27 +361,64 @@ class InputInjector {
         value.isFinite ? min(max(value, 0), 1) : 0
     }
 
+    static func mapNormalized(_ rawX: Double, _ rawY: Double, into bounds: CGRect) -> CGPoint {
+        let x = clampNormalized(rawX)
+        let y = clampNormalized(rawY)
+        let maxX = bounds.width > 0.5 ? bounds.maxX - 0.5 : bounds.minX
+        let maxY = bounds.height > 0.5 ? bounds.maxY - 0.5 : bounds.minY
+        let screenX = min(maxX, bounds.origin.x + CGFloat(x) * bounds.width)
+        let screenY = min(maxY, bounds.origin.y + CGFloat(y) * bounds.height)
+        return CGPoint(x: screenX, y: screenY)
+    }
+
     private func normalizedToScreenCoordinates(x rawX: Double, y rawY: Double) -> CGPoint {
         // Clamp so a single-window viewer can only ever click inside the
-        // shared window, never on the rest of the host desktop.
-        let x = Self.clampNormalized(rawX)
-        let y = Self.clampNormalized(rawY)
+        // shared window, never on the rest of the host desktop or an adjacent display.
         if let bounds = captureBounds {
             // Window/app capture — captureBounds is already in Quartz coordinates
             // (origin = top-left of the captured area on screen).
-            let screenX = bounds.origin.x + (CGFloat(x) * bounds.width)
-            let screenY = bounds.origin.y + (CGFloat(y) * bounds.height)
-            return CGPoint(x: screenX, y: screenY)
+            return Self.mapNormalized(rawX, rawY, into: bounds)
         } else {
             // Full display mode — normalized coords map to the full display
             // in Quartz space (y=0 is top, y=1 is bottom).
             // Use cached CGDisplayBounds refreshed on screen parameter changes.
-            let displayBounds = mainDisplayBounds
-            return CGPoint(
-                x: displayBounds.origin.x + x * displayBounds.width,
-                y: displayBounds.origin.y + y * displayBounds.height
-            )
+            return Self.mapNormalized(rawX, rawY, into: mainDisplayBounds)
         }
+    }
+
+    /// Caller holds `heldStateLock`.
+    private func heldModifierFlagsLocked() -> CGEventFlags {
+        heldModifierKeyCodes.reduce(into: CGEventFlags()) { flags, keyCode in
+            if let bit = ModifierKey.flagsByKeyCode[keyCode] {
+                flags.formUnion(bit)
+            }
+        }
+    }
+
+    /// Caller holds `heldStateLock`. Combines per-event wire modifiers with
+    /// remote modifier keys currently held (supporting legacy/mobile viewers).
+    private func effectiveMouseModifiersLocked(packetModifiers: UInt64) -> CGEventFlags {
+        var flags = CGEventFlags(rawValue: packetModifiers & Self.allowedModifierMask)
+        flags.formUnion(heldModifierFlagsLocked())
+        return CGEventFlags(rawValue: flags.rawValue & Self.allowedModifierMask)
+    }
+
+    private func activateWindowIfNeeded(
+        at point: CGPoint,
+        button: Int,
+        modifiers: CGEventFlags,
+        hasHeldButtons: Bool
+    ) -> Bool {
+        if let windowActivator {
+            return windowActivator(point, button, modifiers, hasHeldButtons)
+        }
+        return RemoteWindowActivator.activateWindowIfNeeded(
+            at: point,
+            button: button,
+            modifiers: modifiers,
+            hasHeldButtons: hasHeldButtons,
+            hasAccessibility: cachedHasAccessibilityPermission()
+        )
     }
     
     static func mouseEventType(for button: Int, phase: MouseEventPhase) -> CGEventType {
@@ -421,57 +464,92 @@ class InputInjector {
         if let clickCount {
             event.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
         }
-        if modifiers != 0 {
-            event.flags = CGEventFlags(rawValue: modifiers & allowedModifierMask)
-        }
+        // Always stamp flags explicitly (including `[]` when `modifiers == 0`)
+        // so stray HID modifier state from `CGEventSource` never leaks onto clicks.
+        event.flags = CGEventFlags(rawValue: modifiers & allowedModifierMask)
         return event
     }
 
-    /// Build the `CGEvent` for a mouse `RemoteInput` while updating held-button
-    /// state, without posting it. Returns nil for keyboard/scroll inputs or
-    /// invalid button numbers.
-    func makeMouseEvent(for input: RemoteInput, source: CGEventSource? = nil) -> CGEvent? {
+    /// Build all `CGEvent`s for a mouse `RemoteInput` (including synthesized
+    /// pre-click `.mouseMoved` and closing drag events) while updating pointer
+    /// gesture state, without posting them.
+    func makeMouseEvents(
+        for input: RemoteInput,
+        timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        activateWindow: Bool = false,
+        source: CGEventSource? = nil
+    ) -> [CGEvent] {
         switch input {
-        case .mouseMove(let x, let y, let modifiers):
+        case .mouseMove(let x, let y, let packetModifiers):
             let point = normalizedToScreenCoordinates(x: x, y: y)
-            // Legacy/mobile clients send plain mouseMove during drags; promote
-            // to the matching dragged event while any button is held.
-            let held: Int? = heldStateLock.withLock { heldMouseButtons.last }
-            let moveType = held.map { Self.mouseEventType(for: $0, phase: .drag) } ?? .mouseMoved
-            return Self.makeMouseEvent(
-                type: moveType, button: held ?? 0, location: point,
-                modifiers: modifiers, source: source
-            )
-        case .mouseDragged(let button, let x, let y, let modifiers):
-            let point = normalizedToScreenCoordinates(x: x, y: y)
-            return Self.makeMouseEvent(
-                type: Self.mouseEventType(for: button, phase: .drag),
-                button: button, location: point, modifiers: modifiers, source: source
-            )
-        case .mouseDown(let button, let x, let y, let clickCount, let modifiers):
-            let point = normalizedToScreenCoordinates(x: x, y: y)
-            guard let event = Self.makeMouseEvent(
-                type: Self.mouseEventType(for: button, phase: .down),
-                button: button, location: point, clickCount: clickCount,
-                modifiers: modifiers, source: source
-            ) else { return nil }
-            heldStateLock.withLock {
-                heldMouseButtons.removeAll { $0 == button }
-                heldMouseButtons.append(button)
+            return heldStateLock.withLock {
+                pointerEventBuilder.makeMoveEvents(
+                    to: point,
+                    modifiers: effectiveMouseModifiersLocked(packetModifiers: packetModifiers),
+                    source: source
+                )
             }
-            return event
-        case .mouseUp(let button, let x, let y, let clickCount, let modifiers):
+        case .mouseDragged(let button, let x, let y, let packetModifiers):
             let point = normalizedToScreenCoordinates(x: x, y: y)
-            guard let event = Self.makeMouseEvent(
-                type: Self.mouseEventType(for: button, phase: .up),
-                button: button, location: point, clickCount: clickCount,
-                modifiers: modifiers, source: source
-            ) else { return nil }
-            heldStateLock.withLock { heldMouseButtons.removeAll { $0 == button } }
-            return event
+            return heldStateLock.withLock {
+                pointerEventBuilder.makeDragEvents(
+                    button: button,
+                    to: point,
+                    modifiers: effectiveMouseModifiersLocked(packetModifiers: packetModifiers),
+                    source: source
+                )
+            }
+        case .mouseDown(let button, let x, let y, let clickCount, let packetModifiers):
+            let point = normalizedToScreenCoordinates(x: x, y: y)
+            var didActivate = false
+            if activateWindow {
+                let (effectiveModifiers, hasHeldButtons): (CGEventFlags, Bool) = heldStateLock.withLock {
+                    (
+                        effectiveMouseModifiersLocked(packetModifiers: packetModifiers),
+                        !pointerEventBuilder.heldButtons.isEmpty
+                    )
+                }
+                didActivate = activateWindowIfNeeded(
+                    at: point,
+                    button: button,
+                    modifiers: effectiveModifiers,
+                    hasHeldButtons: hasHeldButtons
+                )
+            }
+            return heldStateLock.withLock {
+                if didActivate {
+                    pointerEventBuilder.resetClickChain()
+                }
+                return pointerEventBuilder.makeMouseDownEvents(
+                    button: button,
+                    at: point,
+                    timestamp: timestamp,
+                    clickCount: didActivate ? 1 : clickCount,
+                    modifiers: effectiveMouseModifiersLocked(packetModifiers: packetModifiers),
+                    source: source
+                )
+            }
+        case .mouseUp(let button, let x, let y, let clickCount, let packetModifiers):
+            let point = normalizedToScreenCoordinates(x: x, y: y)
+            return heldStateLock.withLock {
+                pointerEventBuilder.makeMouseUpEvents(
+                    button: button,
+                    at: point,
+                    clickCount: clickCount,
+                    modifiers: effectiveMouseModifiersLocked(packetModifiers: packetModifiers),
+                    source: source
+                )
+            }
         case .keyDown, .keyUp, .scroll:
-            return nil
+            return []
         }
+    }
+
+    /// Build the primary `CGEvent` for a mouse `RemoteInput` while updating
+    /// held-button state, without posting it. Returns nil for keyboard/scroll
+    /// inputs or invalid button numbers.
+    func makeMouseEvent(for input: RemoteInput, source: CGEventSource? = nil) -> CGEvent? {
+        makeMouseEvents(for: input, source: source).last
     }
 
     func inject(_ input: RemoteInput) {
@@ -503,18 +581,22 @@ class InputInjector {
         
         switch input {
         case .mouseMove, .mouseDragged:
-            guard let event = makeMouseEvent(for: input, source: eventSource) else {
-                if inputCount <= 5 { logger.error("❌ Failed to create mouseMove/drag event") }
+            let events = makeMouseEvents(for: input, source: eventSource)
+            if events.isEmpty, inputCount <= 5 {
+                logger.error("❌ Failed to create mouseMove/drag event")
                 return
             }
-            event.post(tap: .cghidEventTap)
+            for event in events {
+                event.post(tap: .cghidEventTap)
+            }
 
         case .mouseDown(let button, let x, let y, _, _):
-            guard let event = makeMouseEvent(for: input, source: eventSource) else {
+            let events = makeMouseEvents(for: input, activateWindow: true, source: eventSource)
+            guard let primary = events.last else {
                 lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseDown CGEvent button=\(button) at norm(\(x), \(y))")
                 return
             }
-            let point = event.location
+            let point = primary.location
             // Release-visible mapping log for the first few clicks so a coordinate
             // offset (esp. single-window/app streaming) can be diagnosed from a
             // normal build via Console: filter subsystem com.tidaldrift.
@@ -524,16 +606,21 @@ class InputInjector {
                 logger.info("🖱️ map norm(\(String(format: "%.3f", x)), \(String(format: "%.3f", y))) -> screen(\(Int(point.x)), \(Int(point.y))) bounds=\(b)")
             }
             lcDebug("[INPUT-DIAG] 💉 INJECTING mouseDown button=\(button) at screen(\(Int(point.x)), \(Int(point.y))) from norm(\(String(format: "%.3f", x)), \(String(format: "%.3f", y))) bounds=\(String(describing: captureBounds))")
-            event.post(tap: .cghidEventTap)
+            for event in events {
+                event.post(tap: .cghidEventTap)
+            }
 
         case .mouseUp(let button, let x, let y, _, _):
-            guard let event = makeMouseEvent(for: input, source: eventSource) else {
+            let events = makeMouseEvents(for: input, source: eventSource)
+            guard let primary = events.last else {
                 lcDebug("[INPUT-DIAG] ❌ INJECT FAILED: could not create mouseUp CGEvent button=\(button) at norm(\(x), \(y))")
                 return
             }
-            let point = event.location
+            let point = primary.location
             lcDebug("[INPUT-DIAG] 💉 INJECTING mouseUp button=\(button) at screen(\(Int(point.x)), \(Int(point.y)))")
-            event.post(tap: .cghidEventTap)
+            for event in events {
+                event.post(tap: .cghidEventTap)
+            }
             
         case .keyDown(let keyCode, let modifiers):
             guard let flags = Self.keystrokeFlags(keyCode: keyCode, modifiers: modifiers, scoped: captureBounds != nil) else {
@@ -565,12 +652,14 @@ class InputInjector {
             
         case .scroll(let deltaX, let deltaY, let precise, let position, let phase, let momentumPhase):
             let location = position.map { normalizedToScreenCoordinates(x: $0.x, y: $0.y) }
-            heldStateLock.lock()
-            let event = scrollEventBuilder.makeEvent(
-                deltaX: deltaX, deltaY: deltaY, precise: precise, location: location,
-                phase: phase, momentumPhase: momentumPhase, source: eventSource
-            )
-            heldStateLock.unlock()
+            let event: CGEvent? = heldStateLock.withLock {
+                let built = scrollEventBuilder.makeEvent(
+                    deltaX: deltaX, deltaY: deltaY, precise: precise, location: location,
+                    phase: phase, momentumPhase: momentumPhase, source: eventSource
+                )
+                built?.flags = heldModifierFlagsLocked()
+                return built
+            }
             guard let event else { return }
             event.post(tap: .cghidEventTap)
         }
@@ -585,8 +674,19 @@ class InputInjector {
         heldStateLock.lock()
         let stuckKeys = heldModifierKeyCodes
         heldModifierKeyCodes.removeAll()
-        let stuckButtons = heldMouseButtons
-        heldMouseButtons.removeAll()
+        let stuckButtons = pointerEventBuilder.heldButtons
+        let lastPoint = pointerEventBuilder.lastPointerPoint
+        let location = lastPoint ?? CGEvent(source: nil)?.location ?? .zero
+        var upEvents: [CGEvent] = []
+        for button in stuckButtons {
+            upEvents.append(contentsOf: pointerEventBuilder.makeMouseUpEvents(
+                button: button,
+                at: location,
+                modifiers: [],
+                source: nil
+            ))
+        }
+        pointerEventBuilder.reset()
         scrollEventBuilder = RemoteScrollEventBuilder()
         heldStateLock.unlock()
 
@@ -596,20 +696,8 @@ class InputInjector {
             event.post(tap: .cghidEventTap)
         }
 
-        if !stuckButtons.isEmpty {
-            let location = CGEvent(source: nil)?.location ?? .zero
-            for button in stuckButtons {
-                if let event = Self.makeMouseEvent(
-                    type: Self.mouseEventType(for: button, phase: .up),
-                    button: button,
-                    location: location,
-                    clickCount: 1,
-                    modifiers: 0,
-                    source: nil
-                ) {
-                    event.post(tap: .cghidEventTap)
-                }
-            }
+        for event in upEvents {
+            event.post(tap: .cghidEventTap)
         }
 
         if !stuckKeys.isEmpty {

@@ -160,6 +160,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
     }
 
     private var replayWindow = HostReplayWindow()
+    private var pointerSequencer = HostPointerSequencer()
     private var fallbackRequested = false
     private var fallbackActive = false
     var effectiveCodec: LocalCastConfiguration.Codec {
@@ -1460,6 +1461,7 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
         _allowedWindowIDs = []
         pendingPairing = nil
         replayWindow = HostReplayWindow()
+        pointerSequencer.reset()
         fallbackActive = false
         fallbackRequested = false
         viewerFeedback = nil
@@ -1736,6 +1738,11 @@ class HostSession: ScreenCaptureManagerDelegate, VideoEncoderDelegate, UDPTransp
             receivedInputCount += 1
 
             let input = InputInjector.RemoteInput.deserialize(packet.payload)
+            if let input, !sessionStateLock.withLock({
+                pointerSequencer.shouldAccept(input, sequenceNumber: packet.sequenceNumber)
+            }) {
+                return
+            }
             if let limiter = inputRateLimiter, !limiter.shouldAllow(input) {
                 if receivedInputCount % 100 == 0 {
                     lcDebug("[INPUT-DIAG] ⚠️ RATE LIMITED: dropped input #\(receivedInputCount)")

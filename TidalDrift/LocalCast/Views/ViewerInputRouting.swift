@@ -112,6 +112,35 @@ struct ViewerInputRouting {
         }
     }
 
+    /// Whether `type` (and optional `buttonNumber` for `.otherMouse*`) continues
+    /// or finishes a pointer gesture that began on remote video (so dragging
+    /// across edges or local chrome clamps to the video bounds instead of
+    /// stalling mid-highlight).
+    func continuesRemoteDrag(for type: NSEvent.EventType, buttonNumber: Int? = nil) -> Bool {
+        switch type {
+        case .leftMouseDragged, .leftMouseUp:
+            return buttons.contains(0)
+        case .rightMouseDragged, .rightMouseUp:
+            return buttons.contains(1)
+        case .otherMouseDragged, .otherMouseUp:
+            guard let button = Self.resolvedButton(for: type, buttonNumber: buttonNumber) else {
+                return false
+            }
+            return buttons.contains(button)
+        default:
+            return false
+        }
+    }
+
+    func continuesRemoteDrag(for event: NSEvent) -> Bool {
+        switch event.type {
+        case .otherMouseDragged, .otherMouseUp:
+            return continuesRemoteDrag(for: event.type, buttonNumber: event.buttonNumber)
+        default:
+            return continuesRemoteDrag(for: event.type)
+        }
+    }
+
     mutating func key(_ code: UInt16, modifiers: UInt64, down: Bool) -> InputInjector.RemoteInput? {
         if down {
             keys.insert(code)

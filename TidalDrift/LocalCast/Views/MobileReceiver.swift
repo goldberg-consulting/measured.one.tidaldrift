@@ -56,7 +56,7 @@ final class MobileReceiver: NSObject, ObservableObject, NSWindowDelegate {
     func listen() {
         stop("Opening receiver…")
         guard let route = MetalTrust.shared.current, !route.tunnel else {
-            message = "Trust your Wi-Fi or Ethernet network in Metal Streaming settings first."
+            message = "Trust your Wi-Fi or Ethernet network in LocalCast settings first."
             return
         }
         let parameters = NWParameters.tcp

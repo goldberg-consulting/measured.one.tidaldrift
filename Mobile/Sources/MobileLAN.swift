@@ -211,11 +211,6 @@ enum MobileLAN {
 
         var prefersLAN: Bool { pin != nil }
 
-        /// Address a retry must use. A Wi-Fi choice only applies to the address it was made for.
-        func retryAddress(suggested: String) -> String {
-            pin?.address ?? suggested
-        }
-
         func route(for ip: String, interfaces: [Interface], routedSource: UInt32? = nil) -> Route? {
             guard let pin else {
                 return MobileLAN.route(for: ip, interfaces: interfaces, routedSource: routedSource, preferLAN: false)

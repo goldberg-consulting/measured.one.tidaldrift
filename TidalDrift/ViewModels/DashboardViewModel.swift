@@ -159,11 +159,6 @@ class DashboardViewModel: ObservableObject {
         await NetworkDiscoveryService.shared.scanSubnet(baseIP: baseIP)
     }
 
-    func addManualDevice(name: String, ipAddress: String) {
-        NetworkDiscoveryService.shared.addManualDevice(name: name, ipAddress: ipAddress)
-        showAddDeviceSheet = false
-    }
-
     func scanSpecificIP(_ ipAddress: String) async {
         await NetworkDiscoveryService.shared.scanIPForAllServices(ipAddress)
     }
