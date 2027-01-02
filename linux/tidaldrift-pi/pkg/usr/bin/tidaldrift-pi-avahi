@@ -1,6 +1,7 @@
 #!/bin/sh
 # Manage Avahi records for the TigerVNC desktop: publish or withdraw _rfb._tcp
 # and keep screen=1 in the peer beacon in sync with the service lifecycle.
+# No user-supplied paths; peer metadata is read from root-owned system files.
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -8,23 +9,33 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+AVAHI_RFB=/etc/avahi/services/tidaldrift-rfb.service
+AVAHI_PEER=/etc/avahi/services/tidaldrift-peer.service
+PEER_DIR=/etc/tidaldrift
+PEER_ID_FILE=$PEER_DIR/peer-id
+
 xml_escape() {
     printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
 }
 
 peer_metadata() {
-    PEER_DIR=/etc/tidaldrift
-    PEER_ID_FILE=$PEER_DIR/peer-id
     if [ ! -s "$PEER_ID_FILE" ]; then
         return 1
     fi
-    PEER_ID=$(cat "$PEER_ID_FILE")
+    PEER_ID=$(tr -d '\n\r' < "$PEER_ID_FILE")
+    case "$PEER_ID" in
+        *[!a-fA-F0-9-]*)
+            echo "tidaldrift-pi-avahi: invalid peer-id format" >&2
+            return 1
+            ;;
+    esac
     MODEL="Linux"
     if [ -r /proc/device-tree/model ]; then
         MODEL=$(tr -d '\0' < /proc/device-tree/model)
     fi
     OS="Linux"
     if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
         OS=$(. /etc/os-release && printf '%s' "$PRETTY_NAME")
     fi
     PEER_MODEL=$MODEL
@@ -39,7 +50,7 @@ write_peer_service() {
     if [ "$WITH_SCREEN" = "1" ]; then
         SCREEN_TXT='    <txt-record>screen=1</txt-record>'
     fi
-    cat > /etc/avahi/services/tidaldrift-peer.service <<EOF
+    cat > "$AVAHI_PEER" <<EOF
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
@@ -59,7 +70,7 @@ EOF
 }
 
 write_rfb_service() {
-    cat > /etc/avahi/services/tidaldrift-rfb.service <<'EOF'
+    cat > "$AVAHI_RFB" <<'EOF'
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
@@ -74,8 +85,12 @@ EOF
 
 reload_avahi() {
     if systemctl is-active --quiet avahi-daemon 2>/dev/null; then
-        systemctl reload-or-restart avahi-daemon >/dev/null 2>&1 || true
+        if ! systemctl reload-or-restart avahi-daemon >/dev/null 2>&1; then
+            echo "tidaldrift-pi-avahi: avahi-daemon reload failed" >&2
+            return 1
+        fi
     fi
+    return 0
 }
 
 vnc_units_active() {
@@ -87,16 +102,16 @@ case "${1:-}" in
     publish-vnc)
         write_rfb_service
         write_peer_service 1
-        reload_avahi
+        reload_avahi || exit 1
         ;;
     withdraw-vnc)
-        rm -f /etc/avahi/services/tidaldrift-rfb.service
+        rm -f "$AVAHI_RFB"
         if vnc_units_active; then
             write_peer_service 1
         else
             write_peer_service 0
         fi
-        reload_avahi
+        reload_avahi || true
         ;;
     refresh-peer)
         if vnc_units_active; then
@@ -104,7 +119,7 @@ case "${1:-}" in
         else
             write_peer_service 0
         fi
-        reload_avahi
+        reload_avahi || true
         ;;
     *)
         echo "Usage: tidaldrift-pi-avahi publish-vnc|withdraw-vnc|refresh-peer" >&2

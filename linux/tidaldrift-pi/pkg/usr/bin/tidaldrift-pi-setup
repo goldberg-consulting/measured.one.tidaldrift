@@ -3,98 +3,150 @@
 # the virtual desktop service. Run as root: sudo tidaldrift-pi-setup <user>
 set -eu
 
+# shellcheck disable=SC1091
+. /usr/lib/tidaldrift-pi/common.sh
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run as root: sudo tidaldrift-pi-setup <username>" >&2
     exit 1
 fi
 
 USER_NAME="${1:-${SUDO_USER:-}}"
-if [ -z "$USER_NAME" ] || ! id "$USER_NAME" >/dev/null 2>&1; then
+if [ -z "$USER_NAME" ]; then
     echo "Usage: sudo tidaldrift-pi-setup <username>" >&2
     exit 1
 fi
+validate_service_user "$USER_NAME" || exit 1
 
 UNIT="tidaldrift-vnc@${USER_NAME}.service"
 
-port_5900_holder() {
+port_5900_lines() {
     if ! command -v ss >/dev/null 2>&1; then
         return 1
     fi
     ss -ltnp 'sport = :5900' 2>/dev/null | tail -n +2
 }
 
-is_our_vnc_listener() {
-    line=$1
-    case "$line" in
-        *tigervnc*|*Xvnc*|*tidaldrift-vnc@*)
-            return 0
-            ;;
-    esac
-    if systemctl is-active --quiet "$UNIT" 2>/dev/null && echo "$line" | grep -q LISTEN; then
-        return 0
-    fi
-    return 1
-}
-
-check_port_conflict() {
-    EXISTING=$(port_5900_holder || true)
-    [ -z "$EXISTING" ] && return 0
-    FOREIGN=""
-    while IFS= read -r line; do
-        [ -z "$line" ] && continue
-        if is_our_vnc_listener "$line"; then
+foreign_listeners_on_5900() {
+    _foreign=""
+    _lines=$(port_5900_lines || true)
+    [ -n "$_lines" ] || return 0
+    while IFS= read -r _line; do
+        [ -z "$_line" ] && continue
+        echo "$_line" | grep -q LISTEN || continue
+        _pid=$(listener_pid_from_ss_line "$_line")
+        if [ -z "$_pid" ]; then
+            _foreign="${_foreign}${_line}
+"
             continue
         fi
-        FOREIGN="${FOREIGN}${line}
+        if pid_belongs_to_unit_main "$_pid" "$UNIT"; then
+            continue
+        fi
+        _foreign="${_foreign}${_line}
 "
     done <<EOF
-$EXISTING
+$_lines
 EOF
-    [ -z "$FOREIGN" ] && return 0
-
-    echo "Warning: TCP port 5900 is in use by another service:" >&2
-    printf '%s' "$FOREIGN" >&2
-    echo "" >&2
-  if [ -t 0 ]; then
-      printf 'Stop the competing server now so tidaldrift-vnc can bind port 5900? [y/N] ' >&2
-      read -r REPLY
-      case "$REPLY" in
-          y|Y|yes|Yes)
-              while IFS= read -r line; do
-                  [ -z "$line" ] && continue
-                  if is_our_vnc_listener "$line"; then
-                      continue
-                  fi
-                  PID=$(echo "$line" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1)
-                  if [ -n "$PID" ]; then
-                      kill "$PID" 2>/dev/null || true
-                      sleep 1
-                  fi
-              done <<EOF
-$FOREIGN
-EOF
-              ;;
-          *)
-              echo "Stop the competing VNC service manually, then rerun this helper." >&2
-              exit 1
-              ;;
-      esac
-  else
-      echo "Stop the competing VNC service manually, then rerun this helper." >&2
-      exit 1
-  fi
+    [ -n "$_foreign" ] && printf '%s' "$_foreign"
 }
 
-wait_for_vnc_port() {
-    tries=0
-    while [ "$tries" -lt 45 ]; do
-        if port_5900_holder | grep -q LISTEN; then
+stop_foreign_listener_line() {
+    _line=$1
+    _pid=$(listener_pid_from_ss_line "$_line")
+    [ -n "$_pid" ] || return 1
+    _own_unit=$(owning_unit_for_pid "$_pid" || true)
+    case "$_own_unit" in
+        tidaldrift-vnc@*.service) return 0 ;;
+    esac
+    if [ -n "$_own_unit" ] && [ "$_own_unit" != "tidaldrift-vnc@${USER_NAME}.service" ]; then
+        systemctl stop "$_own_unit" 2>/dev/null || true
+        return 0
+    fi
+    kill "$_pid" 2>/dev/null || true
+}
+
+wait_port_free() {
+    _tries=0
+    while [ "$_tries" -lt 30 ]; do
+        if [ -z "$(foreign_listeners_on_5900)" ]; then
             return 0
         fi
-        tries=$((tries + 1))
+        _tries=$((_tries + 1))
         sleep 1
     done
     return 1
+}
+
+our_vnc_listening() {
+    systemctl is-active --quiet "$UNIT" 2>/dev/null || return 1
+    _lines=$(port_5900_lines || true)
+    [ -n "$_lines" ] || return 1
+    while IFS= read -r _line; do
+        [ -z "$_line" ] && continue
+        echo "$_line" | grep -q LISTEN || continue
+        _pid=$(listener_pid_from_ss_line "$_line")
+        [ -n "$_pid" ] || return 1
+        if pid_belongs_to_unit_main "$_pid" "$UNIT"; then
+            return 0
+        fi
+    done <<EOF
+$_lines
+EOF
+    return 1
+}
+
+wait_for_our_vnc_port() {
+    _tries=0
+    while [ "$_tries" -lt 45 ]; do
+        if our_vnc_listening; then
+            return 0
+        fi
+        _tries=$((_tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+report_service_failure() {
+    echo "Error: tidaldrift-vnc did not bind TCP port 5900 for $USER_NAME." >&2
+    echo "" >&2
+    journalctl -u "$UNIT" -n 40 --no-pager >&2 || true
+    exit 1
+}
+
+check_port_conflict() {
+    _foreign=$(foreign_listeners_on_5900 || true)
+    [ -n "$_foreign" ] || return 0
+
+    echo "Warning: TCP port 5900 is in use by another service:" >&2
+    printf '%s' "$_foreign" >&2
+    echo "" >&2
+    if [ ! -t 0 ]; then
+        echo "Stop the competing VNC service manually, then rerun this helper." >&2
+        exit 1
+    fi
+    printf 'Stop the competing server now so tidaldrift-vnc can bind port 5900? [y/N] ' >&2
+    read -r REPLY
+    case "$REPLY" in
+        y|Y|yes|Yes)
+            while IFS= read -r _line; do
+                [ -z "$_line" ] && continue
+                stop_foreign_listener_line "$_line"
+            done <<EOF
+$_foreign
+EOF
+            if ! wait_port_free; then
+                echo "Error: port 5900 is still in use after stopping the competitor." >&2
+                foreign_listeners_on_5900 >&2 || true
+                exit 1
+            fi
+            ;;
+        *)
+            echo "Stop the competing VNC service manually, then rerun this helper." >&2
+            exit 1
+            ;;
+    esac
 }
 
 print_primary_ip() {
@@ -110,15 +162,8 @@ print_primary_ip() {
     fi
 }
 
-GEOMETRY=1920x1080
-if [ -r /etc/default/tidaldrift-pi ]; then
-    # shellcheck disable=SC1091
-    . /etc/default/tidaldrift-pi
-    val="${TIDALDRIFT_PI_GEOMETRY:-}"
-    if [ -n "$val" ] && printf '%s' "$val" | grep -Eq '^[0-9]+x[0-9]+$'; then
-        GEOMETRY=$val
-    fi
-fi
+tidaldrift_pi_load_geometry
+GEOMETRY=$TIDALDRIFT_PI_GEOMETRY_EFFECTIVE
 
 check_port_conflict
 
@@ -131,13 +176,22 @@ else
 fi
 
 systemctl enable "$UNIT"
-systemctl restart "$UNIT"
+systemctl restart "$UNIT" || true
 
-if ! wait_for_vnc_port; then
-    echo "Error: VNC did not start listening on TCP port 5900." >&2
-    echo "" >&2
+if ! wait_for_our_vnc_port; then
+    report_service_failure
+fi
+
+_foreign_after=$(foreign_listeners_on_5900 || true)
+if [ -n "$_foreign_after" ]; then
+    echo "Error: port 5900 has a listener that is not $UNIT:" >&2
+    printf '%s' "$_foreign_after" >&2
     journalctl -u "$UNIT" -n 40 --no-pager >&2 || true
     exit 1
+fi
+
+if ! systemctl is-active --quiet "$UNIT"; then
+    report_service_failure
 fi
 
 HOSTNAME_LOCAL="$(hostname).local"

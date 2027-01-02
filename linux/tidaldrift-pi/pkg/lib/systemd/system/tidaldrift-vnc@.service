@@ -10,8 +10,9 @@ EnvironmentFile=-/etc/default/tidaldrift-pi
 ExecStartPre=/usr/bin/tidaldrift-pi-vnc-start preflight %i
 ExecStart=/usr/bin/tidaldrift-pi-vnc-start start %i
 ExecStop=/usr/bin/tigervncserver -kill :1
-ExecStartPost=/usr/bin/tidaldrift-pi-avahi publish-vnc
-ExecStopPost=-/usr/bin/tidaldrift-pi-avahi withdraw-vnc
+# Avahi runs privileged (+). A failed advertisement must not stop the desktop (-).
+ExecStartPost=-+/usr/bin/tidaldrift-pi-avahi publish-vnc
+ExecStopPost=-+/usr/bin/tidaldrift-pi-avahi withdraw-vnc
 Restart=on-failure
 RestartSec=5
 
