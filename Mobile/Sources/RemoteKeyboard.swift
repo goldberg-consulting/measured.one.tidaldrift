@@ -9,6 +9,9 @@ private final class HardwareKeyForwarder {
     var stream: RemoteSession?
     /// Supplies on-screen modifiers for a press made while the key bar is open.
     var extraModifiers: (() -> UInt64)?
+    /// Called before any hardware press is forwarded.
+    var willPress: (() -> Void)?
+    var holdsKeys: Bool { !state.isEmpty }
 
     private var state = HardwareKeyState()
     private var repeatTask: Task<Void, Never>?
@@ -29,6 +32,7 @@ private final class HardwareKeyForwarder {
     /// Returns the presses that were not forwarded.
     func began(_ presses: Set<UIPress>) -> Set<UIPress> {
         guard acceptsInput else { return presses }
+        willPress?()
         var unhandled = Set<UIPress>()
         for press in presses {
             guard let key = press.key else { unhandled.insert(press); continue }
@@ -87,6 +91,7 @@ private final class HardwareKeyForwarder {
 
     func perform(_ command: UIKeyCommand) {
         guard acceptsInput, let input = command.input else { return }
+        willPress?()
         let flags = Self.flags(command.modifierFlags)
         let special: [String: UInt16] = [
             UIKeyCommand.inputUpArrow: 126, UIKeyCommand.inputDownArrow: 125,
@@ -277,6 +282,7 @@ private struct KeyboardFocus: UIViewRepresentable {
     var insert: (String) -> Void
     var key: (UInt16) -> Void
     var hardwareModifiers: () -> UInt64
+    let paste: PasteController
     var close: () -> Void
 
     func makeUIView(context: Context) -> Receiver {
@@ -300,10 +306,13 @@ private struct KeyboardFocus: UIViewRepresentable {
                     forwarder.releaseAll()
                     forwarder.stream = nil
                     forwarder.extraModifiers = nil
+                    forwarder.willPress = nil
                     return
                 }
                 forwarder.stream = input.stream
                 forwarder.extraModifiers = input.hardwareModifiers
+                forwarder.willPress = { [weak paste = input.paste] in paste?.cancel() }
+                input.paste.keysHeld = { [weak forwarder] in forwarder?.holdsKeys ?? false }
             }
         }
         var keyboardType: UIKeyboardType = .asciiCapable
@@ -435,7 +444,7 @@ struct RemoteKeyboard: View {
     @State private var modifiers = ModifierLatch()
     @State private var showFunctionKeys = false
     @State private var problem: String?
-    @State private var pasteTask: Task<Void, Never>?
+    @StateObject private var paster = PasteController()
     @State private var mounted = false
     @State private var softwareKeyboardVisible = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -485,25 +494,24 @@ struct RemoteKeyboard: View {
             UIAccessibility.post(notification: .announcement, argument: failure.message)
         case .success(let plan):
             problem = nil
-            pasteTask = Task { @MainActor [stream] in
-                let sent = await PasteSender.send(plan) { chunk in
-                    guard stream.live, stream.control, !stream.isReconnecting else { return false }
-                    return stream.typeText(chunk, modifiers: 0)
-                }
-                guard !Task.isCancelled else { return }
-                pasteTask = nil
+            let started = paster.start(plan, deliver: { [stream] chunk in
+                guard stream.live, stream.control, !stream.isReconnecting else { return false }
+                return stream.typeText(chunk, modifiers: 0)
+            }, finished: { sent in
                 if !sent { problem = "Pasting stopped before all the text was sent." }
+            })
+            if !started {
+                let message = "Release the keys on your keyboard, then paste again."
+                problem = message
+                UIAccessibility.post(notification: .announcement, argument: message)
             }
         }
     }
 
-    private func stopPaste() {
-        pasteTask?.cancel()
-        pasteTask = nil
-    }
+    private func stopPaste() { paster.cancel() }
 
     @ViewBuilder private var pasteControl: some View {
-        if pasteTask != nil {
+        if paster.isRunning {
             Button(action: stopPaste) {
                 Label("Stop", systemImage: "stop.fill")
                     .font(.system(size: 13, weight: .semibold))
@@ -551,7 +559,7 @@ struct RemoteKeyboard: View {
         case .once: value = "On for next key"
         case .locked: value = "Locked"
         }
-        return Button { modifiers.tap(flag, at: ProcessInfo.processInfo.systemUptime) } label: {
+        return Button { stopPaste(); modifiers.tap(flag, at: ProcessInfo.processInfo.systemUptime) } label: {
             Text(glyph)
                 .font(.system(size: 16, weight: .medium))
                 .frame(width: 38, height: barHeight - 8)
@@ -569,7 +577,7 @@ struct RemoteKeyboard: View {
         .accessibilityLabel(name)
         .accessibilityValue(value)
         .accessibilityHint("Double-tap quickly to lock.")
-        .accessibilityAction(named: state == .locked ? "Unlock" : "Lock") { modifiers.toggleLock(flag) }
+        .accessibilityAction(named: state == .locked ? "Unlock" : "Lock") { stopPaste(); modifiers.toggleLock(flag) }
     }
 
     private func arrow(_ direction: String, _ code: UInt16) -> some View {
@@ -665,7 +673,7 @@ struct RemoteKeyboard: View {
             Rectangle().fill(.white.opacity(0.14)).frame(height: 0.5)
         }
         .background {
-            KeyboardFocus(stream: stream, insert: insert, key: send, hardwareModifiers: beginManualInput, close: close)
+            KeyboardFocus(stream: stream, insert: insert, key: send, hardwareModifiers: beginManualInput, paste: paster, close: close)
                 .frame(width: 1, height: 1)
         }
     }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// The existing Mac host reads virtual key codes, not Unicode or clipboard data.
@@ -393,6 +394,42 @@ enum PasteSender {
             guard !Task.isCancelled, deliver(chunk) else { return false }
         }
         return true
+    }
+}
+
+/// Runs one paste at a time. Any key input cancels it, and it never sends while
+/// a hardware key is held, so pasted text cannot turn into shortcuts.
+@MainActor
+final class PasteController: ObservableObject {
+    @Published private(set) var isRunning = false
+    /// Whether the hardware keyboard is holding any key, modifiers included.
+    var keysHeld: () -> Bool = { false }
+    var wait: () async throws -> Void = { try await Task.sleep(nanoseconds: UInt64(PastePlan.chunkInterval * 1_000_000_000)) }
+    private(set) var task: Task<Void, Never>?
+
+    /// Returns false without sending anything when keys are held.
+    /// `finished` is not called for a cancelled paste.
+    func start(_ plan: PastePlan, deliver: @escaping (String) -> Bool, finished: @escaping (Bool) -> Void = { _ in }) -> Bool {
+        cancel()
+        guard !keysHeld() else { return false }
+        isRunning = true
+        task = Task { [weak self] in
+            let sent = await PasteSender.send(plan, wait: { try await self?.wait() }) { chunk in
+                guard let self, !self.keysHeld() else { return false }
+                return deliver(chunk)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.task = nil
+            self.isRunning = false
+            finished(sent)
+        }
+        return true
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        if isRunning { isRunning = false }
     }
 }
 

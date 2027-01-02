@@ -150,26 +150,87 @@ final class InputTests: XCTestCase {
         XCTAssertTrue(rfb.releaseAll().isEmpty)
     }
 
-    func testScreenSharingKeyBarChordsKeepHeldModifiers() throws {
+    func testScreenSharingOneOffKeysUseOnlyTheirOwnModifiers() throws {
         var rfb = RFBKeyboardState()
         let command = RFBKeyMap.superLeft
+        let copy = MacKey(code: 8, flags: MacKey.command)
         _ = rfb.events(for: MacKey(code: 55, flags: MacKey.command), down: true)
-        XCTAssertEqual(rfb.transient([MacKey(code: 8, flags: MacKey.command)]),
-                       [.init(down: true, keysym: 0x63), .init(down: false, keysym: 0x63)])
-        let text = try XCTUnwrap(RFBKeyMap.events(forText: "c", modifiers: MacKey.command | MacKey.shift))
-        XCTAssertEqual(rfb.transient(text), [
-            .init(down: true, keysym: RFBKeyMap.shiftLeft), .init(down: true, keysym: 0x43),
-            .init(down: false, keysym: 0x43), .init(down: false, keysym: RFBKeyMap.shiftLeft)
-        ])
+        let isolated: ([RFBKeyMap.Event]) -> [RFBKeyMap.Event] = {
+            [.init(down: false, keysym: command)] + $0 + [.init(down: true, keysym: command)]
+        }
+        XCTAssertEqual(rfb.transient([copy]), isolated(RFBKeyMap.events(for: copy)))
+        let text = try XCTUnwrap(RFBKeyMap.events(forText: "w"))
+        XCTAssertEqual(rfb.transient(text), isolated(text))
         XCTAssertEqual(rfb.events(for: MacKey(code: 55), down: false), [.init(down: false, keysym: command)])
 
-        // A modifier latched on the key bar belongs to its press alone.
         _ = rfb.events(for: MacKey(code: 0, flags: MacKey.command), down: true)
-        XCTAssertEqual(rfb.transient([MacKey(code: 8, flags: MacKey.command)]),
-                       [.init(down: true, keysym: 0x63), .init(down: false, keysym: 0x63)])
-        XCTAssertEqual(rfb.releaseAll(), [.init(down: false, keysym: 0x61), .init(down: false, keysym: command)])
-        XCTAssertEqual(rfb.transient([MacKey(code: 8, flags: MacKey.command)]),
-                       RFBKeyMap.events(for: MacKey(code: 8, flags: MacKey.command)))
+        XCTAssertEqual(rfb.transient(text), [.init(down: false, keysym: command)] + text)
+        XCTAssertEqual(rfb.releaseAll(), [.init(down: false, keysym: 0x61)])
+        XCTAssertEqual(rfb.transient([copy]), RFBKeyMap.events(for: copy))
+    }
+
+    func testPerKeyModifiersDoNotLeakToOverlappingKeys() throws {
+        let cases: [(MacKey, UInt32)] = [
+            (try XCTUnwrap(HardwareKeyMap.key(usage: 0x04, characters: "A", base: "a", capsLock: true)), RFBKeyMap.shiftLeft),
+            (MacKey(code: 0, flags: MacKey.command), RFBKeyMap.superLeft)
+        ]
+        let plain = try XCTUnwrap(HardwareKeyMap.key(usage: 0x1E, characters: "1", base: "1", capsLock: true))
+        XCTAssertEqual(plain, MacKey(code: 18))
+        for (first, modifier) in cases {
+            var state = HardwareKeyState()
+            var rfb = RFBKeyboardState()
+            var localCast = LocalCastHeldKeys()
+            var sent: [MacKey] = []
+            func wire(_ events: [HardwareKeyState.Event]) -> [RFBKeyMap.Event] {
+                sent += events.map { localCast.event(for: $0.key, down: $0.down) }
+                return events.flatMap { rfb.events(for: $0.key, down: $0.down) }
+            }
+            let firstSym = try XCTUnwrap(RFBKeyMap.keysym(for: first))
+            let press: [RFBKeyMap.Event] = [.init(down: true, keysym: modifier), .init(down: true, keysym: firstSym)]
+            XCTAssertEqual(wire(state.press(usage: 0x04, key: first, modifiers: 0)), press)
+            XCTAssertEqual(wire(state.press(usage: 0x1E, key: plain, modifiers: 0)),
+                           [.init(down: false, keysym: modifier), .init(down: true, keysym: 0x31)])
+            XCTAssertEqual(wire([try XCTUnwrap(state.repeated(usage: 0x04))]), press)
+            XCTAssertEqual(wire([try XCTUnwrap(state.repeated(usage: 0x1E))]),
+                           [.init(down: false, keysym: modifier), .init(down: true, keysym: 0x31)])
+            XCTAssertEqual(sent, [first, plain, first, plain])
+            _ = wire(state.releaseAll())
+            XCTAssertTrue(rfb.releaseAll().isEmpty)
+        }
+    }
+
+    @MainActor
+    func testPasteNeverOverlapsHeldHardwareKeys() async throws {
+        let plan = try PastePlan.make(String(repeating: "w", count: 24), accepts: PastePlan.acceptsMacKeys).get()
+        var state = HardwareKeyState()
+        var delivered = 0
+        let paster = PasteController()
+        paster.keysHeld = { !state.isEmpty }
+        paster.wait = {}
+        func start() -> Bool { paster.start(plan) { _ in delivered += 1; return true } }
+
+        // A modifier already held refuses the paste.
+        _ = state.pressModifier(usage: 0xE3, modifiers: MacKey.command)
+        XCTAssertFalse(start())
+        XCTAssertFalse(paster.isRunning)
+        XCTAssertEqual(delivered, 0)
+        _ = state.releaseModifier(usage: 0xE3, modifiers: 0)
+
+        // A press between chunks cancels the rest.
+        paster.wait = { paster.cancel() }
+        XCTAssertTrue(start())
+        await paster.task?.value
+        XCTAssertEqual(delivered, 1)
+        XCTAssertFalse(paster.isRunning)
+
+        // A held key also stops delivery on its own.
+        delivered = 0
+        var outcome: Bool?
+        paster.wait = { _ = state.pressModifier(usage: 0xE3, modifiers: MacKey.command) }
+        XCTAssertTrue(paster.start(plan, deliver: { _ in delivered += 1; return true }, finished: { outcome = $0 }))
+        await paster.task?.value
+        XCTAssertEqual(delivered, 1)
+        XCTAssertEqual(outcome, false)
     }
 
     func testInputLossReleasesHeldKeysWithoutKeyUp() {

@@ -167,24 +167,16 @@ extension RFBKeyMap {
     }
 }
 
-/// One modifier lifecycle for Screen Sharing, shared by physical modifier keys,
-/// held ordinary keys, and one-off keys from the key bar.
+/// One modifier lifecycle for Screen Sharing. Physical modifier keys stay down
+/// between events. Every other key-down is sent with exactly its own flags, so a
+/// modifier that belongs to one key never reaches another.
 struct RFBKeyboardState {
-    private struct Press {
-        var keysym: UInt32
-        /// Modifiers this press brought that no physical modifier key held.
-        var own: UInt64
-    }
-
     private static let order: [UInt64] = [MacKey.command, MacKey.option, MacKey.control, MacKey.shift]
     private var physical: UInt64 = 0
-    private var held: [UInt16: Press] = [:]
+    private var held: [UInt16: UInt32] = [:]
     private var sent: UInt64 = 0
 
-    private var effective: UInt64 { held.values.reduce(physical) { $0 | $1.own } }
-
-    private mutating func sync() -> [RFBKeyMap.Event] {
-        let target = effective
+    private mutating func sync(to target: UInt64) -> [RFBKeyMap.Event] {
         var events: [RFBKeyMap.Event] = []
         for flag in Self.order.reversed() where sent & flag != 0 && target & flag == 0 {
             events += RFBKeyMap.modifierKeysyms(for: flag).map { .init(down: false, keysym: $0) }
@@ -198,55 +190,43 @@ struct RFBKeyboardState {
 
     mutating func events(for key: MacKey, down: Bool) -> [RFBKeyMap.Event] {
         if let flag = HardwareKeyMap.modifierFlag(forCode: key.code) {
-            if down {
-                physical |= flag
-                for code in held.keys { held[code]?.own &= ~flag }
-            } else {
-                physical &= ~flag
-            }
-            return sync()
+            if down { physical |= flag } else { physical &= ~flag }
+            return sync(to: physical)
         }
 
         guard down else {
-            guard let press = held.removeValue(forKey: key.code) else {
+            guard let keysym = held.removeValue(forKey: key.code) else {
                 return RFBKeyMap.keysym(for: key).map { [.init(down: false, keysym: $0)] } ?? []
             }
-            return [.init(down: false, keysym: press.keysym)] + sync()
+            return [.init(down: false, keysym: keysym)] + sync(to: physical)
         }
 
-        let own = key.flags & ~physical
+        guard let keysym = RFBKeyMap.keysym(for: key) else { return [] }
         var events: [RFBKeyMap.Event] = []
-        let previous = held[key.code]
-        held[key.code] = Press(keysym: previous?.keysym ?? 0, own: own)
-        guard let keysym = RFBKeyMap.keysym(for: MacKey(code: key.code, flags: effective)) else {
-            held[key.code] = previous
-            return []
+        if let previous = held[key.code], previous != keysym {
+            events.append(.init(down: false, keysym: previous))
         }
-        if let previous, previous.keysym != keysym {
-            events.append(.init(down: false, keysym: previous.keysym))
-        }
-        held[key.code]?.keysym = keysym
-        events += sync()
+        held[key.code] = keysym
+        events += sync(to: key.flags)
         events.append(.init(down: true, keysym: keysym))
         return events
     }
 
-    func transient(_ keys: [MacKey]) -> [RFBKeyMap.Event] {
-        transient(keys.flatMap { key in
-            RFBKeyMap.events(for: MacKey(code: key.code, flags: key.flags | sent))
-        })
+    mutating func transient(_ keys: [MacKey]) -> [RFBKeyMap.Event] {
+        transient(keys.flatMap { RFBKeyMap.events(for: $0) })
     }
 
-    /// Passes through a self-contained sequence, leaving held modifiers alone.
-    func transient(_ events: [RFBKeyMap.Event]) -> [RFBKeyMap.Event] {
-        let active = Set(RFBKeyMap.modifierKeysyms(for: sent))
-        return events.filter { !active.contains($0.keysym) }
+    /// Sends a self-contained sequence with only its own modifiers, then restores
+    /// the physical ones. Typed text therefore never inherits a held modifier.
+    mutating func transient(_ events: [RFBKeyMap.Event]) -> [RFBKeyMap.Event] {
+        guard !events.isEmpty else { return [] }
+        return sync(to: 0) + events + sync(to: physical)
     }
 
     mutating func releaseAll() -> [RFBKeyMap.Event] {
-        let events = held.sorted { $0.key < $1.key }.map { RFBKeyMap.Event(down: false, keysym: $0.value.keysym) }
+        let events = held.sorted { $0.key < $1.key }.map { RFBKeyMap.Event(down: false, keysym: $0.value) }
         held.removeAll()
         physical = 0
-        return events + sync()
+        return events + sync(to: 0)
     }
 }
