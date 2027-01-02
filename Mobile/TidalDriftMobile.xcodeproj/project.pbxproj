@@ -29,6 +29,7 @@
 		3BCB9B957C783DC66C4BAE5D /* ViewportTransformTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 961C6953FABC2B5A4E0DCAA6 /* ViewportTransformTests.swift */; };
 		42110E69D65F08AC69B2D148 /* RemoteKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 083B5549FCFEECA151986EFE /* RemoteKeyboard.swift */; };
 		46B3482DF6A67E6D7542103C /* SessionLivenessRFBKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3230654E2D564D65F6A34AD3 /* SessionLivenessRFBKeys.swift */; };
+		4DA942298DAED82059B75163 /* LoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAA434229A99303C1F3FBB45 /* LoginView.swift */; };
 		4E3613A9D75741E09C5BE601 /* VideoColorProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56D47EF6AD2DAE9A9AF15B84 /* VideoColorProfile.swift */; };
 		5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87953152BBA0784829294A08 /* LocalCastAccess.swift */; };
 		5C77B300C11C282BDD2CB54A /* SessionLivenessRFBKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3230654E2D564D65F6A34AD3 /* SessionLivenessRFBKeys.swift */; };
@@ -153,6 +154,7 @@
 		BCDDB520AA4CBCA4687D85EC /* Stream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stream.swift; sourceTree = "<group>"; };
 		BF9E230C55F3AE38CE06F780 /* RFBStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBStream.swift; sourceTree = "<group>"; };
 		C67AE4B12A63718A5AF57E2F /* RFBFramebuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBFramebuffer.swift; sourceTree = "<group>"; };
+		CAA434229A99303C1F3FBB45 /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
 		D619A1D30A8B7C030B20A869 /* ViewportTransform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportTransform.swift; sourceTree = "<group>"; };
 		DBC1E796713E48EEB4045F38 /* MobileLAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLAN.swift; sourceTree = "<group>"; };
 		DC2F90B4A28097FC27514BE9 /* InputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputTests.swift; sourceTree = "<group>"; };
@@ -284,6 +286,7 @@
 			children = (
 				74D85589E62E7F295760AA21 /* ConnectionMode.swift */,
 				FEE6CDC7412F17E28BE92B58 /* Discovery.swift */,
+				CAA434229A99303C1F3FBB45 /* LoginView.swift */,
 				E701835151641E61F0631320 /* MacKey.swift */,
 				DBC1E796713E48EEB4045F38 /* MobileLAN.swift */,
 				E327DC5D80351824B2594337 /* Pairing.swift */,
@@ -472,6 +475,7 @@
 				628521A5265B698F901FCAA2 /* FragmentReassemblySlab.swift in Sources */,
 				5E4971273619283080A11F12 /* IdlePicture.swift in Sources */,
 				5AC12C22316CE535C53F8525 /* LocalCastAccess.swift in Sources */,
+				4DA942298DAED82059B75163 /* LoginView.swift in Sources */,
 				946909FA58B6D9A8B6EEBC3E /* MacKey.swift in Sources */,
 				2013B6276C46403D7AED97BB /* MediaReorderBuffer.swift in Sources */,
 				145B4A9FBBFFD61827103BEA /* MediaSendScheduler.swift in Sources */,
