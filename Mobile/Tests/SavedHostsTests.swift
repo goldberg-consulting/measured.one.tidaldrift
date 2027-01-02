@@ -78,6 +78,102 @@ final class SavedHostsTests: XCTestCase {
         XCTAssertEqual(target.name, "Other")
     }
 
+    func testRotatedPeerKeepsMetadataAfterManualLogin() throws {
+        let defaults = try testDefaults()
+        let address = "192.168.1.30"
+        let prior = SavedHost(name: "Studio", address: address, mode: .screenSharing, port: 5907,
+                              peerId: "old", nickname: "Work", pinned: true)
+        defaults.set(try JSONEncoder().encode([prior]), forKey: "recentMetalHosts.v1")
+        let changed = Discovery.Mac(name: "New", address: address, peerId: "new")
+        let target = ConnectionTarget(changed, recents: [prior])
+        XCTAssertEqual(target.access, .manualOnly)
+        XCTAssertNil(target.directLogin { _ in XCTFail("Unexpected automatic login"); return true })
+        SavedHosts.record(name: changed.name, address: address, mode: .metal, peerId: "new", defaults: defaults)
+        let hosts = SavedHosts.load(defaults: defaults)
+        XCTAssertEqual(hosts.count, 1)
+        XCTAssertEqual(hosts.first?.peerId, "new")
+        XCTAssertEqual(hosts.first?.nickname, "Work")
+        XCTAssertEqual(hosts.first?.pinned, true)
+        XCTAssertEqual(hosts.first?.port, 5907)
+
+        // The live session updated the card, not the old Keychain login.
+        let next = ConnectionTarget(changed, recents: hosts)
+        XCTAssertNil(next.directLogin(defaults: defaults) { _ in XCTFail("Reused old login"); return true })
+        XCTAssertNil(next.directLogin(mode: .screenSharing, defaults: defaults) { _ in
+            XCTFail("Fallback reused the old login")
+            return true
+        })
+        let moved = Discovery.Mac(name: "New", address: "192.168.1.31", peerId: "new")
+        XCTAssertNil(ConnectionTarget(moved, recents: hosts).moveSource(
+            mode: .metal, port: 5904, destinationOccupied: false, defaults: defaults
+        ))
+        LoginPeers.noteSaved("new", address: address, mode: .metal, port: 5904, defaults: defaults)
+        XCTAssertEqual(next.directLogin(defaults: defaults) { $0 }, .metal)
+        XCTAssertFalse(next.canReuse(mode: .screenSharing, port: 5907, defaults: defaults))
+        LoginPeers.noteSaved("new", address: address, mode: .screenSharing, port: 5907, defaults: defaults)
+        XCTAssertTrue(next.canReuse(mode: .screenSharing, port: 5907, defaults: defaults))
+        XCTAssertFalse(next.canReuse(mode: .screenSharing, port: 5900, defaults: defaults))
+    }
+
+    func testCredentialMismatchGuardOutlivesRecentCardEviction() throws {
+        let defaults = try testDefaults()
+        let address = "192.168.1.60"
+        SavedHosts.record(name: "Old", address: address, peerId: "old", defaults: defaults)
+        for value in 61...65 {
+            SavedHosts.record(name: "Mac", address: "192.168.1.\(value)", defaults: defaults)
+        }
+        let recents = SavedHosts.load(defaults: defaults)
+        XCTAssertFalse(recents.contains { $0.address == address })
+        let mac = Discovery.Mac(name: "Other", address: address, peerId: "new")
+        let target = ConnectionTarget(mac, recents: recents)
+        XCTAssertNil(target.directLogin(defaults: defaults) { _ in XCTFail("Reused orphaned login"); return true })
+        XCTAssertFalse(target.canReuse(mode: .screenSharing, port: 5900, defaults: defaults))
+    }
+
+    func testSwappedAddressesRetainBothRecordsAndHideConflictingMetadata() throws {
+        let defaults = try testDefaults()
+        let a = SavedHost(name: "Alpha", address: "192.168.1.20", mode: .screenSharing, port: 5902,
+                          peerId: "a", nickname: "Studio", pinned: true)
+        let b = SavedHost(name: "Beta", address: "192.168.1.21", mode: .metal, port: 5903,
+                          peerId: "b", nickname: "Workshop", pinned: true)
+        defaults.set(try JSONEncoder().encode([a, b]), forKey: "recentMetalHosts.v1")
+        let movedA = Discovery.Mac(name: "Reported", address: b.address, peerId: "a")
+        let target = ConnectionTarget(movedA, recents: [a, b])
+        XCTAssertEqual(target.access, .manualOnly)
+        XCTAssertNil(target.saved)
+        XCTAssertEqual(target.name, "Reported")
+        XCTAssertEqual(target.screenSharingPort, 5900)
+        for mode in ConnectionMode.allCases {
+            XCTAssertNil(target.directLogin(mode: mode) { _ in XCTFail("Unexpected automatic login"); return true })
+        }
+        let another = Discovery.Mac(name: "Another", address: "192.168.1.22")
+        let cards = SavedHosts.cards(discovered: [another, movedA], recents: [a, b]) { _ in true }
+        XCTAssertEqual(cards.map(\.address), [another.address, b.address])
+        XCTAssertFalse(cards.contains { $0.matches("Studio") || $0.matches("Workshop") })
+
+        SavedHosts.record(name: a.name, address: b.address, peerId: a.peerId, defaults: defaults)
+        let first = SavedHosts.load(defaults: defaults)
+        XCTAssertEqual(first.count, 2)
+        XCTAssertTrue(first.contains(b))
+        XCTAssertEqual(first.first?.nickname, a.nickname)
+        XCTAssertEqual(first.first?.port, a.port)
+        XCTAssertEqual(SavedHosts.cards(discovered: [], recents: first) { _ in true }.count, 1)
+        SavedHosts.edit(ConnectionTarget(movedA, recents: first), defaults: defaults) { $0.pinned = false }
+        XCTAssertTrue(SavedHosts.load(defaults: defaults).contains(b))
+        SavedHosts.record(name: b.name, address: a.address, peerId: b.peerId, defaults: defaults)
+        let both = SavedHosts.load(defaults: defaults)
+        XCTAssertEqual(both.map(\.address), [a.address, b.address])
+        XCTAssertEqual(both.map(\.peerId), ["b", "a"])
+        XCTAssertEqual(both.map(\.nickname), ["Workshop", "Studio"])
+        XCTAssertEqual(both.map(\.port), [5903, 5902])
+        XCTAssertEqual(both.map(\.pinned), [true, false])
+        let movedB = Discovery.Mac(name: "Beta", address: a.address, peerId: "b")
+        for mac in [movedA, movedB] {
+            let current = ConnectionTarget(mac, recents: both)
+            XCTAssertNil(current.directLogin(defaults: defaults) { _ in XCTFail("Swapped login"); return true })
+        }
+    }
+
     func testPinsDoNotConsumeHistoryAndDesktopNameIsSearchable() throws {
         let defaults = try testDefaults()
         let address = "192.168.1.10"

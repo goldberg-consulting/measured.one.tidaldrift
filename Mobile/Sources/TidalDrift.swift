@@ -11,9 +11,16 @@ private enum TidalDriftLinks {
 private struct ActiveConnection {
     let target: ConnectionTarget
     let stream: RemoteSession
+    let savingLogin: Bool
     let confirmedMoveFrom: String?
 
-    func finishMove() {
+    func didConnect() {
+        // A manual connection alone never transfers the previous login's
+        // peer association. Only update the exact endpoint the stream saved.
+        if savingLogin, let peerId = target.peerId, stream.warning == nil,
+           LoginDetails.read(address: stream.address, mode: stream.mode, port: stream.port) != nil {
+            LoginPeers.noteSaved(peerId, address: stream.address, mode: stream.mode, port: stream.port)
+        }
         // The stream saves only after authentication. Keep the old item on any
         // failure, including a failed Keychain write or a concurrently changed login.
         guard let source = confirmedMoveFrom,
@@ -124,7 +131,11 @@ private struct Home: View {
             )
         }
         loginRequest = nil
-        connection = ActiveConnection(target: target, stream: stream, confirmedMoveFrom: moveFrom)
+        connection = ActiveConnection(
+            target: target, stream: stream,
+            savingLogin: remember && (!login.username.isEmpty || !login.password.isEmpty),
+            confirmedMoveFrom: moveFrom
+        )
     }
 
     private func start(_ target: ConnectionTarget, mode: ConnectionMode? = nil) {
@@ -171,7 +182,7 @@ private struct Home: View {
                 ) {
                     close(stream)
                 }
-                .onReceive(stream.$live.first(where: { $0 })) { _ in connection.finishMove() }
+                .onReceive(stream.$live.first(where: { $0 })) { _ in connection.didConnect() }
                 .id(ObjectIdentifier(stream))
             } else {
                 NavigationStack {

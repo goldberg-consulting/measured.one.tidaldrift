@@ -75,7 +75,7 @@ struct LoginView: View {
         let target = request.target
         let rejected = request.replacingPassword && request.initialMode == mode
             && (mode == .metal || port == request.initialPort)
-        if target.access == .currentAddress, let login = LoginDetails.read(address: address, mode: mode, port: port) {
+        if target.canReuse(mode: mode, port: port), let login = LoginDetails.read(address: address, mode: mode, port: port) {
             stored = true
             username = login.username
             if !rejected { password = login.password }
@@ -118,8 +118,8 @@ struct LoginView: View {
                         if moveFrom != nil {
                             Button("Use saved \(mode.title) login…") { confirmMove = true }
                         }
-                    } else if request.target.access == .manualOnly {
-                        Text("A different computer is using this address. Verify it before signing in.")
+                    } else if let port, !request.target.canReuse(mode: mode, port: port) {
+                        Text("This address was used by another computer. Verify the address and enter a fresh login.")
                     }
                 }
                 Section {
@@ -168,7 +168,10 @@ struct LoginView: View {
             .alert("Move saved login?", isPresented: $confirmMove, presenting: moveFrom) { source in
                 Button("Move and Connect") {
                     guard let port, source == moveFrom,
-                          LoginDetails.read(address: address, mode: mode, port: port) == nil,
+                          request.target.moveSource(
+                            mode: mode, port: port,
+                            destinationOccupied: LoginDetails.read(address: address, mode: mode, port: port) != nil
+                          ) == source,
                           let login = LoginDetails.read(address: source, mode: mode, port: port) else { return }
                     connect(login, true, source)
                 }

@@ -21,7 +21,9 @@ Accept the private TestFlight invitation and install TidalDrift on your iPhone o
 
 Tap a card to connect using the last successful mode and saved login. Long-press for **Connection options**, **Rename**, or **Pin**. Pinned computers stay alongside the five most recent unpinned computers. In Connection options, use **Advanced** for a different Screen Sharing port. **Remember in Keychain** starts off and keeps your last choice. To remove an existing login, choose **Forget saved login**.
 
-If the same peer appears at another address, check the new address on the Mac before choosing **Move and Connect**. Discovery cannot verify the Mac’s identity. You can enter a fresh login instead. To send the Mac download page to another device, choose **Share Mac App Link** in Help & About or the setup card.
+If the same peer appears at another address, check the new address on the Mac before choosing **Move and Connect**. Discovery cannot verify the Mac’s identity. If another peer appears at a saved address, verify the address and enter a fresh login. Signing in without **Remember in Keychain** does not transfer the old login to the new peer.
+
+To send the Mac download page to another device, choose **Share Mac App Link** in Help & About or the setup card.
 
 When connected over **WiFiman VPN** (or another L3 VPN tunnel on `utun*`/`ipsec*`), Bonjour mDNS discovery is not forwarded across the VPN. TidalDrift shows a VPN status banner, surfaces recent Macs that are reachable over the tunnel, and lets you connect by entering your Mac’s private home LAN IPv4 address (public internet IPs are still blocked). On the host Mac, add your UniFi/WiFiman VPN client pool CIDR (for example, `192.168.2.0/24`) to your Trusted Network in **Settings → Security** so the Mac accepts routed UDP 5904 traffic from the VPN subnet.
 
