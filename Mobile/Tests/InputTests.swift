@@ -95,7 +95,7 @@ final class InputTests: XCTestCase {
     }
 
     func testHardwareModifiersFollowLocalCastContract() {
-        var state = HardwareKeyState(sendsModifierKeys: true)
+        var state = HardwareKeyState()
         var stream = LocalCastHeldKeys()
         func wire(_ events: [HardwareKeyState.Event]) -> [HardwareKeyState.Event] {
             events.map { .init(key: stream.event(for: $0.key, down: $0.down), down: $0.down) }
@@ -116,9 +116,9 @@ final class InputTests: XCTestCase {
 
     func testHardwareReleaseUsesCurrentFlags() {
         var state = HardwareKeyState()
-        XCTAssertTrue(state.pressModifier(usage: 0xE1, modifiers: MacKey.shift).isEmpty)
+        _ = state.pressModifier(usage: 0xE1, modifiers: MacKey.shift)
         _ = state.press(usage: 4, key: MacKey(code: 0, flags: MacKey.shift | MacKey.option), modifiers: MacKey.shift)
-        XCTAssertTrue(state.releaseModifier(usage: 0xE1, modifiers: 0).isEmpty)
+        _ = state.releaseModifier(usage: 0xE1, modifiers: 0)
         XCTAssertEqual(state.release(usage: 4, modifiers: 0), [.init(key: MacKey(code: 0, flags: MacKey.option), down: false)])
     }
 
@@ -130,6 +130,65 @@ final class InputTests: XCTestCase {
         XCTAssertEqual(state.restoredModifiers(usage: 0x04, reported: 0), 0)
         _ = state.releaseModifier(usage: 0xE3, modifiers: 0)
         XCTAssertEqual(state.restoredModifiers(usage: 0x37, reported: 0), 0)
+    }
+
+    func testScreenSharingFollowsRollingModifierRelease() {
+        var state = HardwareKeyState()
+        var rfb = RFBKeyboardState()
+        func wire(_ events: [HardwareKeyState.Event]) -> [RFBKeyMap.Event] {
+            events.flatMap { rfb.events(for: $0.key, down: $0.down) }
+        }
+        let shift = RFBKeyMap.shiftLeft
+        XCTAssertEqual(wire(state.pressModifier(usage: 0xE1, modifiers: MacKey.shift)), [.init(down: true, keysym: shift)])
+        XCTAssertEqual(wire(state.press(usage: 4, key: MacKey(code: 0, flags: MacKey.shift), modifiers: MacKey.shift)),
+                       [.init(down: true, keysym: 0x41)])
+        XCTAssertEqual(wire([state.repeated(usage: 4)!]), [.init(down: true, keysym: 0x41)])
+        XCTAssertEqual(wire(state.releaseModifier(usage: 0xE1, modifiers: 0)), [.init(down: false, keysym: shift)])
+        XCTAssertEqual(wire([state.repeated(usage: 4)!]), [.init(down: false, keysym: 0x41), .init(down: true, keysym: 0x61)])
+        XCTAssertEqual(wire(state.press(usage: 5, key: MacKey(code: 11), modifiers: 0)), [.init(down: true, keysym: 0x62)])
+        XCTAssertEqual(wire(state.releaseAll()), [.init(down: false, keysym: 0x62), .init(down: false, keysym: 0x61)])
+        XCTAssertTrue(rfb.releaseAll().isEmpty)
+    }
+
+    func testScreenSharingKeyBarChordsKeepHeldModifiers() throws {
+        var rfb = RFBKeyboardState()
+        let command = RFBKeyMap.superLeft
+        _ = rfb.events(for: MacKey(code: 55, flags: MacKey.command), down: true)
+        XCTAssertEqual(rfb.transient([MacKey(code: 8, flags: MacKey.command)]),
+                       [.init(down: true, keysym: 0x63), .init(down: false, keysym: 0x63)])
+        let text = try XCTUnwrap(RFBKeyMap.events(forText: "c", modifiers: MacKey.command | MacKey.shift))
+        XCTAssertEqual(rfb.transient(text), [
+            .init(down: true, keysym: RFBKeyMap.shiftLeft), .init(down: true, keysym: 0x43),
+            .init(down: false, keysym: 0x43), .init(down: false, keysym: RFBKeyMap.shiftLeft)
+        ])
+        XCTAssertEqual(rfb.events(for: MacKey(code: 55), down: false), [.init(down: false, keysym: command)])
+
+        // A modifier latched on the key bar belongs to its press alone.
+        _ = rfb.events(for: MacKey(code: 0, flags: MacKey.command), down: true)
+        XCTAssertEqual(rfb.transient([MacKey(code: 8, flags: MacKey.command)]),
+                       [.init(down: true, keysym: 0x63), .init(down: false, keysym: 0x63)])
+        XCTAssertEqual(rfb.releaseAll(), [.init(down: false, keysym: 0x61), .init(down: false, keysym: command)])
+        XCTAssertEqual(rfb.transient([MacKey(code: 8, flags: MacKey.command)]),
+                       RFBKeyMap.events(for: MacKey(code: 8, flags: MacKey.command)))
+    }
+
+    func testInputLossReleasesHeldKeysWithoutKeyUp() {
+        let center = NotificationCenter()
+        let name = Notification.Name("disconnect")
+        var state = HardwareKeyState()
+        var released: [HardwareKeyState.Event] = []
+        var observer: InputLossObserver? = InputLossObserver([name], center: center) { released += state.releaseAll() }
+        _ = state.pressModifier(usage: 0xE3, modifiers: MacKey.command)
+        _ = state.press(usage: 0x50, key: MacKey(code: 123, flags: MacKey.command), modifiers: MacKey.command)
+        center.post(name: name, object: nil)
+        XCTAssertEqual(released, [.init(key: MacKey(code: 123), down: false), .init(key: MacKey(code: 55), down: false)])
+        XCTAssertNil(state.repeated(usage: 0x50))
+
+        observer = nil
+        _ = state.press(usage: 4, key: MacKey(code: 0))
+        center.post(name: name, object: nil)
+        XCTAssertNil(observer)
+        XCTAssertEqual(released.count, 2)
     }
 
     func testAliasedHardwareKeysDoNotOverlap() {
@@ -152,6 +211,29 @@ final class InputTests: XCTestCase {
         XCTAssertEqual(PointerScroll.wheel(3), PointerScroll.wheelStep)
         XCTAssertEqual(PointerScroll.wheel(-30), -2 * PointerScroll.wheelStep)
         XCTAssertEqual(PointerScroll.wheel(0), 0)
+    }
+
+    func testDeferredHoverKeepsSpacingForScreenSharing() {
+        var throttle = PointerThrottle()
+        XCTAssertEqual(throttle.delay(at: 0), 0)
+        let deferred = 0.008 + throttle.delay(at: 0.008)
+        XCTAssertEqual(throttle.delay(at: deferred), 0)
+        let wait = throttle.delay(at: 0.024)
+        XCTAssertGreaterThan(wait, 0)
+        XCTAssertGreaterThanOrEqual(0.024 + wait - deferred, 0.012)
+        XCTAssertEqual(throttle.delay(at: 0.024 + wait + 1e-9), 0)
+    }
+
+    func testDragOwnershipIsExclusive() {
+        for (first, second) in [(DragOwnership.Owner.pointer, DragOwnership.Owner.touch), (.touch, .pointer)] {
+            var ownership = DragOwnership()
+            XCTAssertTrue(ownership.claim(first))
+            XCTAssertFalse(ownership.claim(second))
+            ownership.release(second)
+            XCTAssertEqual(ownership.owner, first)
+            ownership.release(first)
+            XCTAssertTrue(ownership.claim(second))
+        }
     }
 
     // MARK: - On-screen keys
@@ -193,6 +275,13 @@ final class InputTests: XCTestCase {
         let wide = try PastePlan.make(unicode, accepts: RFBKeyMap.acceptsPaste).get()
         XCTAssertEqual(wide.chunks.joined(), unicode)
         XCTAssertTrue(wide.chunks.allSatisfy { $0.utf8.count <= 32 })
+    }
+
+    func testPasteAcceptsLongLeadingGrapheme() throws {
+        let coder = "\u{1F469}\u{200D}\u{1F4BB}"
+        XCTAssertEqual(coder.utf8.count, 11)
+        XCTAssertEqual(try PastePlan.make(coder, accepts: RFBKeyMap.acceptsPaste).get().chunks, [coder])
+        XCTAssertEqual(try PastePlan.make(coder + coder + "a", accepts: RFBKeyMap.acceptsPaste).get().chunks, [coder, coder, "a"])
     }
 
     func testPasteRejectsWholeString() {

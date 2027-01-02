@@ -176,6 +176,7 @@ struct MacScreen: UIViewRepresentable {
         private var wasControlEnabled = false
 
         private var pointerTouch: UITouch?
+        private var dragOwner = DragOwnership()
         private var pointerRightButton = false
         private var hoverThrottle = PointerThrottle()
         private var pendingHover: DispatchWorkItem?
@@ -281,6 +282,7 @@ struct MacScreen: UIViewRepresentable {
                 stream.mouseUp(at: cursorNormalized, right: false)
                 activeDirectDrag = false
                 activeTrackpadDrag = false
+                dragOwner.release(.touch)
                 cursorOverlay.setMouseDown(false)
             }
             if activeRemoteScroll {
@@ -379,7 +381,8 @@ struct MacScreen: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             // With control, mouse and trackpad clicks go straight to the touch handlers below.
-            !(touch.type == .indirectPointer && stream.control)
+            if touch.type == .indirectPointer { return !stream.control }
+            return dragOwner.owner != .pointer
         }
 
         func gestureRecognizer(
@@ -459,17 +462,28 @@ struct MacScreen: UIViewRepresentable {
                 pendingHover = nil
                 stream.moveMouse(to: point)
             } else if pendingHover == nil {
-                let work = DispatchWorkItem { [weak self] in self?.flushHover() }
-                pendingHover = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+                scheduleHover(after: wait)
             }
+        }
+
+        private func scheduleHover(after wait: TimeInterval) {
+            let work = DispatchWorkItem { [weak self] in self?.flushHover() }
+            pendingHover = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
         }
 
         private func flushHover() {
             guard let work = pendingHover else { return }
             work.cancel()
             pendingHover = nil
-            if stream.control { stream.moveMouse(to: cursorNormalized) }
+            guard stream.control else { return }
+            let now = CACurrentMediaTime()
+            let wait = hoverThrottle.delay(at: now)
+            guard wait == 0 else {
+                scheduleHover(after: wait)
+                return
+            }
+            stream.moveMouse(to: cursorNormalized)
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -477,8 +491,8 @@ struct MacScreen: UIViewRepresentable {
                 super.touchesBegan(touches, with: event)
                 return
             }
-            guard pointerTouch == nil, !activeDirectDrag, !activeTrackpadDrag,
-                  let point = viewport.viewportToNormalized(touch.location(in: self)) else { return }
+            guard let point = viewport.viewportToNormalized(touch.location(in: self)),
+                  dragOwner.claim(.pointer) else { return }
             cancelMotion()
             pendingHover?.cancel()
             pendingHover = nil
@@ -524,6 +538,7 @@ struct MacScreen: UIViewRepresentable {
         private func releasePointerButton() {
             guard pointerTouch != nil else { return }
             pointerTouch = nil
+            dragOwner.release(.pointer)
             pendingHover?.cancel()
             pendingHover = nil
             cursorOverlay.setMouseDown(false)
@@ -626,7 +641,7 @@ struct MacScreen: UIViewRepresentable {
         }
 
         @objc private func handleSingleTap(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, stream.control else { return }
+            guard gesture.state == .ended, stream.control, dragOwner.owner != .pointer else { return }
             onUserInteraction()
             switch controller.touchMode {
             case .trackpad:
@@ -644,7 +659,7 @@ struct MacScreen: UIViewRepresentable {
         }
 
         @objc private func handleTwoFingerTap(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, stream.control else { return }
+            guard gesture.state == .ended, stream.control, dragOwner.owner != .pointer else { return }
             onUserInteraction()
             lightHaptic.impactOccurred(intensity: 0.7)
             switch controller.touchMode {
@@ -663,7 +678,7 @@ struct MacScreen: UIViewRepresentable {
         }
 
         @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-            guard stream.control else { return }
+            guard stream.control, dragOwner.owner != .pointer else { return }
             switch controller.touchMode {
             case .direct:
                 guard gesture.state == .began else { return }
@@ -678,6 +693,7 @@ struct MacScreen: UIViewRepresentable {
             case .trackpad:
                 switch gesture.state {
                 case .began:
+                    guard dragOwner.claim(.touch) else { return }
                     cancelMotion()
                     onUserInteraction()
                     lightHaptic.impactOccurred(intensity: 0.75)
@@ -694,6 +710,7 @@ struct MacScreen: UIViewRepresentable {
                 case .ended, .cancelled, .failed:
                     guard activeTrackpadDrag else { return }
                     activeTrackpadDrag = false
+                    dragOwner.release(.touch)
                     cursorOverlay.setMouseDown(false)
                     stream.mouseUp(at: cursorNormalized, right: false)
                 default:
@@ -708,6 +725,7 @@ struct MacScreen: UIViewRepresentable {
                 handleViewportPan(gesture)
                 return
             }
+            guard dragOwner.owner != .pointer else { return }
 
             switch controller.touchMode {
             case .trackpad:
@@ -734,7 +752,7 @@ struct MacScreen: UIViewRepresentable {
                     let current = gesture.location(in: self)
                     let initialDelta = gesture.translation(in: self)
                     let touchDown = CGPoint(x: current.x - initialDelta.x, y: current.y - initialDelta.y)
-                    guard let startNorm = viewport.viewportToNormalized(touchDown) else {
+                    guard let startNorm = viewport.viewportToNormalized(touchDown), dragOwner.claim(.touch) else {
                         activeDirectDrag = false
                         return
                     }
@@ -755,6 +773,7 @@ struct MacScreen: UIViewRepresentable {
                 case .ended, .cancelled, .failed:
                     guard activeDirectDrag else { return }
                     activeDirectDrag = false
+                    dragOwner.release(.touch)
                     stream.mouseUp(at: cursorNormalized, right: false)
                 default:
                     break

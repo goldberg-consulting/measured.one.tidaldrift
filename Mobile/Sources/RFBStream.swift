@@ -44,7 +44,7 @@ final class RFBStream: RemoteSession {
 
     // Input state.
     private var inputPaused = false
-    private var heldKeys = RFBHeldKeys()
+    private var heldKeys = RFBKeyboardState()
     private var pointerButtonMask: UInt8 = 0
     private var lastPointer = CGPoint.zero
     private var lastMoveSentUptime: Double = 0
@@ -888,7 +888,7 @@ final class RFBStream: RemoteSession {
     override func typeKeys(_ keys: [MacKey]) {
         worker.async { [self] in
             guard allowsNewInput else { return }
-            sendKeyEvents(keys.flatMap { RFBKeyMap.events(for: $0) })
+            sendKeyEvents(heldKeys.transient(keys))
         }
     }
 
@@ -897,7 +897,7 @@ final class RFBStream: RemoteSession {
         guard let events = RFBKeyMap.events(forText: text, modifiers: modifiers) else { return false }
         worker.async { [self] in
             guard allowsNewInput else { return }
-            sendKeyEvents(events)
+            sendKeyEvents(heldKeys.transient(events))
         }
         return true
     }

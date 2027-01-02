@@ -6,18 +6,20 @@ import UIKit
 
 /// Forwards hardware key presses and releases to the session. Nothing typed is kept or logged.
 private final class HardwareKeyForwarder {
-    var stream: RemoteSession? {
-        didSet {
-            guard stream !== oldValue else { return }
-            state = HardwareKeyState(sendsModifierKeys: stream?.mode == .metal)
-        }
-    }
+    var stream: RemoteSession?
     /// Supplies on-screen modifiers for a press made while the key bar is open.
     var extraModifiers: (() -> UInt64)?
 
     private var state = HardwareKeyState()
     private var repeatTask: Task<Void, Never>?
     private var repeatingUsage: Int?
+    private var inputLoss: InputLossObserver?
+
+    init() {
+        inputLoss = InputLossObserver([.GCKeyboardDidDisconnect, UIApplication.willResignActiveNotification]) { [weak self] in
+            self?.releaseAll()
+        }
+    }
 
     private var acceptsInput: Bool {
         guard let stream else { return false }
@@ -184,11 +186,6 @@ struct HardwareKeyboardCapture: UIViewRepresentable {
             isUserInteractionEnabled = false
             isAccessibilityElement = false
             let center = NotificationCenter.default
-            for name in [Notification.Name.GCKeyboardDidDisconnect, UIApplication.willResignActiveNotification] {
-                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    self?.forwarder.releaseAll()
-                })
-            }
             for name in [Notification.Name.GCKeyboardDidConnect, UIWindow.didBecomeKeyNotification,
                          UIApplication.didBecomeActiveNotification] {
                 observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in

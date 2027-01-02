@@ -94,6 +94,16 @@ enum HardwareKeyMap {
         }
     }
 
+    static func modifierFlag(forCode code: UInt16) -> UInt64? {
+        switch code {
+        case 54, 55: return MacKey.command
+        case 56, 60: return MacKey.shift
+        case 58, 61: return MacKey.option
+        case 59, 62: return MacKey.control
+        default: return nil
+        }
+    }
+
     static func physicalCode(for usage: Int) -> UInt16? { codes[usage] ?? keypadSymbols[usage].flatMap { MacKey.key(for: $0)?.code } }
 
     /// Resolves a hardware press. `characters` and `base` mirror `UIKey.characters`
@@ -154,15 +164,9 @@ struct HardwareKeyState {
         let removed: UInt64
     }
 
-    /// Whether modifier keys are sent as their own presses. Screen Sharing
-    /// carries modifiers only as flags on ordinary keys.
-    let sendsModifierKeys: Bool
     private var held: [Press] = []
     private var modifierUsages: [Int] = []
-    private var observedCommand: Set<Int> = []
     private(set) var modifiers: UInt64 = 0
-
-    init(sendsModifierKeys: Bool = false) { self.sendsModifierKeys = sendsModifierKeys }
 
     var isEmpty: Bool { held.isEmpty && modifierUsages.isEmpty }
 
@@ -178,8 +182,7 @@ struct HardwareKeyState {
     mutating func pressModifier(usage: Int, modifiers reported: UInt64) -> [Event] {
         guard let modifier = HardwareKeyMap.modifier(for: usage) else { return [] }
         modifiers = reported | modifier.flags
-        if modifier.flags == MacKey.command { observedCommand.insert(usage) }
-        guard sendsModifierKeys, !modifierUsages.contains(usage) else { return [] }
+        guard !modifierUsages.contains(usage) else { return [] }
         let alreadyDown = trackedFlags() & modifier.flags != 0
         modifierUsages.append(usage)
         return alreadyDown ? [] : [Event(key: MacKey(code: modifier.code, flags: modifiers), down: true)]
@@ -187,7 +190,6 @@ struct HardwareKeyState {
 
     mutating func releaseModifier(usage: Int, modifiers reported: UInt64) -> [Event] {
         guard let modifier = HardwareKeyMap.modifier(for: usage) else { return [] }
-        observedCommand.remove(usage)
         let wasTracked = modifierUsages.contains(usage)
         modifierUsages.removeAll { $0 == usage }
         let stillDown = trackedFlags() & modifier.flags != 0
@@ -198,7 +200,7 @@ struct HardwareKeyState {
 
     /// UIKit treats Command-period as a cancel and reports the period without Command.
     func restoredModifiers(usage: Int, reported: UInt64) -> UInt64 {
-        usage == 0x37 && !observedCommand.isEmpty ? reported | MacKey.command : reported
+        usage == 0x37 && trackedFlags() & MacKey.command != 0 ? reported | MacKey.command : reported
     }
 
     /// `key.flags` may differ from the physical `modifiers`; the difference stays with this press.
@@ -233,10 +235,24 @@ struct HardwareKeyState {
         }
         held.removeAll()
         modifierUsages.removeAll()
-        observedCommand.removeAll()
         modifiers = 0
         return codes.map { Event(key: MacKey(code: $0), down: false) }
     }
+}
+
+/// Calls `release` whenever input may have been cut off without key-up events.
+final class InputLossObserver {
+    private let center: NotificationCenter
+    private let tokens: [NSObjectProtocol]
+
+    init(_ names: [Notification.Name], center: NotificationCenter = .default, release: @escaping () -> Void) {
+        self.center = center
+        tokens = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in release() }
+        }
+    }
+
+    deinit { tokens.forEach(center.removeObserver) }
 }
 
 // MARK: - On-screen keys
@@ -345,7 +361,7 @@ struct PastePlan: Equatable {
         for character in text {
             let bytes = character.utf8.count
             guard bytes <= maxChunkBytes else { return .failure(.unsupported) }
-            if size + bytes > chunkBytes {
+            if size > 0, size + bytes > chunkBytes {
                 chunks.append(current)
                 current = ""
                 size = 0
@@ -395,6 +411,22 @@ struct PointerThrottle {
             return 0
         }
         return Self.interval - elapsed
+    }
+}
+
+/// Keeps a finger drag and a mouse drag from owning the remote button together.
+struct DragOwnership {
+    enum Owner { case touch, pointer }
+    private(set) var owner: Owner?
+
+    mutating func claim(_ candidate: Owner) -> Bool {
+        guard owner == nil else { return false }
+        owner = candidate
+        return true
+    }
+
+    mutating func release(_ candidate: Owner) {
+        if owner == candidate { owner = nil }
     }
 }
 
