@@ -19,13 +19,21 @@ struct Pairing {
     struct HeartbeatStatus: Equatable {
         let fastLAN: Bool?
         let controlEnabled: Bool
+        let capturePaused: Bool
+
+        init(fastLAN: Bool?, controlEnabled: Bool, capturePaused: Bool = false) {
+            self.fastLAN = fastLAN
+            self.controlEnabled = controlEnabled
+            self.capturePaused = capturePaused
+        }
     }
 
     static func parseHeartbeat(_ payload: Data) -> HeartbeatStatus {
         let base = payload.startIndex
         let fastLAN = payload.first.map { $0 & 1 != 0 }
-        let controlEnabled = payload.count >= 2 && payload[base + 1] & 1 != 0 && payload[base] & 2 == 0
-        return HeartbeatStatus(fastLAN: fastLAN, controlEnabled: controlEnabled)
+        let capturePaused = (payload.first ?? 0) & 2 != 0
+        let controlEnabled = payload.count >= 2 && payload[base + 1] & 1 != 0 && !capturePaused
+        return HeartbeatStatus(fastLAN: fastLAN, controlEnabled: controlEnabled, capturePaused: capturePaused)
     }
 
     enum ScrollPhase {

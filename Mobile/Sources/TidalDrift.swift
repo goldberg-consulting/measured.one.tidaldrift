@@ -1,60 +1,5 @@
 import SwiftUI
 
-struct SavedHost: Codable, Equatable {
-    let name: String
-    let address: String
-    var mode: ConnectionMode? = nil
-    var port: UInt16? = nil
-}
-
-enum SavedHosts {
-    private static let key = "recentMetalHosts.v1"
-    private static let limit = 5
-
-    static func load(defaults: UserDefaults = .standard, legacyLast: String = "") -> [SavedHost] {
-        var result: [SavedHost] = []
-        if let data = defaults.data(forKey: key),
-           let decoded = try? JSONDecoder().decode([SavedHost].self, from: data) {
-            result = decoded
-        }
-        let trimmedLast = legacyLast.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedLast.isEmpty && !result.contains(where: { $0.address == trimmedLast }) {
-            result.append(SavedHost(name: "Last connection", address: trimmedLast))
-        }
-        return result
-    }
-
-    static func record(
-        name: String,
-        address: String,
-        mode: ConnectionMode = .metal,
-        port: UInt16? = nil,
-        defaults: UserDefaults = .standard
-    ) {
-        let cleanAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard MobileLAN.isValidIPv4(cleanAddress) else { return }
-        let existing = load(defaults: defaults)
-        let priorName = existing.first(where: { $0.address == cleanAddress })?.name
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let generic = trimmedName.isEmpty || trimmedName == "Mac" || trimmedName == "Last connection"
-        let chosenName: String
-        if !generic {
-            chosenName = trimmedName
-        } else if let priorName, priorName != "Mac" && priorName != "Last connection" {
-            chosenName = priorName
-        } else {
-            chosenName = "Recent Mac"
-        }
-        var updated = existing.filter { $0.address != cleanAddress }
-        let savedPort = mode == .screenSharing ? (port ?? ConnectionMode.screenSharing.defaultPort) : nil
-        updated.insert(SavedHost(name: chosenName, address: cleanAddress, mode: mode, port: savedPort), at: 0)
-        if updated.count > limit { updated = Array(updated.prefix(limit)) }
-        if let data = try? JSONEncoder().encode(updated) {
-            defaults.set(data, forKey: key)
-        }
-    }
-}
-
 private enum TidalDriftLinks {
     static let repository = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift")
     static let documentation = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift/blob/main/docs/GETTING_STARTED.md")
@@ -67,6 +12,7 @@ private struct LoginRequest: Identifiable {
     let mac: Discovery.Mac
     let initialMode: ConnectionMode
     let initialPort: UInt16
+    var replacingPassword = false
 }
 
 @main
@@ -130,9 +76,13 @@ private struct Home: View {
         recentHosts = SavedHosts.load(legacyLast: last)
     }
 
-    private func openLogin(for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil) {
+    private func openLogin(
+        for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil, replacingPassword: Bool = false
+    ) {
         let resolvedPort = port ?? mac.screenSharingPort
-        loginRequest = LoginRequest(mac: mac, initialMode: mode, initialPort: resolvedPort)
+        loginRequest = LoginRequest(
+            mac: mac, initialMode: mode, initialPort: resolvedPort, replacingPassword: replacingPassword
+        )
     }
 
     private func fallbackToScreenSharing(from failedSession: RemoteSession) {
@@ -176,7 +126,8 @@ private struct Home: View {
                     stream: stream,
                     onFallbackToScreenSharing: stream.mode == .metal ? {
                         fallbackToScreenSharing(from: stream)
-                    } : nil
+                    } : nil,
+                    onChangePassword: { reopenLogin(after: stream) }
                 ) {
                     stream.stop()
                     self.stream = nil
@@ -283,36 +234,37 @@ private struct Home: View {
                     }
                     .sheet(isPresented: $sharing) { ShareScreen() }
                     .sheet(isPresented: $showingHelp) { HelpAboutSheet() }
-                    .sheet(item: $loginRequest) { req in
-                        Login(
-                            mac: req.mac,
-                            route: MobileLAN.route(for: req.mac.address),
-                            initialMode: req.initialMode,
-                            initialPort: req.initialPort,
-                            connectMetal: { password, save in
-                                loginRequest = nil
-                                stream = Stream(
-                                    address: req.mac.address,
-                                    hostName: req.mac.name,
-                                    password: password,
-                                    remember: save
-                                )
-                            },
-                            connectScreenSharing: { port, username, password, save in
-                                loginRequest = nil
-                                stream = RFBStream(
-                                    address: req.mac.address,
-                                    port: port,
-                                    hostName: req.mac.name,
-                                    username: username,
-                                    password: password,
-                                    remember: save
-                                )
-                            }
-                        )
-                    }
                 }
             }
+        }
+        .sheet(item: $loginRequest) { req in
+            Login(
+                mac: req.mac,
+                route: MobileLAN.route(for: req.mac.address),
+                initialMode: req.initialMode,
+                initialPort: req.initialPort,
+                replacingPassword: req.replacingPassword,
+                connectMetal: { password, save in
+                    loginRequest = nil
+                    stream = Stream(
+                        address: req.mac.address,
+                        hostName: req.mac.name,
+                        password: password,
+                        remember: save
+                    )
+                },
+                connectScreenSharing: { port, username, password, save in
+                    loginRequest = nil
+                    stream = RFBStream(
+                        address: req.mac.address,
+                        port: port,
+                        hostName: req.mac.name,
+                        username: username,
+                        password: password,
+                        remember: save
+                    )
+                }
+            )
         }
         .onChange(of: phase) { _, next in
             if next == .background { stream?.stop(); stream = nil; loginRequest = nil; discovery.stop() }
@@ -322,6 +274,21 @@ private struct Home: View {
             }
         }
         .privacySensitive()
+    }
+
+    private func reopenLogin(after session: RemoteSession) {
+        let match = discovery.hosts.first { $0.address == session.address || $0.allAddresses.contains(session.address) }
+        let target = Discovery.Mac(
+            name: session.hostName,
+            address: session.address,
+            ready: session.mode == .metal,
+            screenSharingReady: session.mode == .screenSharing || match?.screenSharingReady == true,
+            screenSharingPort: session.mode == .screenSharing ? session.port : (match?.screenSharingPort ?? 5900)
+        )
+        session.stop()
+        stream = nil
+        reloadRecentHosts()
+        openLogin(for: target, mode: session.mode, replacingPassword: true)
     }
 
     @ViewBuilder
@@ -641,6 +608,7 @@ private struct Login: View {
     let route: MobileLAN.Route?
     let initialMode: ConnectionMode
     let initialPort: UInt16
+    let replacingPassword: Bool
     let connectMetal: (String, Bool) -> Void
     let connectScreenSharing: (UInt16, String, String, Bool) -> Void
 
@@ -660,6 +628,7 @@ private struct Login: View {
         route: MobileLAN.Route?,
         initialMode: ConnectionMode,
         initialPort: UInt16,
+        replacingPassword: Bool = false,
         connectMetal: @escaping (String, Bool) -> Void,
         connectScreenSharing: @escaping (UInt16, String, String, Bool) -> Void
     ) {
@@ -667,6 +636,7 @@ private struct Login: View {
         self.route = route
         self.initialMode = initialMode
         self.initialPort = initialPort
+        self.replacingPassword = replacingPassword
         self.connectMetal = connectMetal
         self.connectScreenSharing = connectScreenSharing
         _mode = State(initialValue: initialMode)
@@ -682,7 +652,7 @@ private struct Login: View {
 
     private func loadMetalCredentials() {
         if let item = Credentials.read(mac.address) {
-            metalPassword = item
+            metalPassword = replacingPassword && initialMode == .metal ? "" : item
             metalStored = true
             metalSave = true
         } else {
@@ -693,7 +663,7 @@ private struct Login: View {
     private func loadScreenShareCredentials(port: UInt16) {
         if let item = ScreenShareCredentials.read(address: mac.address, port: port) {
             vncUsername = item.username
-            vncPassword = item.password
+            vncPassword = replacingPassword && initialMode == .screenSharing && port == initialPort ? "" : item.password
             vncStored = true
             vncSave = true
         } else {
@@ -787,169 +757,6 @@ private struct Login: View {
                     loadScreenShareCredentials(port: port)
                 }
             }
-        }
-    }
-}
-
-private struct Viewer: View {
-    @ObservedObject var stream: RemoteSession
-    @AppStorage("lastMetalAddress") private var last = ""
-    @AppStorage("viewerTouchMode") private var storedTouchMode = TouchInputMode.direct.rawValue
-    let onFallbackToScreenSharing: (() -> Void)?
-    let close: () -> Void
-
-    @Environment(\.scenePhase) var phase
-    @StateObject private var viewport = ViewportController()
-    @State private var typing = false
-    @State private var hudExpanded = true
-    @State private var hudPanelOpen = false
-    @State private var hudAutoHideTask: DispatchWorkItem?
-
-    private var canType: Bool { stream.live && stream.control && phase == .active }
-
-    private func toggleTyping() {
-        guard canType else { return }
-        typing.toggle()
-        if typing {
-            hudExpanded = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                viewport.revealCursor()
-            }
-        }
-    }
-
-    private func scheduleHUDAutoHide(delay: TimeInterval = 4.2) {
-        hudAutoHideTask?.cancel()
-        guard stream.live, hudExpanded, !hudPanelOpen else { return }
-        let task = DispatchWorkItem {
-            guard stream.live, !hudPanelOpen else { return }
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
-                hudExpanded = false
-            }
-        }
-        hudAutoHideTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
-    }
-
-    private func handleCanvasInteraction() {
-        if hudExpanded && !hudPanelOpen && stream.live {
-            scheduleHUDAutoHide(delay: 1.8)
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                ZStack {
-                    if stream.live && phase == .active {
-                        MacScreen(
-                            stream: stream,
-                            controller: viewport,
-                            onUserInteraction: handleCanvasInteraction
-                        )
-                    } else {
-                        VStack(spacing: 18) {
-                            if !stream.failed { ProgressView() }
-                            Text(stream.status)
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(.white.opacity(0.9))
-                            if stream.failed, let fallback = onFallbackToScreenSharing {
-                                Button(action: fallback) {
-                                    Label("Try Screen Sharing", systemImage: "display")
-                                        .font(.headline)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.teal)
-                            }
-                        }
-                        .padding(24)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if typing && canType {
-                    RemoteKeyboard(
-                        stream: stream,
-                        onKeyboardVisibilityChanged: { visible in
-                            if visible {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                    viewport.revealCursor()
-                                }
-                            }
-                        },
-                        close: { typing = false }
-                    )
-                }
-            }
-            .ignoresSafeArea(.container, edges: typing ? [.top, .leading, .trailing] : .all)
-
-            ViewerHUD(
-                stream: stream,
-                viewport: viewport,
-                expanded: $hudExpanded,
-                panelOpen: $hudPanelOpen,
-                typing: $typing,
-                canType: canType,
-                onToggleKeyboard: toggleTyping,
-                onDisconnect: {
-                    typing = false
-                    hudAutoHideTask?.cancel()
-                    close()
-                },
-                onActivity: { scheduleHUDAutoHide() }
-            )
-        }
-        .background(.black)
-        .preferredColorScheme(.dark)
-        .statusBarHidden(stream.live && !hudExpanded && !typing)
-        .persistentSystemOverlays(stream.live && !hudExpanded ? .hidden : .automatic)
-        .onChange(of: canType) { _, enabled in
-            if !enabled { typing = false }
-        }
-        .onChange(of: stream.live) { _, ready in
-            if ready {
-                last = stream.address
-                SavedHosts.record(
-                    name: stream.hostName,
-                    address: stream.address,
-                    mode: stream.mode,
-                    port: stream.port
-                )
-                scheduleHUDAutoHide(delay: 4.5)
-            } else {
-                hudAutoHideTask?.cancel()
-                hudExpanded = true
-            }
-        }
-        .onChange(of: hudExpanded) { _, expanded in
-            if expanded {
-                scheduleHUDAutoHide()
-            } else {
-                hudAutoHideTask?.cancel()
-            }
-        }
-        .onChange(of: hudPanelOpen) { _, open in
-            if open {
-                hudAutoHideTask?.cancel()
-            } else {
-                scheduleHUDAutoHide()
-            }
-        }
-        .onChange(of: viewport.touchMode) { _, mode in
-            storedTouchMode = mode.rawValue
-        }
-        .onAppear {
-            viewport.touchMode = TouchInputMode(rawValue: storedTouchMode) ?? .direct
-            UIApplication.shared.isIdleTimerDisabled = true
-            stream.start()
-        }
-        .onDisappear {
-            hudAutoHideTask?.cancel()
-            typing = false
-            UIApplication.shared.isIdleTimerDisabled = false
-            stream.stop()
         }
     }
 }
