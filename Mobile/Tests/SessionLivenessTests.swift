@@ -34,7 +34,7 @@ final class SessionLivenessTests: XCTestCase {
         XCTAssertTrue(picture.isStalled(at: now))
         XCTAssertEqual(picture.check(at: now, waitingSince: start), .request)
         XCTAssertEqual(picture.check(at: start.addingTimeInterval(6), waitingSince: start), .wait)
-        XCTAssertEqual(picture.check(at: start.addingTimeInterval(10), waitingSince: start), .timeout)
+        XCTAssertEqual(picture.check(at: start.addingTimeInterval(10), waitingSince: start), .request)
     }
 
     func testGapRequiresANewDecodedPicture() {
@@ -43,14 +43,36 @@ final class SessionLivenessTests: XCTestCase {
         XCTAssertFalse(picture.allowsInput(at: start))
         picture.recordPicture(sequence: 42, at: start)
         picture.invalidatePicture()
-        let now = start.addingTimeInterval(5)
-        picture.recordPong(pong(sent: 4.9, sequence: 42), at: now)
+        let justAfterGap = start.addingTimeInterval(0.1)
+        XCTAssertTrue(picture.allowsInput(at: justAfterGap))
+        XCTAssertFalse(picture.isStalled(at: justAfterGap))
+        let now = start.addingTimeInterval(3)
+        picture.recordPong(pong(sent: 2.9, sequence: 42), at: now)
         XCTAssertFalse(picture.allowsInput(at: now))
         XCTAssertTrue(picture.isStalled(at: now))
         picture.recordPicture(sequence: 43, at: now)
         XCTAssertTrue(picture.allowsInput(at: now))
         XCTAssertFalse(picture.isStalled(at: now))
         XCTAssertEqual(picture.check(at: now, waitingSince: start), .wait)
+    }
+
+    func testResponsiveHostCanRecoverAfterEarlyPictureTimeout() {
+        var picture = LocalCastPictureLiveness()
+        picture.recordPicture(sequence: 42, at: start)
+        XCTAssertEqual(picture.check(at: start.addingTimeInterval(5), waitingSince: start), .request)
+        XCTAssertEqual(picture.check(at: start.addingTimeInterval(10), waitingSince: start), .request)
+        let recovered = start.addingTimeInterval(45)
+        picture.recordPicture(sequence: 43, at: recovered)
+        XCTAssertFalse(picture.isStalled(at: recovered))
+        XCTAssertEqual(picture.check(at: recovered, waitingSince: start), .wait)
+        XCTAssertEqual(picture.check(at: recovered.addingTimeInterval(59), waitingSince: start), .request)
+        XCTAssertEqual(picture.check(at: recovered.addingTimeInterval(60), waitingSince: start), .expired)
+    }
+
+    func testFirstPictureWindowAllowsForHostWakeRecovery() {
+        var picture = LocalCastPictureLiveness()
+        XCTAssertEqual(picture.check(at: start.addingTimeInterval(45), waitingSince: start), .request)
+        XCTAssertEqual(picture.check(at: start.addingTimeInterval(60), waitingSince: start), .expired)
     }
 
     func testWakeStatusAndConnectionDeadline() {
