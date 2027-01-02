@@ -133,6 +133,7 @@ private struct Home: View {
                     self.stream = nil
                     reloadRecentHosts()
                 }
+                .id(ObjectIdentifier(stream))
             } else {
                 NavigationStack {
                     ScrollView {
