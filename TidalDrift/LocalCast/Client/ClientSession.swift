@@ -112,6 +112,7 @@ class ClientSession: ObservableObject {
     @Published var connectionStatus: String = "Connecting..."
     @Published var connectionPhase: ConnectionPhase = .connecting
     @Published private(set) var capturePauseMessage: String?
+    @Published var disconnectCause: ViewerDisconnectCause?
 
     /// When true, mouse/keyboard events in the viewer are forwarded to the host
     /// and consumed locally. When false, the viewer is view-only.
@@ -289,6 +290,7 @@ class ClientSession: ObservableObject {
         let generation = candidateRefreshState.generation
         renderer?.setPaused(false, reason: .disconnected)
         self.password = password
+        disconnectCause = nil
         connectionStartTime = Date()
 
         logger.info("Connecting to LocalCast host '\(self.device.name)'...")
@@ -390,6 +392,13 @@ class ClientSession: ObservableObject {
                 hasAuthError: self.authError != nil
             ) {
             case .stop:
+                if let cause = ViewerDisconnectCause.afterDeadline(
+                    elapsed: elapsed, isConnected: self.isConnected, hasHeartbeat: self.heartbeatsReceived > 0,
+                    hasAuthError: self.authError != nil, hasBeenConnected: self.hasBeenConnected) {
+                    self.disconnectCause = cause
+                    self.connectionPhase = .firewallBlocked
+                    self.connectionStatus = self.connectionPhase.rawValue
+                }
                 self.diagnosticTimer?.invalidate()
                 self.diagnosticTimer = nil
                 self.candidateRefreshTask?.cancel()
@@ -1229,6 +1238,7 @@ class ClientSession: ObservableObject {
             recoveryAbandoned = true
             reauthInProgress = false
             isConnected = false
+            disconnectCause = .afterRecovery(hasTrustedNetwork: MetalTrust.shared.current != nil)
             connectionPhase = .disconnected
             connectionStatus = ConnectionPhase.disconnected.rawValue
             logger.error("🔐 Recovery failed after \(Self.maxReauthCycles) re-auth cycles, giving up")

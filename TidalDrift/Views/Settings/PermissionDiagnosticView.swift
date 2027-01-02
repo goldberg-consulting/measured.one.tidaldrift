@@ -116,7 +116,20 @@ struct PermissionDiagnosticView: View {
                     state: .systemManaged,
                     actionTitle: "Open Settings"
                 ) {
-                    openSystemPreferences("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")
+                    openSystemPreferences(NetworkCheckView.localNetworkSettingsURL)
+                }
+
+                Divider().padding(.leading, 40)
+
+                PermissionStatusRow(
+                    icon: "stethoscope",
+                    iconColor: .orange,
+                    title: "Network Check",
+                    detail: "See why discovery or LocalCast hosting is blocked on this network",
+                    state: .systemManaged,
+                    actionTitle: "Open"
+                ) {
+                    NetworkCheckWindow.shared.show()
                 }
             }
             .background(
