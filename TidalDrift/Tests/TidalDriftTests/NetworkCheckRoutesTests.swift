@@ -74,6 +74,15 @@ final class NetworkCheckRoutesTests: XCTestCase {
         XCTAssertEqual(link?.tunnelInterface, "utun4")
     }
 
+    func testNonUtunTunnelsComeFromRouteTable() {
+        let table = normal + "\n10.20/16 10.8.0.1 UGSc ipsec0\n172.16/12 link#30 UCS ppp0\n172.16.0.1 link#30 UHS ppp0"
+        let result = inspect(table, tunnels: ["utun3"])
+        XCTAssertEqual(result.tunnelInterfaces, ["ipsec0", "ppp0", "utun3"])
+        XCTAssertFalse(result.tunnelCarriesDefaultRoute)
+        XCTAssertEqual(NetworkCheckStatus.evaluate(NetworkCheckInput(inspection: inspect(table))),
+                       [.gatewayNotFound(vpnActive: true)])
+    }
+
     func testMissingGatewayAndEmptyTable() {
         let link = inspect("", routers: ["en0": "10.9.9.9"]).links.first
         XCTAssertNil(link?.gateway)
@@ -99,6 +108,17 @@ final class NetworkCheckRoutesTests: XCTestCase {
         errors.record(EHOSTUNREACH, at: date)
         XCTAssertEqual(errors.last, NetworkCheckUDPError(code: EHOSTUNREACH, date: date, count: 2))
         XCTAssertNotNil(errors.last?.hint)
+    }
+
+    func testCapturePreservesErrno() {
+        for code in [EAGAIN, EWOULDBLOCK, ENOBUFS, EMSGSIZE, EINTR, EHOSTUNREACH] {
+            errno = code
+            NetworkCheckUDPErrors.capture()
+            XCTAssertEqual(errno, code)
+        }
+        XCTAssertFalse(NetworkCheckUDPErrors.isNotable(EWOULDBLOCK))
+        XCTAssertFalse(NetworkCheckUDPErrors.isNotable(ENOBUFS))
+        XCTAssertTrue(NetworkCheckUDPErrors.isNotable(EADDRINUSE))
     }
 
     func testFailedSocketSendIsRecorded() throws {

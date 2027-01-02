@@ -157,14 +157,11 @@ enum NetworkCheckStatus: Equatable, Identifiable {
             return inspection.links.first { $0.interface == route.interface }?.tunnelInterface
                 .map { .subnetThroughTunnel(interface: $0) }
         }
-        if input.hasDetectedLAN {
-            guard let tunnel = inspection.links.first?.tunnelInterface else { return nil }
-            return .subnetThroughTunnel(interface: tunnel)
-        }
-        guard !inspection.links.isEmpty else { return .noLAN }
         if let tunnel = inspection.links.lazy.compactMap(\.tunnelInterface).first {
             return .subnetThroughTunnel(interface: tunnel)
         }
+        if input.hasDetectedLAN { return nil }
+        guard !inspection.links.isEmpty else { return .noLAN }
         return .gatewayNotFound(vpnActive: inspection.tunnelCarriesDefaultRoute || !inspection.tunnelInterfaces.isEmpty)
     }
 

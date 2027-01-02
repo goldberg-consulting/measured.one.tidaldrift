@@ -56,6 +56,17 @@ final class NetworkCheckStatusTests: XCTestCase {
         XCTAssertEqual(NetworkCheckStatus.evaluate(input), [])
     }
 
+    func testTunnelOnSecondaryLinkIsReported() {
+        let secondary = NetworkCheckLink(interface: "en1", kind: .wifi, address: "10.0.0.8", mask: "255.255.255.0",
+                                         subnetRoute: .tunnel("utun4"))
+        var input = NetworkCheckInput(inspection: NetworkCheckInspection(links: [link(), secondary]))
+        XCTAssertEqual(NetworkCheckStatus.evaluate(input), [.subnetThroughTunnel(interface: "utun4")])
+        input.hasDetectedLAN = true
+        XCTAssertEqual(NetworkCheckStatus.evaluate(input), [.subnetThroughTunnel(interface: "utun4")])
+        input.inspection = NetworkCheckInspection(links: [link()])
+        XCTAssertEqual(NetworkCheckStatus.evaluate(input), [])
+    }
+
     func testPausedHostingNamesNetworkAndHidesDuplicateTrustError() {
         var input = NetworkCheckInput(isRecoveringHosting: true, inspection: NetworkCheckInspection())
         input.waitingNetworkName = NetworkCheckStatus.waitingName(suspended: route, saved: [home])

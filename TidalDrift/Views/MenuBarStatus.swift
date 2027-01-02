@@ -35,11 +35,6 @@ struct MenuBarStatusAddress: View {
 
     var body: some View {
         content
-            // Covers every way the menu panel opens, including the context menu.
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-                guard let panel = note.object as? NSPanel, panel.level == .statusBar else { return }
-                AppState.shared.refreshForMenu()
-            }
             .onReceive(TrustedNetworks.shared.$active.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
                 AppState.shared.refreshLocalAddress()
             }

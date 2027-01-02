@@ -18,7 +18,13 @@ final class NetworkCheckModel: ObservableObject {
     private let trust = TrustedNetworks.shared
     private var inspection: NetworkCheckInspection?
     private var unregisteredSince: Date?
-    private var inspectionTask: Task<Void, Never>?
+    private lazy var inspector = NetworkCheckInspector<[String: String], NetworkCheckInspection>(
+        work: { NetworkCheckInspection.read(knownGateways: $0) },
+        deliver: { [weak self] result in
+            self?.inspection = result
+            self?.sync()
+        }
+    )
     private var probeTask: Task<Void, Never>?
     private var syncQueued = false
     private var cancellables = Set<AnyCancellable>()
@@ -40,7 +46,7 @@ final class NetworkCheckModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.sync()
-                self?.inspect()
+                self?.inspect(rerun: true)
             }
             .store(in: &cancellables)
     }
@@ -92,17 +98,11 @@ final class NetworkCheckModel: ObservableObject {
         inspect()
     }
 
-    func inspect() {
-        inspectionTask?.cancel()
+    @discardableResult
+    func inspect(rerun: Bool = false) -> Task<Void, Never> {
         var gateways: [String: String] = [:]
         for link in trust.inventory.home { gateways[link.interface] = link.network.gateway }
-        let known = gateways
-        inspectionTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) { NetworkCheckInspection.read(knownGateways: known) }.value
-            guard !Task.isCancelled, let self else { return }
-            self.inspection = result
-            self.sync()
-        }
+        return inspector.request(gateways, rerun: rerun)
     }
 
     // MARK: - Network Check window
@@ -113,8 +113,7 @@ final class NetworkCheckModel: ObservableObject {
         probePermission()
         await trust.refresh()
         guard !Task.isCancelled else { return }
-        inspect()
-        await inspectionTask?.value
+        await inspect().value
         refreshLiveValues()
     }
 

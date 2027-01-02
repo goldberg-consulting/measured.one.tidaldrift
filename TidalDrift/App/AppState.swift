@@ -27,6 +27,7 @@ class AppState: ObservableObject {
     @Published var tidalDropListening: Bool = false
     
     private var cancellables = Set<AnyCancellable>()
+    private var menuOpenObserver: NetworkCheckMenuOpenObserver?
     
     private init() {
         self.hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
@@ -40,6 +41,9 @@ class AppState: ObservableObject {
         // to avoid circular dependency deadlock during AppState.shared init
         DispatchQueue.main.async {
             self.initializeTidalDrop()
+            MainActor.assumeIsolated {
+                self.menuOpenObserver = NetworkCheckMenuOpenObserver { [weak self] in self?.refreshForMenu() }
+            }
         }
     }
     

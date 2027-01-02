@@ -83,6 +83,10 @@ struct NetworkCheckRouteTable: Equatable {
         }
     }
 
+    var tunnelInterfaces: Set<String> {
+        Set(routes.lazy.map(\.interface).filter(Self.isTunnel))
+    }
+
     static func isTunnel(_ interface: String) -> Bool {
         ["utun", "ipsec", "ppp", "tun", "tap", "wg"].contains { interface.hasPrefix($0) }
     }
@@ -175,7 +179,7 @@ struct NetworkCheckInspection: Equatable {
                                                             gateway: link.gateway, interface: link.interface, table: table)
             return link
         }
-        return Self(links: inspected, tunnelInterfaces: tunnels.sorted(),
+        return Self(links: inspected, tunnelInterfaces: table.tunnelInterfaces.union(tunnels).sorted(),
                     tunnelCarriesDefaultRoute: table.tunnelCarriesDefaultRoute)
     }
 
@@ -189,8 +193,25 @@ struct NetworkCheckInspection: Equatable {
             return NetworkCheckLink(interface: match.key, kind: entry.kind, address: entry.address,
                                     mask: match.value.mask, gateway: knownGateways[match.key])
         }
-        return build(links: links, tunnels: addresses.keys.filter { NetworkCheckRouteTable.isTunnel($0) },
+        return build(links: links, tunnels: activeTunnels(),
                      routers: serviceRouters(), table: NetworkCheckRouteTable(netstat: output))
+    }
+
+    /// `LocalLink.addresses()` keeps only `utun*`, so read every tunnel type here.
+    private static func activeTunnels() -> [String] {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else { return [] }
+        defer { freeifaddrs(first) }
+        var names: [String] = []
+        var cursor = first
+        while let item = cursor?.pointee {
+            cursor = item.ifa_next
+            guard item.ifa_addr?.pointee.sa_family == UInt8(AF_INET),
+                  item.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
+            let name = String(cString: item.ifa_name)
+            if NetworkCheckRouteTable.isTunnel(name) { names.append(name) }
+        }
+        return names
     }
 
     /// Per-interface routers from SystemConfiguration, which survive a VPN
