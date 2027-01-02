@@ -30,6 +30,7 @@ class SettingsService {
         applyTheme(settings.theme)
         Task { @MainActor in
             NetworkDiscoveryService.shared.applySettings(settings)
+            GlobalHotKeyService.shared.apply(settings: settings)
         }
     }
     

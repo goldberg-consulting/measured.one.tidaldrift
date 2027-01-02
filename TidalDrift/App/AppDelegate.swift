@@ -81,6 +81,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var statusItem: NSStatusItem?
     private var menuPanel: NSPanel?
     private var menuPanelHostingController: NSHostingController<AnyView>?
+    private var menuKeyboard: MenuBarKeyboardController?
     private var currentMenuScreenHeight: CGFloat = 900
     private var targetMenuPanelHeight: CGFloat = 0
     private var localMenuPanelMonitor: Any?
@@ -121,6 +122,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         KeepAwakeService.shared.restoreIfNeeded()
         observeWakeProgress()
         observeLiveStatusBadge()
+        configureGlobalHotKey()
 
         // Show onboarding on first launch
         if !AppState.shared.hasCompletedOnboarding {
@@ -139,6 +141,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     func applicationWillTerminate(_ notification: Notification) {
         hideMenuPanel()
+        MainActor.assumeIsolated {
+            GlobalHotKeyService.shared.unregister()
+        }
         tearDownStatusItem()
         NotificationCenter.default.removeObserver(self)
         NetworkDiscoveryService.shared.stopBrowsing()
@@ -372,10 +377,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     /// The menu content at its natural size. Used both as the scroll-view
     /// content for display and, unwrapped, for measuring the panel height.
+    @MainActor
+    private func ensureMenuKeyboard() -> MenuBarKeyboardController {
+        if let menuKeyboard {
+            return menuKeyboard
+        }
+        let controller = MenuBarKeyboardController()
+        menuKeyboard = controller
+        return controller
+    }
+
     private func menuContentView() -> some View {
-        MenuBarView(availableScreenHeight: currentMenuScreenHeight)
-            .environmentObject(AppState.shared)
-            .frame(width: Self.menuPanelWidth, alignment: .topLeading)
+        let keyboard = MainActor.assumeIsolated { ensureMenuKeyboard() }
+        return MenuBarView(
+            availableScreenHeight: currentMenuScreenHeight,
+            keyboard: keyboard
+        )
+        .environmentObject(AppState.shared)
+        .frame(width: Self.menuPanelWidth, alignment: .topLeading)
     }
 
     private func makeMenuRootView() -> AnyView {
@@ -434,6 +453,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         positionMenuPanel(panel, below: button)
         panel.alphaValue = 1
         panel.makeKeyAndOrderFront(nil)
+        ensureMenuKeyboard().markPanelOpened()
+        installOutsideClickMonitor()
+    }
+
+    @MainActor
+    private func configureGlobalHotKey() {
+        GlobalHotKeyService.shared.onTrigger = { [weak self] in
+            self?.toggleMenuFromHotKey()
+        }
+        GlobalHotKeyService.shared.apply(settings: AppState.shared.settings)
+    }
+
+    @MainActor
+    func toggleMenuFromHotKey() {
+        guard let panel = menuPanel, let button = statusItem?.button else { return }
+        if panel.isVisible {
+            hideMenuPanel()
+            return
+        }
+        Task { @MainActor in TrustedNetworks.shared.refreshForMenu() }
+        positionMenuPanel(panel, below: button)
+        panel.alphaValue = 1
+        panel.makeKeyAndOrderFront(nil)
+        ensureMenuKeyboard().markPanelOpened()
         installOutsideClickMonitor()
     }
 
@@ -446,12 +489,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         menu.addItem(keepAwakeItem)
         menu.addItem(NSMenuItem(title: "Rescan Nearby Devices", action: #selector(rescanNearbyDevices(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Add Device by IP…", action: #selector(showAddDeviceWindow(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Receive iPhone or iPad Screen…", action: #selector(showMobileReceiver(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettingsWindow(_:)), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit TidalDrift", action: #selector(requestQuit(_:)), keyEquivalent: "q"))
         menu.items.forEach { $0.target = self }
         if let button = statusItem?.button {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
+        }
+    }
+
+    @MainActor
+    @objc func showMobileReceiver(_ sender: Any?) {
+        runAfterMenuDismissed {
+            Task { @MainActor in
+                MobileReceiver.shared.show()
+            }
         }
     }
 
@@ -490,11 +543,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
+    @MainActor
     @objc private func openMenuFromContextMenu(_ sender: Any?) {
         guard let panel = menuPanel, let button = statusItem?.button else { return }
         Task { @MainActor in TrustedNetworks.shared.refreshForMenu() }
         positionMenuPanel(panel, below: button)
+        panel.alphaValue = 1
         panel.makeKeyAndOrderFront(nil)
+        ensureMenuKeyboard().markPanelOpened()
         installOutsideClickMonitor()
     }
 
@@ -594,6 +650,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     @objc func hideMenuPanel() {
         menuPanel?.orderOut(nil)
+        MainActor.assumeIsolated {
+            menuKeyboard?.markPanelClosed()
+        }
         removeOutsideClickMonitor()
     }
 
@@ -674,12 +733,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         localMenuPanelMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown]
         ) { [weak self] event in
-            // Escape closes the panel.
-            if event.keyCode == 53 {
-                self?.scheduleHideMenuPanel()
-                return nil
+            guard let self, let panel = self.menuPanel, panel.isVisible else {
+                return event
             }
-            return event
+            if let window = event.window, window !== panel {
+                return event
+            }
+            let action = MainActor.assumeIsolated {
+                self.ensureMenuKeyboard().handleKeyDown(
+                    keyCode: event.keyCode,
+                    modifierFlags: event.modifierFlags
+                )
+            }
+            switch action {
+            case .closePanel:
+                self.scheduleHideMenuPanel()
+                return nil
+            case .handled:
+                return nil
+            case .passthrough:
+                return event
+            }
         }
 
         globalMenuPanelMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -803,6 +877,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         wakeProgressWindow = nil
     }
 
+    static func startPeerServicesIfEnabled(
+        settings: AppSettings,
+        startAdvertising: () -> Void,
+        startDiscovery: () -> Void
+    ) {
+        guard settings.peerDiscoveryEnabled else { return }
+        startAdvertising()
+        startDiscovery()
+    }
+
     private func startNetworkServices() {
         // Keep service ownership on the main actor/runloop. Moving the whole
         // bring-up to a background queue broke assumptions in the discovery
@@ -812,8 +896,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             NetworkDiscoveryService.shared.startPeriodicScanning(
                 interval: AppState.shared.settings.scanInterval
             )
-            TidalDriftPeerService.shared.startAdvertising()
-            TidalDriftPeerService.shared.startDiscovery()
+            Self.startPeerServicesIfEnabled(
+                settings: AppState.shared.settings,
+                startAdvertising: { TidalDriftPeerService.shared.startAdvertising() },
+                startDiscovery: { TidalDriftPeerService.shared.startDiscovery() }
+            )
             SpeedTestService.shared.startResponder()
             _ = TidalDropService.shared
 
@@ -879,7 +966,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     // MARK: - UNUserNotificationCenterDelegate
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list, .sound])
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler(
+            NotificationGate.foregroundPresentationOptions(settings: AppState.shared.settings)
+        )
     }
 }

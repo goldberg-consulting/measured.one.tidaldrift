@@ -113,10 +113,24 @@ class AppState: ObservableObject {
         }
     }
     
+    @discardableResult
+    static func appendConnectionRecord(
+        _ record: ConnectionRecord,
+        to history: inout [ConnectionRecord],
+        settings: AppSettings,
+        maxEntries: Int = 100
+    ) -> Bool {
+        guard settings.enableConnectionLogging else { return false }
+        history.insert(record, at: 0)
+        if history.count > maxEntries {
+            history = Array(history.prefix(maxEntries))
+        }
+        return true
+    }
+
     func addConnectionRecord(_ record: ConnectionRecord) {
-        connectionHistory.insert(record, at: 0)
-        if connectionHistory.count > 100 {
-            connectionHistory = Array(connectionHistory.prefix(100))
+        guard Self.appendConnectionRecord(record, to: &connectionHistory, settings: settings) else {
+            return
         }
         saveConnectionHistory()
     }

@@ -17,10 +17,30 @@ struct MenuBarView: View {
     @AppStorage("menuPinnedDevices") private var pinnedDevices = Data()
     @AppStorage("menuBarDevicesExpanded") private var isDevicesExpanded = false
     @State private var deviceSearch = ""
+    @FocusState private var isSearchFocused: Bool
     var availableScreenHeight: CGFloat = 900
+    @ObservedObject var keyboard = MenuBarKeyboardController()
 
     private var otherDevices: [DiscoveredDevice] {
         appState.discoveredDevices.filter { !$0.isCurrentDevice }
+    }
+
+    private var currentDeviceIndex: DeviceMenuIndex {
+        DeviceMenuIndex(data: pinnedDevices)
+    }
+
+    private var currentDevicePresentation: MenuBarDeviceListPresentation<DiscoveredDevice> {
+        MenuBarDeviceListPolicy.default.presentation(
+            allDevices: otherDevices,
+            menuIndex: currentDeviceIndex,
+            searchQuery: deviceSearch,
+            isExpanded: isDevicesExpanded,
+            screenVisibleHeight: availableScreenHeight
+        )
+    }
+
+    private var visibleDeviceIDs: [UUID] {
+        currentDevicePresentation.visibleDevices.map(\.id)
     }
     
     private var localDisplayName: String {
@@ -54,6 +74,40 @@ struct MenuBarView: View {
         // match; forcing maxHeight here reintroduces a blank tail.
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
+        .onAppear {
+            syncKeyboardBindings()
+            focusSearchOnOpen()
+        }
+        .onChange(of: keyboard.openToken) { _ in
+            syncKeyboardBindings()
+            focusSearchOnOpen()
+        }
+        .onChange(of: visibleDeviceIDs) { ids in
+            keyboard.updateVisibleDeviceIDs(ids)
+        }
+        .onChange(of: isEditingName) { editing in
+            keyboard.isEditingLocalName = editing
+        }
+    }
+
+    private func syncKeyboardBindings() {
+        keyboard.updateVisibleDeviceIDs(visibleDeviceIDs)
+        keyboard.onCancelLocalNameEdit = {
+            isEditingName = false
+        }
+        keyboard.onConnectSelected = { deviceID in
+            guard let device = currentDevicePresentation.visibleDevices.first(where: { $0.id == deviceID }) else {
+                return
+            }
+            MenuBarDeviceConnector.connectPrimary(to: device)
+        }
+    }
+
+    private func focusSearchOnOpen() {
+        guard !isEditingName else { return }
+        DispatchQueue.main.async {
+            isSearchFocused = true
+        }
     }
     
     // MARK: - Header
@@ -157,7 +211,9 @@ struct MenuBarView: View {
         let isDefault = trimmed.isEmpty || trimmed == appState.computerName
         appState.settings.tidalDriftDisplayName = isDefault ? "" : trimmed
         isEditingName = false
-        TidalDriftPeerService.shared.restartAdvertising()
+        if appState.settings.peerDiscoveryEnabled {
+            TidalDriftPeerService.shared.restartAdvertising()
+        }
         LocalCastService.shared.refreshAdvertisementIfHosting()
     }
     
@@ -380,15 +436,9 @@ struct MenuBarView: View {
     // MARK: - Devices
     
     private var devicesSection: some View {
-        let index = DeviceMenuIndex(data: pinnedDevices)
+        let index = currentDeviceIndex
         let nearby = otherDevices
-        let presentation = MenuBarDeviceListPolicy.default.presentation(
-            allDevices: nearby,
-            menuIndex: index,
-            searchQuery: deviceSearch,
-            isExpanded: isDevicesExpanded,
-            screenVisibleHeight: availableScreenHeight
-        )
+        let presentation = currentDevicePresentation
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text("Nearby Devices")
@@ -463,6 +513,7 @@ struct MenuBarView: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("Name, IP address or service", text: $deviceSearch)
                         .textFieldStyle(.plain)
+                        .focused($isSearchFocused)
                         .accessibilityLabel("Search nearby devices")
                     if !deviceSearch.isEmpty {
                         Button { deviceSearch = "" } label: {
@@ -510,15 +561,24 @@ struct MenuBarView: View {
                 }
             } else {
                 if let viewportHeight = presentation.scrollViewportHeight {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(spacing: 2) {
-                            ForEach(presentation.visibleDevices) { device in
-                                deviceRow(for: device, index: index)
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(spacing: 2) {
+                                ForEach(presentation.visibleDevices) { device in
+                                    deviceRow(for: device, index: index)
+                                        .id(device.id)
+                                }
+                            }
+                            .padding(.trailing, 2)
+                        }
+                        .frame(height: viewportHeight)
+                        .onChange(of: keyboard.selectedDeviceID) { selectedID in
+                            guard let selectedID else { return }
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                proxy.scrollTo(selectedID)
                             }
                         }
-                        .padding(.trailing, 2)
                     }
-                    .frame(height: viewportHeight)
                 } else {
                     VStack(spacing: 2) {
                         ForEach(presentation.visibleDevices) { device in
@@ -541,7 +601,11 @@ struct MenuBarView: View {
     }
 
     private func deviceRow(for device: DiscoveredDevice, index: DeviceMenuIndex) -> some View {
-        MenuBarDeviceRow(device: device, isPinned: index.isPinned(device)) {
+        MenuBarDeviceRow(
+            device: device,
+            isPinned: index.isPinned(device),
+            isKeyboardSelected: keyboard.selectedDeviceID == device.id
+        ) {
             var updated = DeviceMenuIndex(data: pinnedDevices)
             updated.toggle(device)
             pinnedDevices = updated.data
@@ -558,6 +622,12 @@ struct MenuBarView: View {
     
     private var actionsSection: some View {
         VStack(spacing: 2) {
+            MenuBarActionButton(
+                icon: "iphone.gen3.radiowaves.left.and.right",
+                label: "Receive iPhone or iPad Screen…"
+            ) {
+                (NSApp.delegate as? AppDelegate)?.showMobileReceiver(nil)
+            }
             MenuBarActionButton(icon: "shippingbox", label: "Tidal Transfer…") {
                 (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
                     TidalTransferWindow.shared.show()
@@ -690,6 +760,7 @@ struct MenuBarActionButton: View {
 struct MenuBarDeviceRow: View {
     let device: DiscoveredDevice
     let isPinned: Bool
+    var isKeyboardSelected: Bool = false
     let togglePin: () -> Void
     @ObservedObject private var localCast = LocalCastService.shared
     @ObservedObject private var trust = TrustedNetworks.shared
@@ -822,8 +893,20 @@ struct MenuBarDeviceRow: View {
             .padding(.horizontal, 6)
             .background(
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(Color.accentColor.opacity(isHovering ? 0.10 : 0))
+                    .fill(
+                        Color.accentColor.opacity(
+                            isKeyboardSelected ? 0.18 : (isHovering ? 0.10 : 0)
+                        )
+                    )
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(
+                        isKeyboardSelected ? Color.accentColor.opacity(0.55) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .accessibilityAddTraits(isKeyboardSelected ? [.isSelected] : [])
             .contentShape(Rectangle())
             .contextMenu {
                 if device.supportsLocalCastHost {
@@ -866,73 +949,98 @@ struct MenuBarDeviceRow: View {
     }
 
     private func connectPrimary() {
-        if showLocalCast {
-            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
-                startMetalStreaming()
-            }
-        } else {
-            connectScreenShare()
-        }
+        MenuBarDeviceConnector.connectPrimary(to: device)
     }
 
     private func connectScreenShare() {
+        MenuBarDeviceConnector.connectScreenShare(to: device)
+    }
+
+    private func connectFileShare() {
+        MenuBarDeviceConnector.connectFileShare(to: device)
+    }
+
+    private func connectSSH() {
+        MenuBarDeviceConnector.connectSSH(to: device)
+    }
+
+    private func startMetalStreaming() {
+        MenuBarDeviceConnector.startLocalCast(to: device)
+    }
+}
+
+enum MenuBarDeviceConnector {
+    static func connectPrimary(to device: DiscoveredDevice) {
+        if device.supportsLocalCastHost && device.services.contains(.localCast) {
+            (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
+                startLocalCast(to: device)
+            }
+        } else {
+            connectScreenShare(to: device)
+        }
+    }
+
+    static func connectScreenShare(to device: DiscoveredDevice) {
         let username = DeviceUsernameStore.rememberedUsername(for: device)
         (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
             Task {
                 do {
                     try await ScreenShareConnectionService.shared.connect(to: device, username: username)
+                    await recordConnection(for: device, type: .screenShare, successful: true)
                 } catch is CancellationError {
                     return
                 } catch {
-                    presentConnectionError(error, action: "Screen Share")
+                    await recordConnection(for: device, type: .screenShare, successful: false)
+                    await presentConnectionError(error, action: "Screen Share", device: device)
                 }
             }
         }
     }
 
-    private func connectFileShare() {
+    static func connectFileShare(to device: DiscoveredDevice) {
         let username = DeviceUsernameStore.rememberedUsername(for: device)
         (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
             Task {
                 do {
                     await WakeOnLANService.shared.prepareForConnection(to: device, service: .fileSharing)
                     try await ScreenShareConnectionService.shared.connectToFileShare(device: device, username: username)
+                    await recordConnection(for: device, type: .fileShare, successful: true)
                 } catch is CancellationError {
                     return
                 } catch {
-                    presentConnectionError(error, action: "File Share")
+                    await recordConnection(for: device, type: .fileShare, successful: false)
+                    await presentConnectionError(error, action: "File Share", device: device)
                 }
             }
         }
     }
 
-    private func connectSSH() {
+    static func connectSSH(to device: DiscoveredDevice) {
         let username = DeviceUsernameStore.rememberedUsername(for: device)
         (NSApp.delegate as? AppDelegate)?.runAfterMenuDismissed {
             Task {
                 await WakeOnLANService.shared.prepareForConnection(to: device, service: .ssh)
                 ScreenShareConnectionService.shared.connectToSSH(device: device, username: username)
+                await recordConnection(for: device, type: .fileShare, successful: true)
             }
         }
     }
 
-    @MainActor
-    private func presentConnectionError(_ error: Error, action: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Couldn’t start \(action) with \(device.displayName)"
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .warning
-        alert.window.level = .modalPanel
-        alert.runModal()
-    }
-
-    private func startMetalStreaming() {
+    static func startLocalCast(to device: DiscoveredDevice) {
         Task {
             do {
                 await WakeOnLANService.shared.prepareForConnection(to: device, service: .localCast)
                 let controller = try await LocalCastService.shared.connect(to: device)
                 await MainActor.run {
+                    AppState.shared.addConnectionRecord(
+                        ConnectionRecord(
+                            deviceId: device.id,
+                            deviceName: device.displayName,
+                            deviceIP: device.ipAddress,
+                            connectionType: .screenShare,
+                            wasSuccessful: true
+                        )
+                    )
                     controller.showWindow(nil)
                     controller.window?.orderFrontRegardless()
                 }
@@ -940,6 +1048,15 @@ struct MenuBarDeviceRow: View {
                 return
             } catch {
                 await MainActor.run {
+                    AppState.shared.addConnectionRecord(
+                        ConnectionRecord(
+                            deviceId: device.id,
+                            deviceName: device.displayName,
+                            deviceIP: device.ipAddress,
+                            connectionType: .screenShare,
+                            wasSuccessful: false
+                        )
+                    )
                     NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert()
                     alert.messageText = "Couldn’t connect to \(device.displayName)"
@@ -949,6 +1066,38 @@ struct MenuBarDeviceRow: View {
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func recordConnection(
+        for device: DiscoveredDevice,
+        type: ConnectionRecord.ConnectionType,
+        successful: Bool
+    ) {
+        AppState.shared.addConnectionRecord(
+            ConnectionRecord(
+                deviceId: device.id,
+                deviceName: device.displayName,
+                deviceIP: device.ipAddress,
+                connectionType: type,
+                wasSuccessful: successful
+            )
+        )
+    }
+
+    @MainActor
+    private static func presentConnectionError(
+        _ error: Error,
+        action: String,
+        device: DiscoveredDevice
+    ) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t start \(action) with \(device.displayName)"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.window.level = .modalPanel
+        alert.runModal()
     }
 }
 
