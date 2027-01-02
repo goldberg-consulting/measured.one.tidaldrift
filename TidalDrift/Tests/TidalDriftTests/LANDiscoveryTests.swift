@@ -7,6 +7,54 @@ final class LANDiscoveryTests: XCTestCase {
     let ethernet = NetworkUtils.Adapter(name: "en3", endpoint: .init(address: "10.1.0.2", kind: .ethernet), mask: "255.255.255.0")
     let vpn = NetworkUtils.Adapter(name: "utun4", endpoint: .init(address: "10.10.0.1", kind: .other), mask: "255.255.0.0")
 
+    func testPeerAndSSHBrowserPreferencesAreIndependent() throws {
+        let peer = try XCTUnwrap(NetworkDiscoveryService.tcpServices["_tidaldrift._tcp"])
+        let ssh = try XCTUnwrap(NetworkDiscoveryService.tcpServices["_ssh._tcp"])
+        XCTAssertEqual(peer, .tidalDrift)
+        XCTAssertEqual(ssh, .ssh)
+        for peers in [false, true] {
+            for remoteLogin in [false, true] {
+                let settings = AppSettings(peerDiscoveryEnabled: peers, sshDiscoveryEnabled: remoteLogin)
+                XCTAssertEqual(NetworkDiscoveryService.discoveryEnabled(for: peer, settings: settings), peers)
+                XCTAssertEqual(NetworkDiscoveryService.discoveryEnabled(for: ssh, settings: settings), remoteLogin)
+                XCTAssertTrue(NetworkDiscoveryService.discoveryEnabled(for: .tidalDrop, settings: settings))
+                XCTAssertTrue(NetworkDiscoveryService.discoveryEnabled(for: .localCast, settings: settings))
+            }
+        }
+    }
+
+    @MainActor
+    func testDisablingPeerDiscoveryClearsCachedBadgesWithoutChangingIdentityOrManualDevices() throws {
+        let suite = "LANDiscoveryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let peer = DiscoveredDevice(name: "Studio", hostname: "studio.local", ipAddress: "192.0.2.10",
+                                    services: [.tidalDrift, .localCast, .ssh], isTidalDriftPeer: true, peerId: "studio")
+        let beacon = DiscoveredDevice(name: "Mini", hostname: "mini.local", ipAddress: "192.0.2.11", services: [.tidalDrift])
+        defaults.set(try JSONEncoder().encode([peer, beacon]), forKey: "com.tidaldrift.savedDevices")
+        let discovery = NetworkDiscoveryService(defaults: defaults)
+        discovery.addManualDevice(name: "Saved", ipAddress: "192.0.2.12", services: [.ssh])
+        discovery.applySettings(AppSettings(peerDiscoveryEnabled: false))
+        let remaining = try XCTUnwrap(discovery.discoveredDevices.first { $0.id == peer.id })
+        XCTAssertEqual(remaining.services, [.localCast, .ssh])
+        XCTAssertEqual(remaining.identityKey, peer.identityKey)
+        XCTAssertFalse(remaining.isTidalDriftPeer)
+        XCTAssertFalse(discovery.discoveredDevices.contains(beacon))
+        discovery.applySettings(AppSettings(peerDiscoveryEnabled: true, sshDiscoveryEnabled: false))
+        let restored = NetworkDiscoveryService(defaults: defaults).discoveredDevices
+        XCTAssertEqual(restored.first { $0.id == peer.id }?.services, [.localCast])
+        XCTAssertEqual(restored.first(where: \.isManualDevice)?.services, [.ssh])
+    }
+
+    func testReenablingPeerBrowserDoesNotDropFirstResultOrResetOtherCooldowns() {
+        var lookups = NetworkDiscoveryService.Lookups()
+        XCTAssertTrue(lookups.allow("_tidaldrift._tcp|Studio"))
+        XCTAssertTrue(lookups.allow("_ssh._tcp|Studio"))
+        lookups.forgetService("_tidaldrift._tcp")
+        XCTAssertTrue(lookups.allow("_tidaldrift._tcp|Studio"))
+        XCTAssertFalse(lookups.allow("_ssh._tcp|Studio"))
+    }
+
     func testOnlyLANChangesTriggerReset() {
         var changes = NetworkDiscoveryService.LANChanges()
         XCTAssertFalse(changes.update([wifi]))

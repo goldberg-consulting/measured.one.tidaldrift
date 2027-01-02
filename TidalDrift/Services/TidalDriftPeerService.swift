@@ -396,6 +396,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
     
     /// The watchdog may already have rebound the beacon. Reuse its snapshot.
     func refreshForLANChange() {
+        guard AppState.shared.settings.peerDiscoveryEnabled else { return }
         refreshAdvertisements()
         stopDiscovery()
         startDiscovery()

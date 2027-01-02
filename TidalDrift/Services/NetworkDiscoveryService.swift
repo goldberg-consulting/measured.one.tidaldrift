@@ -43,15 +43,14 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
     private let savedDevicesKey = "com.tidaldrift.savedDevices"
     private let lastScanDateKey = "com.tidaldrift.lastScanDate"
 
-    // Extended service types for better discovery
-    private let serviceTypes: [String] = [
-        "_rfb._tcp",           // VNC/Screen Sharing
-        "_smb._tcp",           // Windows/Samba File Sharing
-        "_afpovertcp._tcp",    // AFP (Apple Filing Protocol)
-        "_ssh._tcp",           // SSH
-        "_tidaldrift._tcp",    // TidalDrift Discovery
-        "_tidaldrop._tcp",     // TidalDrop Transfer
-        "_tidaldrift-cast._udp" // LocalCast Transfer
+    // LocalCast uses a separate dns-sd helper, independent of peer discovery.
+    static let tcpServices: [String: DiscoveredDevice.ServiceType] = [
+        "_rfb._tcp": .screenSharing,
+        "_smb._tcp": .fileSharing,
+        "_afpovertcp._tcp": .afp,
+        "_ssh._tcp": .ssh,
+        "_tidaldrift._tcp": .tidalDrift,
+        "_tidaldrop._tcp": .tidalDrop
     ]
 
     init(defaults: UserDefaults) {
@@ -252,16 +251,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         setupNetworkMonitor()
         startManualStatusChecks()
 
-        for serviceType in serviceTypes {
-            // Skip UDP services in NWBrowser - use dns-sd instead.
-            if serviceType.contains("_udp") {
-                logger.info("🌊 Skipping \(serviceType) for NWBrowser - will use dns-sd")
-                continue
-            }
-            if serviceType == "_ssh._tcp", !AppState.shared.settings.sshDiscoveryEnabled { continue }
-
-            startBrowser(for: serviceType)
-        }
+        reconcileBrowsers(with: AppState.shared.settings)
 
         // The helper forks `dns-sd`; keep the Process.run off main, but keep
         // the service lifecycle itself main-owned. TidalDrift peers
@@ -624,17 +614,47 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         if scanTimer != nil, scanTimer?.timeInterval != settings.scanInterval {
             setMaintenanceInterval(settings.scanInterval)
         }
-        guard isBrowsingActive else { return }
-        if settings.sshDiscoveryEnabled {
-            startBrowser(for: "_ssh._tcp")
-        } else {
-            browsers.removeValue(forKey: "_ssh._tcp")?.cancel()
-            deviceCacheLock.lock()
-            for key in deviceCache.keys {
-                deviceCache[key]?.services.remove(.ssh)
+        reconcileBrowsers(with: settings)
+    }
+
+    static func discoveryEnabled(for service: DiscoveredDevice.ServiceType, settings: AppSettings) -> Bool {
+        switch service {
+        case .tidalDrift: return settings.peerDiscoveryEnabled
+        case .ssh: return settings.sshDiscoveryEnabled
+        default: return true
+        }
+    }
+
+    /// Use the same policy on launch, after path changes and for live toggles.
+    /// startBrowser is idempotent; unrelated browsers and scans keep running.
+    private func reconcileBrowsers(with settings: AppSettings) {
+        var disabled: Set<DiscoveredDevice.ServiceType> = []
+        for (type, service) in Self.tcpServices {
+            if Self.discoveryEnabled(for: service, settings: settings) {
+                if isBrowsingActive { startBrowser(for: type) }
+            } else {
+                browsers.removeValue(forKey: type)?.cancel()
+                lookups.forgetService(type)
+                disabled.insert(service)
             }
-            deviceCacheLock.unlock()
-            updatePublishedDevices()
+        }
+        guard !disabled.isEmpty else { return }
+        // Clear live capabilities, not peer IDs (credential keys) or saved IPs.
+        let changed = deviceCacheLock.withLock {
+            var changed = false
+            for (key, var device) in deviceCache {
+                let clearPeer = disabled.contains(.tidalDrift) && device.isTidalDriftPeer
+                guard clearPeer || !device.services.isDisjoint(with: disabled) else { continue }
+                if clearPeer { device.isTidalDriftPeer = false }
+                device.services.subtract(disabled)
+                deviceCache[key] = device.services.isEmpty && !device.isTidalDriftPeer ? nil : device
+                changed = true
+            }
+            return changed
+        }
+        if changed {
+            publishWithManualDevices()
+            saveDevices()
         }
     }
 
@@ -670,7 +690,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         for change in changes {
             switch change {
             case .removed(let result):
-                if case .service(let name, _, _, _) = result.endpoint, let service = mapServiceType(serviceType) {
+                if case .service(let name, _, _, _) = result.endpoint, let service = Self.tcpServices[serviceType] {
                     lookups.forget("\(serviceType)|\(name)")
                     removeService(service, name: name)
                 }
@@ -783,12 +803,13 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         // interfaces. Without a cooldown, every call queues another resolve on
         // the serial discovery queue and that queue stays pegged forever.
         let key = "\(serviceType)|\(name)"
-        guard lookups.allow(key) else { return }
-        let generation = browseGeneration
-        let resolved: (String, Int) -> Void = { [weak self] address, port in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.browseGeneration == generation else { return }
-                self.addOrUpdateDevice(name: name, ipAddress: address, port: port, service: self.mapServiceType(serviceType))
+        guard let browser = browsers[serviceType], let service = Self.tcpServices[serviceType],
+              Self.discoveryEnabled(for: service, settings: AppState.shared.settings), lookups.allow(key) else { return }
+        let resolved: (String, Int) -> Void = { [weak self, weak browser] address, port in
+            DispatchQueue.main.async { [weak self, weak browser] in
+                // Off -> on replaces only this browser, not the entire browse generation.
+                guard let self, let browser, self.browsers[serviceType] === browser else { return }
+                self.addOrUpdateDevice(name: name, ipAddress: address, port: port, service: service)
             }
         }
         // Method 1: Use NWConnection to resolve
@@ -1000,54 +1021,22 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         }
     }
 
-    private func mapServiceType(_ type: String) -> DiscoveredDevice.ServiceType? {
-        let service: DiscoveredDevice.ServiceType?
-        switch type {
-        case "_rfb._tcp", "_rfb._tcp.":
-            service = .screenSharing
-        case "_smb._tcp", "_smb._tcp.":
-            service = .fileSharing
-        case "_afpovertcp._tcp", "_afpovertcp._tcp.":
-            service = .afp
-        case "_ssh._tcp", "_ssh._tcp.":
-            service = .ssh
-        case "_tidaldrift._tcp", "_tidaldrift._tcp.":
-            service = .tidalDrift
-        case "_tidaldrop._tcp", "_tidaldrop._tcp.":
-            service = .tidalDrop
-        case "_tidaldrift-cast._udp", "_tidaldrift-cast._udp.":
-            print("🌊 Discovery: Found LocalCast service!")
-            service = .localCast
-        default:
-            service = nil
-        }
-        return service
-    }
-
     /// Keep the VNC destination independent of discovery order for other services.
     static func screenSharingPort(existing: Int?, incoming: Int, service: DiscoveredDevice.ServiceType?) -> Int {
         service == .screenSharing ? incoming : (existing ?? 5900)
     }
 
-    private func addOrUpdateDevice(name: String, ipAddress: String, port: Int, service: DiscoveredDevice.ServiceType?) {
-        if service == .ssh, !AppState.shared.settings.sshDiscoveryEnabled { return }
-        var services: Set<DiscoveredDevice.ServiceType> = []
-        if let service {
-            services.insert(service)
-        }
+    private func addOrUpdateDevice(name: String, ipAddress: String, port: Int, service: DiscoveredDevice.ServiceType) {
+        guard Self.discoveryEnabled(for: service, settings: AppState.shared.settings) else { return }
         let incomingDevice = DiscoveredDevice(
             name: name,
             hostname: "\(name).local",
             ipAddress: ipAddress,
-            services: services,
+            services: [service],
             lastSeen: Date(),
             port: Self.screenSharingPort(existing: nil, incoming: port, service: service)
         )
         let newCacheKey = cacheKey(for: incomingDevice)
-
-        if service == .localCast {
-            print("🌊 Discovery: Adding LocalCast service for \(name) at \(ipAddress)")
-        }
 
         deviceCacheLock.lock()
         let existingKey = DiscoveryIdentityMatcher.matchingKey(in: deviceCache, for: incomingDevice)
@@ -1057,12 +1046,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
             existingDevice.rememberAddress(ipAddress)
             existingDevice.ipAddress = ipAddress
             existingDevice.port = Self.screenSharingPort(existing: existingDevice.port, incoming: port, service: service)
-            if let service = service {
-                let wasAdded = existingDevice.services.insert(service).inserted
-                if service == .localCast && wasAdded {
-                    print("🌊 Discovery: ✅ LocalCast added to existing device \(existingDevice.name)")
-                }
-            }
+            existingDevice.services.insert(service)
             // Prefer more descriptive names over generic ones
             if existingDevice.name.hasPrefix("Mac at ") && !name.hasPrefix("Mac at ") {
                 existingDevice.name = name
@@ -1139,14 +1123,12 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
             self.publishDebounceWorkItem = nil
             self.publishLock.unlock()
 
-            self.deviceCacheLock.lock()
-            self.coalesceDuplicateComputers()
-            let devices = Array(self.deviceCache.values)
-            self.deviceCacheLock.unlock()
+            self.deviceCacheLock.withLock { self.coalesceDuplicateComputers() }
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.discoveredDevices = self.manualDevices.presenting(devices)
+                // A preference may have removed a service since the coalesce.
+                self.publishWithManualDevices()
                 // Persisting is a full JSON encode + UserDefaults write; doing
                 // it on every 0.2s publish tick during an active scan burned
                 // CPU for a cache that only needs to be roughly current.
@@ -1312,6 +1294,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
         print("🌊 TidalDrift PEER: Attempting to mark '\(hostname)' at \(peerInfo.ipAddress) as peer")
 
         DispatchQueue.main.async {
+            guard AppState.shared.settings.peerDiscoveryEnabled else { return }
             let addresses = peerInfo.networkAddresses ?? []
             let inputIP = NetworkUtils.preferredAddress([peerInfo.ipAddress] + addresses.map(\.address)) ?? peerInfo.ipAddress
             let incoming = DiscoveredDevice(

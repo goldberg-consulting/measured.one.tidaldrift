@@ -17,6 +17,11 @@ extension NetworkDiscoveryService {
             lastLookup[key] = nil
         }
 
+        mutating func forgetService(_ type: String) {
+            let prefix = "\(type)|"
+            lastLookup = lastLookup.filter { !$0.key.hasPrefix(prefix) }
+        }
+
         enum Action: Equatable {
             case resolve(UUID)
             case withdraw
