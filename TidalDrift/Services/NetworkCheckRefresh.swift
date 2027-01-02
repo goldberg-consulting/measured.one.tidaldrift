@@ -62,3 +62,33 @@ final class NetworkCheckInspector<Input: Equatable & Sendable, Output: Sendable>
         return task
     }
 }
+
+/// Refreshes once on the next main-queue turn after any change to the
+/// observed objects. `objectWillChange` fires before the new value is stored
+/// and also covers published state this code does not name.
+@MainActor
+final class NetworkCheckChangeObserver {
+    private let refresh: @MainActor () -> Void
+    private var queued = false
+    private var subscriptions = Set<AnyCancellable>()
+
+    init(_ changes: [AnyPublisher<Void, Never>], refresh: @escaping @MainActor () -> Void) {
+        self.refresh = refresh
+        Publishers.MergeMany(changes)
+            .sink { [weak self] in self?.schedule() }
+            .store(in: &subscriptions)
+        schedule()
+    }
+
+    private func schedule() {
+        guard !queued else { return }
+        queued = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.queued = false
+                self.refresh()
+            }
+        }
+    }
+}

@@ -34,6 +34,37 @@ final class NetworkCheckRefreshTests: XCTestCase {
         return panel
     }
 
+    private final class FakeService: ObservableObject {
+        @Published private var pending = false
+        var isRecovering: Bool { pending }
+        func setPending(_ value: Bool) { pending = value }
+    }
+
+    private func nextTurn() async {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
+    func testPrivatePublishedChangesRefreshAfterTheyApply() async {
+        let service = FakeService()
+        var seen: [Bool] = []
+        let observer = NetworkCheckChangeObserver([service.objectWillChange.eraseToAnyPublisher()]) {
+            seen.append(service.isRecovering)
+        }
+        await nextTurn()
+        XCTAssertEqual(seen, [false])
+
+        service.setPending(true)
+        service.setPending(true)
+        XCTAssertEqual(seen, [false])
+        await nextTurn()
+        XCTAssertEqual(seen, [false, true])
+
+        service.setPending(false)
+        await nextTurn()
+        XCTAssertEqual(seen, [false, true, false])
+        withExtendedLifetime(observer) {}
+    }
+
     func testEachMenuOpenRefreshesOnce() {
         _ = NSApplication.shared
         let center = NotificationCenter()

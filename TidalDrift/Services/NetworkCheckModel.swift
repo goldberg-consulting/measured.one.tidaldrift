@@ -26,21 +26,16 @@ final class NetworkCheckModel: ObservableObject {
         }
     )
     private var probeTask: Task<Void, Never>?
-    private var syncQueued = false
+    private var changeObserver: NetworkCheckChangeObserver?
     private var cancellables = Set<AnyCancellable>()
 
     private init() {
-        // `isRecoveringHosting` is not published, so read state on the next
-        // main-queue turn, after the change that triggered the notification.
-        Publishers.MergeMany([
-            service.$isHosting.map { _ in () }.eraseToAnyPublisher(),
-            service.$isStartingHosting.map { _ in () }.eraseToAnyPublisher(),
-            service.$isAdvertisementRegistered.map { _ in () }.eraseToAnyPublisher(),
-            service.$hostingError.map { _ in () }.eraseToAnyPublisher(),
+        // `isRecoveringHosting` has no publisher of its own. Watching every
+        // change is cheap because `sync()` publishes only real differences.
+        changeObserver = NetworkCheckChangeObserver([
+            service.objectWillChange.eraseToAnyPublisher(),
             trust.$active.map { _ in () }.eraseToAnyPublisher()
-        ])
-        .sink { [weak self] in self?.queueSync() }
-        .store(in: &cancellables)
+        ]) { [weak self] in self?.sync() }
 
         trust.$inventory.removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -49,17 +44,6 @@ final class NetworkCheckModel: ObservableObject {
                 self?.inspect(rerun: true)
             }
             .store(in: &cancellables)
-    }
-
-    private func queueSync() {
-        guard !syncQueued else { return }
-        syncQueued = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                self?.syncQueued = false
-                self?.sync()
-            }
-        }
     }
 
     func sync() {
