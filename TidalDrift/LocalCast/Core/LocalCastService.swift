@@ -340,22 +340,17 @@ class LocalCastService: ObservableObject {
             defer {
                 if self.autoHostGeneration == generation { self.autoHostTask = nil }
             }
-            do {
-                try await AutoHostRecovery.run(
-                    hasPassword: { try LocalCastPasswordStore.host.load()?.isEmpty == false },
-                    refreshTrust: {
-                        await TrustedNetworks.shared.refresh()
-                        return TrustedNetworks.shared.active != nil
-                    },
-                    wait: { try await Task.sleep(for: .seconds(5)) },
-                    start: { try await self.startHosting(target: .fullDisplay, fromRecovery: true, trustAlreadyRefreshed: true) }
-                )
-            } catch is CancellationError {
-                // Manual stop/start superseded the launch request.
-            } catch {
-                guard !Task.isCancelled, self.autoHostGeneration == generation else { return }
-                self.hostingError = error.localizedDescription
-            }
+            let failure = await AutoHostRecovery.run(
+                hasPassword: { try LocalCastPasswordStore.host.load()?.isEmpty == false },
+                refreshTrust: {
+                    await TrustedNetworks.shared.refresh()
+                    return TrustedNetworks.shared.active != nil
+                },
+                wait: { try await Task.sleep(for: .seconds(5)) },
+                start: { try await self.startHosting(target: .fullDisplay, fromRecovery: true, trustAlreadyRefreshed: true) }
+            )
+            guard let failure, !Task.isCancelled, self.autoHostGeneration == generation else { return }
+            self.hostingError = failure
         }
     }
 
