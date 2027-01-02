@@ -7,6 +7,7 @@ struct LoginRequest: Identifiable {
     let initialMode: ConnectionMode
     let initialPort: UInt16
     var replacingPassword = false
+    let routeChoice: MobileLAN.RouteChoice
 }
 
 struct LoginDetails: Equatable {
@@ -153,7 +154,7 @@ struct LoginView: View {
                     }
                     .pickerStyle(.segmented)
                     Text(address).monospacedDigit()
-                    if let route = MobileLAN.route(for: address), route.kind == .vpn {
+                    if let route = request.routeChoice.route(for: address), route.kind == .vpn {
                         Label("Routing via VPN (\(route.source))", systemImage: "network.badge.shield.half.filled")
                             .font(.footnote).foregroundStyle(.teal)
                     }

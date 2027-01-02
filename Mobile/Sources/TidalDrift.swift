@@ -111,23 +111,27 @@ private struct Home: View {
         openLogin(for: mac, mode: manualMode, port: manualMode == .screenSharing ? parsed.port : nil)
     }
 
-    private func openLogin(for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil) {
+    private func openLogin(
+        for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil, routeChoice: MobileLAN.RouteChoice = .automatic
+    ) {
         let target = ConnectionTarget(mac, recents: recentHosts)
         loginRequest = LoginRequest(
-            target: target, initialMode: mode, initialPort: port ?? target.screenSharingPort
+            target: target, initialMode: mode, initialPort: port ?? target.screenSharingPort,
+            routeChoice: routeChoice
         )
     }
 
-    private func connect(_ target: ConnectionTarget, login: LoginDetails, remember: Bool, moveFrom: String? = nil) {
+    private func connect(_ target: ConnectionTarget, login: LoginDetails, remember: Bool, moveFrom: String? = nil, routeChoice: MobileLAN.RouteChoice) {
         let mac = target.mac
         let stream: RemoteSession
         switch login.mode {
         case .metal:
-            stream = Stream(address: mac.address, hostName: mac.name, password: login.password, remember: remember)
+            stream = Stream(address: mac.address, hostName: mac.name, password: login.password, remember: remember, routeChoice: routeChoice)
         case .screenSharing:
             stream = RFBStream(
                 address: mac.address, port: login.port, hostName: mac.name,
-                username: login.username, password: login.password, remember: remember
+                username: login.username, password: login.password, remember: remember,
+                routeChoice: routeChoice
             )
         }
         loginRequest = nil
@@ -142,18 +146,19 @@ private struct Home: View {
         )
     }
 
-    private func start(_ target: ConnectionTarget, mode: ConnectionMode? = nil) {
+    private func start(_ target: ConnectionTarget, mode: ConnectionMode? = nil, routeChoice: MobileLAN.RouteChoice) {
         let mac = target.mac
         let login = target.directLogin(mode: mode) {
             LoginDetails.read(address: mac.address, mode: $0, port: target.screenSharingPort)
         }
         if let login {
-            connect(target, login: login, remember: false)
+            connect(target, login: login, remember: false, routeChoice: routeChoice)
         } else if mode == nil && !mac.isConnectable && !mac.services.isEmpty && target.saved == nil {
             setup = mac
         } else {
             loginRequest = LoginRequest(
-                target: target, initialMode: mode ?? target.preferredMode, initialPort: target.screenSharingPort
+                target: target, initialMode: mode ?? target.preferredMode, initialPort: target.screenSharingPort,
+                routeChoice: routeChoice
             )
         }
     }
@@ -172,14 +177,15 @@ private struct Home: View {
                     stream: stream,
                     onFallbackToScreenSharing: stream.mode == .metal ? {
                         close(stream)
-                        start(connection.target, mode: .screenSharing)
+                        start(connection.target, mode: .screenSharing, routeChoice: stream.routeChoice)
                     } : nil,
                     onChangePassword: {
                         close(stream)
                         loginRequest = LoginRequest(
                             target: connection.target, initialMode: stream.mode,
                             initialPort: stream.mode == .screenSharing ? stream.port : connection.target.screenSharingPort,
-                            replacingPassword: true
+                            replacingPassword: true,
+                            routeChoice: stream.routeChoice
                         )
                     },
                     peerId: connection.target.mac.peerId
@@ -195,14 +201,22 @@ private struct Home: View {
                             Label("LOCALCAST & SCREEN SHARING", systemImage: "water.waves")
                                 .font(.caption.bold()).tracking(1.5).foregroundStyle(.teal)
                             Text("Local computers").font(.largeTitle.bold())
-                            if let vpn = discovery.vpnAddress {
+                            if case .suggestLocalNetworkSetting(let vpn, _) = Discovery.vpnBannerState(
+                                vpnAddress: discovery.vpnAddress,
+                                hasLAN: discovery.hasLAN,
+                                hasLocalMacs: !discovery.hosts.isEmpty || !refreshSnapshot.isEmpty
+                            ) {
                                 vpnBanner(address: vpn)
                             }
                             computerGrid
                             if let issue = discovery.issue {
                                 Label(issue.replacingOccurrences(of: "Metal", with: "LocalCast"), systemImage: "exclamationmark.triangle")
                                     .font(.footnote).foregroundStyle(.orange)
-                            } else if discovery.hosts.isEmpty && discovery.vpnAddress == nil && query.isEmpty {
+                            } else if Discovery.shouldShowSetupCard(
+                                discoveredHostCount: discovery.hosts.count,
+                                hasIssue: discovery.issue != nil,
+                                query: query
+                            ) {
                                 if refreshSnapshot.isEmpty { emptyStateSetupCard }
                             }
                             VStack(alignment: .leading, spacing: 10) {
@@ -288,14 +302,14 @@ private struct Home: View {
                     } message: { mac in
                         Text("Bonjour found " + mac.services.joined(separator: ", ") + ". Enable LocalCast Host in TidalDrift or turn on Screen Sharing in System Settings → General → Sharing.")
                     }
-                    .sheet(isPresented: $sharing) { ShareScreen() }
+                    .sheet(isPresented: $sharing) { ShareScreen(discovery: discovery) }
                     .sheet(isPresented: $showingHelp) { HelpAboutSheet() }
                 }
             }
         }
         .sheet(item: $loginRequest) { req in
             LoginView(request: req) { login, remember, source in
-                connect(req.target, login: login, remember: remember, moveFrom: source)
+                connect(req.target, login: login, remember: remember, moveFrom: source, routeChoice: req.routeChoice)
             }
         }
         // Owned here because a replaced viewer's onDisappear runs after its successor appears.
@@ -366,24 +380,7 @@ private struct Home: View {
     }
 
     private func vpnBanner(address: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "network.badge.shield.half.filled")
-                .font(.title3)
-                .foregroundStyle(.teal)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("VPN active · \(address)")
-                    .font(.subheadline.bold())
-                Text("Bonjour discovery isn’t forwarded over L3 VPNs. Pick a recent Mac or enter its home LAN IP below.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                if let cidr = MobileLAN.suggestedSubnetCIDR(for: address) {
-                    Text("On your Mac, add \(cidr) under Trusted Networks in Settings → Security.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        VPNBanner(address: address)
     }
 
     private var emptyStateSetupCard: some View {
@@ -502,7 +499,7 @@ private struct Home: View {
         let badge = cardStatus(mac, viaVPN: viaVPN)
         let connectable = mac.isConnectable || mac.services.isEmpty || target.saved != nil
         return Button {
-            start(target)
+            start(target, routeChoice: .automatic)
         } label: {
             HStack(spacing: 14) {
                 Image(systemName: mac.ready ? "desktopcomputer" : (mac.screenSharingReady ? "display" : "desktopcomputer"))
@@ -541,6 +538,13 @@ private struct Home: View {
                 }
             }
             Divider()
+            if !mac.services.isEmpty && MobileLAN.hasOverlappingLANRoute(for: mac.address) {
+                Button {
+                    openLogin(for: mac, mode: target.preferredMode, routeChoice: .overWiFi(for: mac.address))
+                } label: {
+                    Label("Connect over Wi-Fi", systemImage: "wifi")
+                }
+            }
             Button {
                 openLogin(for: mac, mode: .metal)
             } label: {
