@@ -343,7 +343,7 @@ struct ViewerHUD: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(stream.hostName)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(stream.mode == .metal ? "LocalCast" : stream.mode.title) · \(stream.viaVPN ? "VPN" : "LAN") · \(stream.address)\(stream.port != stream.mode.defaultPort ? ":\(stream.port)" : "")")
+                    Text("\(stream.mode.title) · \(stream.viaVPN ? "VPN" : "LAN") · \(stream.address)\(stream.port != stream.mode.defaultPort ? ":\(stream.port)" : "")")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                 }

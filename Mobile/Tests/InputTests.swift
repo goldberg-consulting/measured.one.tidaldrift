@@ -88,10 +88,48 @@ final class InputTests: XCTestCase {
         XCTAssertEqual(state.press(usage: 4, key: a), [.init(key: a, down: true)])
         _ = state.press(usage: 0x50, key: left)
         XCTAssertEqual(state.repeated(usage: 0x50), .init(key: left, down: true))
-        XCTAssertEqual(state.releaseAll(), [.init(key: left, down: false), .init(key: a, down: false)])
+        XCTAssertEqual(state.releaseAll(), [.init(key: left, down: false), .init(key: MacKey(code: 0), down: false)])
         XCTAssertTrue(state.isEmpty)
         XCTAssertTrue(state.release(usage: 4).isEmpty)
         XCTAssertNil(state.repeated(usage: 0x50))
+    }
+
+    func testHardwareModifiersFollowLocalCastContract() {
+        var state = HardwareKeyState(sendsModifierKeys: true)
+        var stream = LocalCastHeldKeys()
+        func wire(_ events: [HardwareKeyState.Event]) -> [HardwareKeyState.Event] {
+            events.map { .init(key: stream.event(for: $0.key, down: $0.down), down: $0.down) }
+        }
+        let both = MacKey.shift | MacKey.command
+        XCTAssertEqual(wire(state.pressModifier(usage: 0xE1, modifiers: 0)), [.init(key: MacKey(code: 56, flags: MacKey.shift), down: true)])
+        XCTAssertEqual(wire(state.pressModifier(usage: 0xE7, modifiers: both)), [.init(key: MacKey(code: 55, flags: both), down: true)])
+        XCTAssertTrue(state.pressModifier(usage: 0xE3, modifiers: both).isEmpty)
+        XCTAssertTrue(state.releaseModifier(usage: 0xE7, modifiers: both).isEmpty)
+
+        _ = wire(state.press(usage: 0x50, key: MacKey(code: 123, flags: both), modifiers: both))
+        XCTAssertEqual(wire(state.releaseModifier(usage: 0xE1, modifiers: both)), [.init(key: MacKey(code: 56, flags: MacKey.command), down: false)])
+        XCTAssertEqual(state.repeated(usage: 0x50)?.key, MacKey(code: 123, flags: MacKey.command))
+        XCTAssertEqual(wire(state.releaseAll()), [.init(key: MacKey(code: 123), down: false), .init(key: MacKey(code: 55), down: false)])
+        XCTAssertTrue(stream.releaseAll().isEmpty)
+        XCTAssertTrue(state.releaseModifier(usage: 0xE3, modifiers: 0).isEmpty)
+    }
+
+    func testHardwareReleaseUsesCurrentFlags() {
+        var state = HardwareKeyState()
+        XCTAssertTrue(state.pressModifier(usage: 0xE1, modifiers: MacKey.shift).isEmpty)
+        _ = state.press(usage: 4, key: MacKey(code: 0, flags: MacKey.shift | MacKey.option), modifiers: MacKey.shift)
+        XCTAssertTrue(state.releaseModifier(usage: 0xE1, modifiers: 0).isEmpty)
+        XCTAssertEqual(state.release(usage: 4, modifiers: 0), [.init(key: MacKey(code: 0, flags: MacKey.option), down: false)])
+    }
+
+    func testCommandPeriodKeepsCommand() {
+        var state = HardwareKeyState()
+        XCTAssertEqual(state.restoredModifiers(usage: 0x37, reported: 0), 0)
+        _ = state.pressModifier(usage: 0xE3, modifiers: MacKey.command)
+        XCTAssertEqual(state.restoredModifiers(usage: 0x37, reported: 0), MacKey.command)
+        XCTAssertEqual(state.restoredModifiers(usage: 0x04, reported: 0), 0)
+        _ = state.releaseModifier(usage: 0xE3, modifiers: 0)
+        XCTAssertEqual(state.restoredModifiers(usage: 0x37, reported: 0), 0)
     }
 
     func testAliasedHardwareKeysDoNotOverlap() {

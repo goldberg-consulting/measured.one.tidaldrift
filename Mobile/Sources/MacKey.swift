@@ -83,6 +83,17 @@ enum HardwareKeyMap {
 
     static func isModifier(_ usage: Int) -> Bool { (0xE0...0xE7).contains(usage) || usage == 0x39 }
 
+    /// Left and right keys share one Mac code, because releasing either side clears the flag.
+    static func modifier(for usage: Int) -> MacKey? {
+        switch usage {
+        case 0xE0, 0xE4: return MacKey(code: 59, flags: MacKey.control)
+        case 0xE1, 0xE5: return MacKey(code: 56, flags: MacKey.shift)
+        case 0xE2, 0xE6: return MacKey(code: 58, flags: MacKey.option)
+        case 0xE3, 0xE7: return MacKey(code: 55, flags: MacKey.command)
+        default: return nil
+        }
+    }
+
     static func physicalCode(for usage: Int) -> UInt16? { codes[usage] ?? keypadSymbols[usage].flatMap { MacKey.key(for: $0)?.code } }
 
     /// Resolves a hardware press. `characters` and `base` mirror `UIKey.characters`
@@ -128,39 +139,103 @@ enum HardwareKeyMap {
 }
 
 /// Tracks forwarded hardware presses so each one gets exactly one release.
+/// Every event carries the modifiers in effect at that moment.
 struct HardwareKeyState {
     struct Event: Equatable {
         let key: MacKey
         let down: Bool
     }
 
-    private var held: [(usage: Int, key: MacKey)] = []
+    private struct Press {
+        let usage: Int
+        let code: UInt16
+        /// Modifiers that belong to this press alone, such as an on-screen latch.
+        let added: UInt64
+        let removed: UInt64
+    }
 
-    var isEmpty: Bool { held.isEmpty }
+    /// Whether modifier keys are sent as their own presses. Screen Sharing
+    /// carries modifiers only as flags on ordinary keys.
+    let sendsModifierKeys: Bool
+    private var held: [Press] = []
+    private var modifierUsages: [Int] = []
+    private var observedCommand: Set<Int> = []
+    private(set) var modifiers: UInt64 = 0
 
-    mutating func press(usage: Int, key: MacKey) -> [Event] {
+    init(sendsModifierKeys: Bool = false) { self.sendsModifierKeys = sendsModifierKeys }
+
+    var isEmpty: Bool { held.isEmpty && modifierUsages.isEmpty }
+
+    private func key(_ press: Press) -> MacKey {
+        MacKey(code: press.code, flags: (modifiers & ~press.removed) | press.added)
+    }
+
+    private func trackedFlags() -> UInt64 {
+        modifierUsages.reduce(0) { $0 | (HardwareKeyMap.modifier(for: $1)?.flags ?? 0) }
+    }
+
+    /// `modifiers` is the physical state reported with this press.
+    mutating func pressModifier(usage: Int, modifiers reported: UInt64) -> [Event] {
+        guard let modifier = HardwareKeyMap.modifier(for: usage) else { return [] }
+        modifiers = reported | modifier.flags
+        if modifier.flags == MacKey.command { observedCommand.insert(usage) }
+        guard sendsModifierKeys, !modifierUsages.contains(usage) else { return [] }
+        let alreadyDown = trackedFlags() & modifier.flags != 0
+        modifierUsages.append(usage)
+        return alreadyDown ? [] : [Event(key: MacKey(code: modifier.code, flags: modifiers), down: true)]
+    }
+
+    mutating func releaseModifier(usage: Int, modifiers reported: UInt64) -> [Event] {
+        guard let modifier = HardwareKeyMap.modifier(for: usage) else { return [] }
+        observedCommand.remove(usage)
+        let wasTracked = modifierUsages.contains(usage)
+        modifierUsages.removeAll { $0 == usage }
+        let stillDown = trackedFlags() & modifier.flags != 0
+        modifiers = stillDown ? reported | modifier.flags : reported & ~modifier.flags
+        guard wasTracked, !stillDown else { return [] }
+        return [Event(key: MacKey(code: modifier.code, flags: modifiers), down: false)]
+    }
+
+    /// UIKit treats Command-period as a cancel and reports the period without Command.
+    func restoredModifiers(usage: Int, reported: UInt64) -> UInt64 {
+        usage == 0x37 && !observedCommand.isEmpty ? reported | MacKey.command : reported
+    }
+
+    /// `key.flags` may differ from the physical `modifiers`; the difference stays with this press.
+    mutating func press(usage: Int, key: MacKey, modifiers reported: UInt64? = nil) -> [Event] {
+        if let reported { modifiers = reported }
         var events = release(usage: usage)
         // Two physical keys can map to one Mac key, such as Return and keypad Enter.
-        if let other = held.first(where: { $0.key.code == key.code }) {
+        if let other = held.first(where: { $0.code == key.code }) {
             events += release(usage: other.usage)
         }
-        held.append((usage, key))
-        events.append(Event(key: key, down: true))
+        let press = Press(usage: usage, code: key.code, added: key.flags & ~modifiers, removed: modifiers & ~key.flags)
+        held.append(press)
+        events.append(Event(key: self.key(press), down: true))
         return events
     }
 
-    mutating func release(usage: Int) -> [Event] {
+    mutating func release(usage: Int, modifiers reported: UInt64? = nil) -> [Event] {
+        if let reported { modifiers = reported }
         guard let index = held.firstIndex(where: { $0.usage == usage }) else { return [] }
-        return [Event(key: held.remove(at: index).key, down: false)]
+        return [Event(key: key(held.remove(at: index)), down: false)]
     }
 
     func repeated(usage: Int) -> Event? {
-        held.first { $0.usage == usage }.map { Event(key: $0.key, down: true) }
+        held.first { $0.usage == usage }.map { Event(key: key($0), down: true) }
     }
 
+    /// Releases everything with no modifiers left in effect, ordinary keys first.
     mutating func releaseAll() -> [Event] {
-        defer { held.removeAll() }
-        return held.reversed().map { Event(key: $0.key, down: false) }
+        var codes = held.reversed().map(\.code)
+        for usage in modifierUsages.reversed() {
+            if let code = HardwareKeyMap.modifier(for: usage)?.code, !codes.contains(code) { codes.append(code) }
+        }
+        held.removeAll()
+        modifierUsages.removeAll()
+        observedCommand.removeAll()
+        modifiers = 0
+        return codes.map { Event(key: MacKey(code: $0), down: false) }
     }
 }
 

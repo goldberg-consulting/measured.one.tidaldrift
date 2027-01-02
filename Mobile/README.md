@@ -38,7 +38,7 @@ Tap a remote field, then tap the keyboard icon. Tap other fields without closing
 
 The Paste button beside Done types text copied on your iPhone or iPad, up to 1,000 bytes. TidalDrift reads the clipboard only when you tap that button and sends nothing if any character is unsupported. Tap Stop or type any key to cancel. ⌘V pastes from the Mac’s own clipboard.
 
-A hardware keyboard types on the Mac without opening the on-screen keyboard, including arrows, Esc, function keys and ⌘ shortcuts. iPadOS keeps some system shortcuts, such as ⌘Tab and ⌘Space, for itself; use the on-screen shortcuts for those. A mouse or trackpad moves the cursor, drags, right-clicks with a secondary click and scrolls.
+A hardware keyboard types on the Mac without opening the on-screen keyboard, including arrows, Esc, function keys and ⌘ shortcuts. iOS and iPadOS keep some system shortcuts, such as ⌘Tab, ⌘Space, ⌘H and ⌘Q, for themselves. Use the on-screen ⌘Tab and ⌘Space shortcuts for the first two. A mouse or trackpad moves the cursor, drags, right-clicks with a secondary click and scrolls.
 
 The Mac must allow remote control through Accessibility. The keyboard closes when the app leaves the foreground or control is revoked. Typing uses US English Mac key positions. Emoji, composed input and other keyboard layouts are not supported.
 

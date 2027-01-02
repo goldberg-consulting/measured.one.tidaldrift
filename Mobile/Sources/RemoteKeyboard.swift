@@ -6,7 +6,12 @@ import UIKit
 
 /// Forwards hardware key presses and releases to the session. Nothing typed is kept or logged.
 private final class HardwareKeyForwarder {
-    var stream: RemoteSession?
+    var stream: RemoteSession? {
+        didSet {
+            guard stream !== oldValue else { return }
+            state = HardwareKeyState(sendsModifierKeys: stream?.mode == .metal)
+        }
+    }
     /// Supplies on-screen modifiers for a press made while the key bar is open.
     var extraModifiers: (() -> UInt64)?
 
@@ -26,15 +31,18 @@ private final class HardwareKeyForwarder {
         for press in presses {
             guard let key = press.key else { unhandled.insert(press); continue }
             let usage = key.keyCode.rawValue
-            if HardwareKeyMap.isModifier(usage) { continue }
-            let flags = Self.flags(key.modifierFlags)
+            let flags = state.restoredModifiers(usage: usage, reported: Self.flags(key.modifierFlags))
+            if HardwareKeyMap.isModifier(usage) {
+                send(state.pressModifier(usage: usage, modifiers: flags))
+                continue
+            }
             let caps = key.modifierFlags.contains(.alphaShift)
             guard var mapped = HardwareKeyMap.key(
                 usage: usage, characters: key.characters, base: key.charactersIgnoringModifiers,
                 modifiers: flags, capsLock: caps
             ) else { unhandled.insert(press); continue }
             if let extra = extraModifiers?() { mapped.flags |= extra }
-            send(state.press(usage: usage, key: mapped))
+            send(state.press(usage: usage, key: mapped, modifiers: flags))
             startRepeating(usage: usage, key: mapped)
         }
         return unhandled
@@ -45,13 +53,47 @@ private final class HardwareKeyForwarder {
         for press in presses {
             guard let key = press.key else { unhandled.insert(press); continue }
             let usage = key.keyCode.rawValue
-            if HardwareKeyMap.isModifier(usage) { continue }
+            let flags = state.restoredModifiers(usage: usage, reported: Self.flags(key.modifierFlags))
+            if HardwareKeyMap.isModifier(usage) {
+                send(state.releaseModifier(usage: usage, modifiers: flags))
+                continue
+            }
             if repeatingUsage == usage { stopRepeating() }
-            let events = state.release(usage: usage)
+            let events = state.release(usage: usage, modifiers: flags)
             if events.isEmpty, HardwareKeyMap.physicalCode(for: usage) == nil { unhandled.insert(press) }
             send(events)
         }
         return unhandled
+    }
+
+    /// UIKit claims some Command shortcuts before they become presses. These
+    /// commands take priority over the system's and deliver a full press and release.
+    static let commands: [UIKeyCommand] = {
+        var inputs = "abcdefghijklmnopqrstuvwxyz0123456789-=[];',./`\\".map(String.init)
+        inputs += [UIKeyCommand.inputUpArrow, UIKeyCommand.inputDownArrow, UIKeyCommand.inputLeftArrow,
+                   UIKeyCommand.inputRightArrow, "\u{8}", "\r"]
+        let sets: [UIKeyModifierFlags] = [.command, [.command, .shift], [.command, .alternate], [.command, .control]]
+        return sets.flatMap { flags in
+            inputs.map { input in
+                let command = UIKeyCommand(input: input, modifierFlags: flags,
+                                           action: #selector(HardwareCommandTarget.forwardHardwareCommand(_:)))
+                command.wantsPriorityOverSystemBehavior = true
+                return command
+            }
+        }
+    }()
+
+    func perform(_ command: UIKeyCommand) {
+        guard acceptsInput, let input = command.input else { return }
+        let flags = Self.flags(command.modifierFlags)
+        let special: [String: UInt16] = [
+            UIKeyCommand.inputUpArrow: 126, UIKeyCommand.inputDownArrow: 125,
+            UIKeyCommand.inputLeftArrow: 123, UIKeyCommand.inputRightArrow: 124, "\u{8}": 51, "\r": 36
+        ]
+        guard let code = special[input] ?? input.first.flatMap({ MacKey.key(for: $0)?.code }) else { return }
+        let key = MacKey(code: code, flags: flags | (extraModifiers?() ?? 0))
+        stream?.keyEvent(key, down: true)
+        stream?.keyEvent(key, down: false)
     }
 
     func releaseAll() {
@@ -70,7 +112,8 @@ private final class HardwareKeyForwarder {
         repeatingUsage = usage
         repeatTask = Task { @MainActor [weak self] in
             let finished = await KeyRepeat.run {
-                guard let self, self.acceptsInput, let event = self.state.repeated(usage: usage) else { return false }
+                guard let self, self.acceptsInput, let event = self.state.repeated(usage: usage),
+                      HardwareKeyMap.repeats(event.key) else { return false }
                 self.send([event])
                 return true
             }
@@ -92,6 +135,10 @@ private final class HardwareKeyForwarder {
         if modifiers.contains(.command) { flags |= MacKey.command }
         return flags
     }
+}
+
+@objc private protocol HardwareCommandTarget {
+    func forwardHardwareCommand(_ command: UIKeyCommand)
 }
 
 extension KeyRepeat {
@@ -125,7 +172,7 @@ struct HardwareKeyboardCapture: UIViewRepresentable {
 
     static func dismantleUIView(_ view: Receiver, coordinator: ()) { view.tearDown() }
 
-    final class Receiver: UIView {
+    final class Receiver: UIView, HardwareCommandTarget {
         private let forwarder = HardwareKeyForwarder()
         private var enabled = false
         private var observers: [NSObjectProtocol] = []
@@ -179,10 +226,15 @@ struct HardwareKeyboardCapture: UIViewRepresentable {
             if isFirstResponder { _ = resignFirstResponder() }
         }
 
-        private func claimFocus() {
+        private func claimFocus(retries: Int = 3) {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.enabled, self.window != nil, !self.isFirstResponder else { return }
-                _ = self.becomeFirstResponder()
+                // Focus can be refused briefly while a sheet is still closing.
+                if !self.becomeFirstResponder(), retries > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                        self?.claimFocus(retries: retries - 1)
+                    }
+                }
             }
         }
 
@@ -199,6 +251,9 @@ struct HardwareKeyboardCapture: UIViewRepresentable {
             }
             return resigned
         }
+
+        override var keyCommands: [UIKeyCommand]? { HardwareKeyForwarder.commands }
+        @objc func forwardHardwareCommand(_ command: UIKeyCommand) { forwarder.perform(command) }
 
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             let rest = forwarder.began(presses)
@@ -240,7 +295,7 @@ private struct KeyboardFocus: UIViewRepresentable {
         _ = view.resignFirstResponder()
     }
 
-    final class Receiver: UIView, UIKeyInput {
+    final class Receiver: UIView, UIKeyInput, HardwareCommandTarget {
         private let forwarder = HardwareKeyForwarder()
         var input: KeyboardFocus? {
             didSet {
@@ -289,6 +344,9 @@ private struct KeyboardFocus: UIViewRepresentable {
         func deleteBackward() { input?.key(51) }
 
         // Hardware presses handled here are not passed on, so UIKit does not also insert them as text.
+        override var keyCommands: [UIKeyCommand]? { HardwareKeyForwarder.commands }
+        @objc func forwardHardwareCommand(_ command: UIKeyCommand) { forwarder.perform(command) }
+
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             let rest = forwarder.began(presses)
             if !rest.isEmpty { super.pressesBegan(rest, with: event) }
@@ -381,6 +439,7 @@ struct RemoteKeyboard: View {
     @State private var showFunctionKeys = false
     @State private var problem: String?
     @State private var pasteTask: Task<Void, Never>?
+    @State private var mounted = false
     @State private var softwareKeyboardVisible = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -420,6 +479,7 @@ struct RemoteKeyboard: View {
     // MARK: Paste
 
     private func paste(_ text: String) {
+        guard mounted else { return }
         stopPaste()
         let accepts = stream.mode == .screenSharing ? RFBKeyMap.acceptsPaste : PastePlan.acceptsMacKeys
         switch PastePlan.make(text, accepts: accepts) {
@@ -598,7 +658,11 @@ struct RemoteKeyboard: View {
                 close()
             }
         }
-        .onDisappear(perform: stopPaste)
+        .onAppear { mounted = true }
+        .onDisappear {
+            mounted = false
+            stopPaste()
+        }
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) {
             Rectangle().fill(.white.opacity(0.14)).frame(height: 0.5)
