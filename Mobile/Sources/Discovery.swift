@@ -65,6 +65,8 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         var displayName: String? = nil
         var candidateAddresses: [String] = []
         var port: UInt16? = nil
+        /// Addresses a LocalCast host says it listens on. Empty when unknown.
+        var advertisedAddresses: [String] = []
     }
 
     struct EvaluationResult: Equatable {
@@ -98,7 +100,8 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                     peerId: peerId,
                     displayName: displayName,
                     candidateAddresses: merged,
-                    port: port
+                    port: port,
+                    advertisedAddresses: type == "_tidaldrift-cast._udp" ? txtAddresses : []
                 )
             }
         }
@@ -346,7 +349,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         var candidateOffSubnetNames: Set<String> = []
 
         for candidate in candidates {
-            let ranked = rankAddresses(candidate.candidateAddresses) { ip in
+            var ranked = rankAddresses(candidate.candidateAddresses) { ip in
                 MobileLAN.routeRank(
                     for: ip,
                     interfaces: interfaces,
@@ -354,13 +357,23 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                     preferLAN: preferLAN(ip)
                 )
             }
+            // A LocalCast host listens only where it advertises, which for a tunnel-hosted
+            // Mac is not the LAN address Bonjour resolves.
+            var ready = candidate.ready
+            if ready, !candidate.advertisedAddresses.isEmpty {
+                if let index = ranked.firstIndex(where: candidate.advertisedAddresses.contains) {
+                    ranked.insert(ranked.remove(at: index), at: 0)
+                } else {
+                    ready = false
+                }
+            }
             if let primary = ranked.first {
                 resolvedNames.insert(candidate.name)
                 records.append(Record(
                     name: candidate.name,
                     address: primary,
                     type: candidate.type,
-                    ready: candidate.ready,
+                    ready: ready,
                     hostName: candidate.hostName,
                     peerId: candidate.peerId,
                     displayName: candidate.displayName,
@@ -534,6 +547,11 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 allAddresses = allAddresses.enumerated()
                     .sorted { (routeRank($0.element), $0.offset) < (routeRank($1.element), $1.offset) }
                     .map(\.element)
+                // Keep a ready LocalCast host on the address it listens on.
+                if let listener = ordered.first(where: \.ready)?.address,
+                   let index = allAddresses.firstIndex(of: listener) {
+                    allAddresses.insert(allAddresses.remove(at: index), at: 0)
+                }
             }
             let targetAddress = allAddresses.first ?? best.address
 

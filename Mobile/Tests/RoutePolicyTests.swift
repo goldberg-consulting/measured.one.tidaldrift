@@ -33,8 +33,8 @@ final class RoutePolicyTests: XCTestCase {
 
         let candidate = Discovery.RawCandidate(
             name: "Studio",
-            type: "_tidaldrift-cast._udp",
-            ready: true,
+            type: "_tidaldrift._tcp",
+            ready: false,
             hostName: "Studio.local.",
             peerId: "peer-1",
             candidateAddresses: ["10.8.0.9", "192.168.1.16"]
@@ -46,20 +46,20 @@ final class RoutePolicyTests: XCTestCase {
         XCTAssertEqual(record.addresses, ["192.168.1.16", "10.8.0.9"])
 
         // Multi-service merge also orders same-subnet LAN ahead of VPN addresses.
-        let vpnCast = Discovery.Record(
-            name: "Studio", address: "10.8.0.9", type: "_tidaldrift-cast._udp",
-            ready: true, hostName: "Studio.local.", addresses: ["10.8.0.9"]
+        let vpnPeer = Discovery.Record(
+            name: "Studio", address: "10.8.0.9", type: "_tidaldrift._tcp",
+            ready: false, hostName: "Studio.local.", addresses: ["10.8.0.9"]
         )
         let lanRFB = Discovery.Record(
             name: "Studio", address: "192.168.1.16", type: "_rfb._tcp",
             ready: false, hostName: "Studio.local.", addresses: ["192.168.1.16"]
         )
-        let merged = try XCTUnwrap(Discovery.computers([vpnCast, lanRFB]) { ip in
+        let merged = try XCTUnwrap(Discovery.computers([vpnPeer, lanRFB]) { ip in
             MobileLAN.routeRank(for: ip, interfaces: interfaces) ?? Int.max
         }.first)
         XCTAssertEqual(merged.address, "192.168.1.16")
         XCTAssertEqual(merged.allAddresses, ["192.168.1.16", "10.8.0.9"])
-        XCTAssertTrue(merged.services.contains("LocalCast"))
+        XCTAssertTrue(merged.services.contains("TidalDrift"))
     }
 
     func testOverlappingSameSubnetLANStillRanksAheadOfOffSubnetVPN() throws {
@@ -70,8 +70,8 @@ final class RoutePolicyTests: XCTestCase {
 
         let candidate = Discovery.RawCandidate(
             name: "Studio",
-            type: "_tidaldrift-cast._udp",
-            ready: true,
+            type: "_tidaldrift._tcp",
+            ready: false,
             candidateAddresses: ["10.9.0.5", "192.168.1.16"]
         )
         let evaluated = Discovery.evaluate(
@@ -82,6 +82,73 @@ final class RoutePolicyTests: XCTestCase {
         let record = try XCTUnwrap(evaluated.records.first)
         XCTAssertEqual(record.address, "192.168.1.16")
         XCTAssertEqual(record.addresses, ["192.168.1.16", "10.9.0.5"])
+    }
+
+    func testReadyLocalCastCardUsesAdvertisedListenerAddress() throws {
+        let wifi = iface("en0", "192.168.1.42", "255.255.255.0")
+        let vpn = iface("utun4", "10.8.0.2", "255.255.255.0")
+        let castKey = Discovery.Key(name: "Studio", type: "_tidaldrift-cast._udp")
+        let peerKey = Discovery.Key(name: "Studio", type: "_tidaldrift._tcp")
+
+        func card(_ store: Discovery.CandidateStore, _ interfaces: [MobileLAN.Interface]) throws -> Discovery.Mac {
+            let records = Discovery.evaluate(candidates: store.allCandidates, interfaces: interfaces).records
+            let cards = Discovery.computers(records) { ip in
+                MobileLAN.routeRank(for: ip, interfaces: interfaces) ?? Int.max
+            }
+            XCTAssertEqual(cards.count, 1)
+            return try XCTUnwrap(cards.first)
+        }
+
+        // Tunnel-hosted Mac whose LAN address is also resolved over Bonjour.
+        let tunnelTXT = ["ip": "10.8.0.9", "auth": "1", "peerId": "peer-1"]
+        var resolved = Discovery.CandidateStore()
+        resolved.applyResolution(key: castKey, hostName: "Studio.local.", port: 5904,
+                                 resolvedAddresses: ["192.168.1.16"], txt: tunnelTXT)
+        let tunneled = try card(resolved, [wifi, vpn])
+        XCTAssertTrue(tunneled.ready)
+        XCTAssertEqual(tunneled.address, "10.8.0.9")
+        XCTAssertEqual(tunneled.allAddresses, ["10.8.0.9", "192.168.1.16"])
+        // Sharing still finds the LAN address.
+        let shareTargets = Discovery.lanShareTargets(from: [tunneled]) {
+            MobileLAN.sharingRoute(for: $0, interfaces: [wifi, vpn])
+        }
+        XCTAssertEqual(shareTargets.map(\.address), ["192.168.1.16"])
+
+        // The same holds when the LAN address comes from another service before resolution.
+        var merged = Discovery.CandidateStore()
+        merged.applyTXT(key: castKey, txt: tunnelTXT)
+        merged.applyTXT(key: peerKey, txt: ["ip": "192.168.1.16", "addrs": "192.168.1.16|wifi", "peerId": "peer-1"])
+        let mergedCard = try card(merged, [wifi, vpn])
+        XCTAssertTrue(mergedCard.ready)
+        XCTAssertEqual(mergedCard.address, "10.8.0.9")
+        XCTAssertEqual(mergedCard.allAddresses, ["10.8.0.9", "192.168.1.16"])
+
+        // Without a route to the listener, the LAN address is not offered as ready for LocalCast.
+        let unreachable = try card(resolved, [wifi])
+        XCTAssertEqual(unreachable.address, "192.168.1.16")
+        XCTAssertFalse(unreachable.ready)
+
+        // A normal multi-homed host keeps its advertised LAN address first.
+        var normal = Discovery.CandidateStore()
+        normal.applyResolution(key: castKey, hostName: "Studio.local.", port: 5904,
+                               resolvedAddresses: ["192.168.1.63"],
+                               txt: ["ip": "192.168.1.16", "auth": "1", "peerId": "peer-1"])
+        normal.applyTXT(key: peerKey, txt: ["ip": "10.8.0.9", "addrs": "10.8.0.9|vpn,192.168.1.63|wifi", "peerId": "peer-1"])
+        let normalCard = try card(normal, [wifi, vpn])
+        XCTAssertTrue(normalCard.ready)
+        XCTAssertEqual(normalCard.allAddresses, ["192.168.1.16", "192.168.1.63", "10.8.0.9"])
+
+        // A LocalCast ad that is not ready, or names no listener, keeps LAN-first ranking.
+        var idle = Discovery.CandidateStore()
+        idle.applyResolution(key: castKey, hostName: "Studio.local.", port: 5904,
+                             resolvedAddresses: ["192.168.1.16"], txt: ["ip": "10.8.0.9", "auth": "0"])
+        XCTAssertEqual(try card(idle, [wifi, vpn]).allAddresses, ["192.168.1.16", "10.8.0.9"])
+        var unknown = Discovery.CandidateStore()
+        unknown.applyResolution(key: castKey, hostName: "Studio.local.", port: 5904,
+                                resolvedAddresses: ["10.8.0.9", "192.168.1.16"], txt: ["auth": "1"])
+        let unknownCard = try card(unknown, [wifi, vpn])
+        XCTAssertTrue(unknownCard.ready)
+        XCTAssertEqual(unknownCard.allAddresses, ["192.168.1.16", "10.8.0.9"])
     }
 
     // MARK: - AC2: LAN change re-evaluation, TXT freshness, and bounded retries
