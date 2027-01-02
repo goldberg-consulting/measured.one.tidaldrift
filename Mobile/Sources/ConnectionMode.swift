@@ -6,14 +6,14 @@ enum ConnectionMode: String, CaseIterable, Equatable, Codable, Identifiable {
 
     var title: String {
         switch self {
-        case .metal: return "Metal"
+        case .metal: return "LocalCast"
         case .screenSharing: return "Screen Sharing"
         }
     }
 
     var detailTitle: String {
         switch self {
-        case .metal: return "Metal Streaming"
+        case .metal: return "LocalCast"
         case .screenSharing: return "Screen Sharing (VNC)"
         }
     }

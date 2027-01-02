@@ -358,7 +358,8 @@ final class RFBStream: RemoteSession {
                 let offered = Array(typesData)
                 switch RFBSecuritySelection.choose(offered: offered, username: username, password: password) {
                 case .failure(let error):
-                    self.end(error.localizedDescription)
+                    let needsCredentials = error == .usernameRequiredForARD || error == .passwordRequiredForVNC
+                    self.end(error.localizedDescription, authenticationFailed: needsCredentials)
                 case .success(let chosen):
                     self.send(Data([chosen.rawValue])) { [weak self] in
                         self?.performAuthentication(chosen)
