@@ -3,7 +3,7 @@ import Network
 import Combine
 import OSLog
 
-class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
+class NetworkDiscoveryService: NSObject, ObservableObject {
     private let logger = Logger(subsystem: "com.tidaldrift", category: "Discovery")
     static let shared = NetworkDiscoveryService()
 
@@ -13,12 +13,13 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
     private var browsers: [String: NWBrowser] = [:]
     private var browseGeneration = UUID()
     private var startupScanTask: Task<Void, Never>?
-    private var netServiceBrowser: NetServiceBrowser?
     private var deviceCache: [String: DiscoveredDevice] = [:]
     private let deviceCacheLock = NSLock()  // Thread-safe access to deviceCache
     private var scanTimer: Timer?
     private var pathMonitor: NWPathMonitor?
-    private var hasObservedInitialPath = false
+    private var lanChanges = LANChanges()
+    private var pendingPathChange: Task<Void, Never>?
+    private var lookups = Lookups()
     private let queue = DispatchQueue(label: "com.tidaldrift.discovery", qos: .userInitiated)
 
     /// Dedicated queue for blocking `dns-sd` forks and getaddrinfo calls.
@@ -201,16 +202,19 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
         pathMonitor = monitor
-        hasObservedInitialPath = false
-        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+        _ = lanChanges.update(NetworkUtils.lanInterfaces())
+        monitor.pathUpdateHandler = { [weak self, weak monitor] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.pathMonitor === monitor, self.isBrowsingActive else { return }
-                let hadInitialPath = self.hasObservedInitialPath
-                self.hasObservedInitialPath = true
-                guard hadInitialPath, path.status == .satisfied else { return }
-                self.restartBrowsingPreservingCache()
-                if AppState.shared.settings.peerDiscoveryEnabled {
-                    TidalDriftPeerService.shared.restartAll()
+                guard let self, let monitor, self.pathMonitor === monitor else { return }
+                self.pendingPathChange?.cancel()
+                self.pendingPathChange = Task { @MainActor [weak self, weak monitor] in
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    guard let self, let monitor, self.pathMonitor === monitor,
+                          self.lanChanges.update(NetworkUtils.lanInterfaces()) else { return }
+                    self.restartBrowsingPreservingCache()
+                    if AppState.shared.settings.peerDiscoveryEnabled {
+                        TidalDriftPeerService.shared.refreshForLANChange()
+                    }
                 }
             }
         }
@@ -288,8 +292,11 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 self.handleBrowserState(state, for: serviceType)
             }
         }
-        browser.browseResultsChangedHandler = { [weak self] results, changes in
-            self?.handleBrowseResults(results, changes: changes, serviceType: serviceType)
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, changes in
+            DispatchQueue.main.async { [weak self, weak browser] in
+                guard let self, let browser, self.browsers[serviceType] === browser else { return }
+                self.handleBrowseResults(results, changes: changes, serviceType: serviceType)
+            }
         }
 
         browsers[serviceType] = browser
@@ -302,12 +309,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         guard isBrowsingActive else { return }
         stopServiceBrowsing()
         stopLocalCastBrowsing()
-        let generation = browseGeneration
-        Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            guard let self, self.browseGeneration == generation else { return }
-            self.startBrowsing()
-        }
+        startBrowsing()
     }
 
     /// Lightweight periodic upkeep: prune stale entries only. Full
@@ -341,24 +343,6 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
     private var localCastBrowseGeneration = UUID()
     private let localCastBrowseLock = NSLock()
 
-    /// Cooldown for LocalCast resolves; the dns-sd browse emits Add events
-    /// on every interface change which would otherwise schedule a blocking
-    /// `dns-sd -L` + `getaddrinfo` on the serial discovery queue forever.
-    private var localCastResolveDebounce: [String: Date] = [:]
-    private let localCastResolveLock = NSLock()
-    private static let localCastResolveCooldown: TimeInterval = 60
-
-    /// Cooldown for the generic Bonjour `resolveService` path so repeated
-    /// NWBrowser results (one per interface, plus path-change replays) do not
-    /// fork dns-sd lookups in a loop.
-    private var resolveServiceDebounce: [String: Date] = [:]
-    private let resolveServiceLock = NSLock()
-    private static let resolveServiceCooldown: TimeInterval = 30
-
-    private var hostnameResolveDebounce: [String: Date] = [:]
-    private let hostnameResolveLock = NSLock()
-    private static let hostnameResolveCooldown: TimeInterval = 60
-
     private func startNetServiceBrowserForLocalCast(generation: UUID) {
         // Use dns-sd -B to browse for services
         let process = Process()
@@ -382,7 +366,12 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 return
             }
             for line in lineBuffer.append(data) {
-                self?.parseDnsSdBrowseOutput(line)
+                guard let event = BonjourParsing.BrowseEvent(line, type: "_tidaldrift-cast._udp."),
+                      !event.added || event.onLAN else { continue }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isBrowsingActive, self.browseGeneration == generation else { return }
+                    self.handleLocalCast(event)
+                }
             }
         }
 
@@ -435,56 +424,20 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         }
     }
 
-    /// Parse dns-sd -B output to find LocalCast services
-    private func parseDnsSdBrowseOutput(_ output: String) {
-        // dns-sd -B output format:
-        // Timestamp     A/R    Flags  if Domain               Service Type         Instance Name
-        // 21:46:09.297  Add        3   1 local.               _tidaldrift-cast._udp. Eli's-MacBook-Pro
-
-        var seenThisChunk: Set<String> = []
-        let lines = output.split(separator: "\n")
-        for line in lines {
-            let lineStr = String(line)
-
-            // Skip header lines
-            if lineStr.contains("Timestamp") || lineStr.contains("STARTING") || lineStr.contains("DATE:") || lineStr.contains("Browsing for") {
-                continue
-            }
-
-            // Look for "Add" lines
-            if lineStr.contains("Add") && lineStr.contains("_tidaldrift-cast") {
-                // Extract the instance name (everything after the service type)
-                if let range = lineStr.range(of: "_tidaldrift-cast._udp.") {
-                    let instanceName = String(lineStr[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    guard !instanceName.isEmpty,
-                          seenThisChunk.insert(instanceName).inserted else { continue }
-
-                    // Cooldown so repeated Add events on every interface change
-                    // don't pile up blocking dns-sd resolves on the discovery queue.
-                    localCastResolveLock.lock()
-                    let now = Date()
-                    if let last = localCastResolveDebounce[instanceName],
-                       now.timeIntervalSince(last) < Self.localCastResolveCooldown {
-                        localCastResolveLock.unlock()
-                        continue
-                    }
-                    localCastResolveDebounce[instanceName] = now
-                    localCastResolveLock.unlock()
-
-                    logger.info("🌊 dns-sd found LocalCast service: '\(instanceName)'")
-
-                    DispatchQueue.main.async { [weak self] in
-                        self?.markDeviceAsLocalCastHost(name: instanceName, authRequired: nil)
-                    }
-
-                    resolveLocalCastViaDnsSd(name: instanceName)
-                }
-            }
+    private func handleLocalCast(_ event: BonjourParsing.BrowseEvent) {
+        switch lookups.localCast(event) {
+        case .resolve(let token):
+            markDeviceAsLocalCastHost(name: event.name, authRequired: nil)
+            resolveLocalCastViaDnsSd(name: event.name, token: token)
+        case .withdraw:
+            removeService(.localCast, name: event.name)
+        case .ignore:
+            break
         }
     }
 
     /// Resolve a LocalCast service using dns-sd -L
-    private func resolveLocalCastViaDnsSd(name: String) {
+    private func resolveLocalCastViaDnsSd(name: String, token: UUID) {
         resolveQueue.async { [weak self] in
             guard let self = self else { return }
 
@@ -497,40 +450,13 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 logger: self.logger
             )
 
-            self.logger.debug("dns-sd -L output for '\(name)': \(output)")
-
             let authRequired: Bool? =
                 output.contains("auth=1") ? true :
                 (output.contains("auth=0") ? false : nil)
-
-            // Fast path: the LocalCast advertisement carries `ip=` in its TXT
-            // record, so the -L output usually contains the host's IP directly.
-            // Using it skips the getaddrinfo round trip (and its 60s cooldown),
-            // so the LocalCast badge appears as soon as the lookup returns.
-            if let advertisedIP = Self.advertisedIPAddress(in: output) {
-                self.logger.info("🌊 dns-sd resolved '\(name)' via TXT ip= \(advertisedIP)")
-                DispatchQueue.main.async { [weak self] in
-                    self?.addLocalCastToDevice(ipAddress: advertisedIP, name: name, authRequired: authRequired)
-                }
-                return
-            }
-
-            // Parse output for hostname - look for "can be reached at" or hostname.local.:port
-            let lines = output.split(separator: "\n")
-            for line in lines {
-                let lineStr = String(line)
-
-                // Look for hostname pattern like "hostname.local.:5904"
-                if lineStr.contains(".local.") {
-                    // Extract hostname using regex
-                    if let hostMatch = lineStr.range(of: "[a-zA-Z0-9\\-]+\\.local\\.", options: .regularExpression) {
-                        var hostname = String(lineStr[hostMatch])
-                        hostname = hostname.replacingOccurrences(of: ".local.", with: "")
-
-                        self.logger.info("🌊 dns-sd resolved '\(name)' to hostname: \(hostname)")
-                        self.resolveHostnameAndMarkLocalCast(hostname, originalName: name, authRequired: authRequired)
-                    }
-                }
+            guard let ip = Self.resolvedLANAddress(in: output, port: 5904) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lookups.current(token, for: name) else { return }
+                self.addLocalCastToDevice(ipAddress: ip, name: name, authRequired: authRequired)
             }
         }
     }
@@ -570,12 +496,19 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
 
         pathMonitor?.cancel()
         pathMonitor = nil
+        pendingPathChange?.cancel()
+        pendingPathChange = nil
     }
 
     private func stopServiceBrowsing() {
         dispatchPrecondition(condition: .onQueue(.main))
         isBrowsingActive = false
         browseGeneration = UUID()
+        lookups = Lookups()
+        connectionsLock.withLock {
+            activeConnections.values.forEach { $0.cancel() }
+            activeConnections.removeAll()
+        }
         browsers.values.forEach { $0.cancel() }
         browsers.removeAll()
     }
@@ -588,30 +521,11 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         }
         dnsSdBrowseProcess = nil
         localCastBrowseLock.unlock()
-
-        netServiceBrowser?.stop()
-        netServiceBrowser = nil
-        discoveredLocalCastServices.removeAll()
     }
 
     func refreshScan() {
         stopServiceBrowsing()
         stopLocalCastBrowsing()
-
-        resolveServiceLock.lock()
-        resolveServiceDebounce.removeAll()
-        resolveServiceLock.unlock()
-
-        localCastResolveLock.lock()
-        localCastResolveDebounce.removeAll()
-        localCastResolveLock.unlock()
-
-        // Also reset the hostname cooldown so a manual refresh re-resolves
-        // LocalCast IPs immediately instead of serving a stale mapping for
-        // up to a minute.
-        hostnameResolveLock.lock()
-        hostnameResolveDebounce.removeAll()
-        hostnameResolveLock.unlock()
 
         deviceCacheLock.lock()
         // Preserve TidalDrift peer info before clearing cache
@@ -705,32 +619,18 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
     /// which recreates the browser after a backoff.
     private func handleBrowserState(_ state: NWBrowser.State, for serviceType: String) {
         switch state {
-        case .ready:
-            if serviceType.contains("cast") {
-                logger.info("🌊 LocalCast browser READY for \(serviceType)")
-            }
+        case .waiting(let error):
+            logger.warning("Bonjour browser waiting for \(serviceType): \(error.localizedDescription)")
         default:
             break
         }
     }
 
     private func handleBrowseResults(_ results: Set<NWBrowser.Result>, changes: Set<NWBrowser.Result.Change>, serviceType: String) {
-        let isLocalCastService = serviceType.contains("cast") || serviceType.contains("_tidaldrift-cast")
-
-        if isLocalCastService {
-            logger.info("🌊 LocalCast browse: \(results.count) services found for \(serviceType)")
-        }
-
         for result in results {
             switch result.endpoint {
-            case .service(let name, let type, let domain, _):
-                if isLocalCastService || type.contains("cast") {
-                    logger.info("🌊 LocalCast found: '\(name)' type:\(type) domain:\(domain)")
-                    // For LocalCast (UDP), resolve via dns-sd and mark device
-                    resolveLocalCastService(name: name, type: type, domain: domain)
-                } else {
-                    resolveService(name: name, type: type, domain: domain, serviceType: serviceType)
-                }
+            case .service(let name, let type, let domain, let interface):
+                resolveService(name: name, type: type, domain: domain, serviceType: serviceType, interface: interface)
             default:
                 break
             }
@@ -739,109 +639,13 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         for change in changes {
             switch change {
             case .removed(let result):
-                handleDeviceRemoved(result)
+                if case .service(let name, _, _, _) = result.endpoint, let service = mapServiceType(serviceType) {
+                    lookups.forget("\(serviceType)|\(name)")
+                    removeService(service, name: name)
+                }
             default:
                 break
             }
-        }
-    }
-
-    /// Resolve LocalCast service using dns-sd command (more reliable for UDP)
-    private func resolveLocalCastService(name: String, type: String, domain: String) {
-        logger.info("🌊 Resolving LocalCast: '\(name)'")
-
-        // First try to match by name to existing devices
-        markDeviceAsLocalCastHost(name: name, authRequired: nil)
-
-        // Also resolve via dns-sd to get the IP directly
-        resolveQueue.async { [weak self] in
-            guard let self = self else { return }
-
-            // Service type/domain are constrained, but the service name is passed
-            // as a Process argument so apostrophes in Bonjour names are safe.
-            let safeType2 = type.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "\\", with: "")
-            let safeDomain = domain.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "\\", with: "")
-            let output = runDnsSdLookup(
-                name: name,
-                type: safeType2,
-                domain: safeDomain,
-                timeout: 3,
-                maxLines: 10,
-                logger: self.logger
-            )
-            let authRequired: Bool? =
-                output.contains("auth=1") ? true :
-                (output.contains("auth=0") ? false : nil)
-
-            // Fast path: prefer the advertised TXT ip= over the hostname walk.
-            if let advertisedIP = Self.advertisedIPAddress(in: output) {
-                self.logger.info("🌊 LocalCast resolved '\(name)' via TXT ip= \(advertisedIP)")
-                DispatchQueue.main.async { [weak self] in
-                    self?.addLocalCastToDevice(ipAddress: advertisedIP, name: name, authRequired: authRequired)
-                }
-                return
-            }
-
-            // Parse output for host info - look for "can be reached at" or hostname
-            let lines = output.split(separator: "\n")
-            for line in lines {
-                let lineStr = String(line)
-                self.logger.debug("dns-sd output: \(lineStr)")
-
-                // Look for hostname pattern like "hostname.local.:5904"
-                if lineStr.contains(".local.") || lineStr.contains("can be reached at") {
-                    // Extract hostname
-                    if let hostMatch = lineStr.range(of: "[a-zA-Z0-9-]+\\.local\\.", options: .regularExpression) {
-                        let hostname = String(lineStr[hostMatch]).replacingOccurrences(of: ".local.", with: "")
-                        self.logger.info("🌊 LocalCast hostname: \(hostname)")
-
-                        // Resolve hostname to IP
-                        self.resolveHostnameAndMarkLocalCast(hostname, originalName: name, authRequired: authRequired)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Resolve hostname to IP and mark device as LocalCast host
-    private func resolveHostnameAndMarkLocalCast(_ hostname: String, originalName: String, authRequired: Bool?) {
-        let key = hostname.lowercased()
-        hostnameResolveLock.lock()
-        let now = Date()
-        if let last = hostnameResolveDebounce[key],
-           now.timeIntervalSince(last) < Self.hostnameResolveCooldown {
-            hostnameResolveLock.unlock()
-            return
-        }
-        hostnameResolveDebounce[key] = now
-        hostnameResolveLock.unlock()
-
-        let cleanHostname = hostname.hasSuffix(".local") ? hostname : "\(hostname).local"
-
-        var hints = addrinfo()
-        hints.ai_family = AF_INET // IPv4
-        hints.ai_socktype = SOCK_STREAM
-
-        var result: UnsafeMutablePointer<addrinfo>?
-        let status = getaddrinfo(cleanHostname, nil, &hints, &result)
-
-        defer { if let result { freeaddrinfo(result) } }
-
-        guard status == 0, let addrInfo = result, let sockaddr = addrInfo.pointee.ai_addr else {
-            logger.warning("🌊 LocalCast: Failed to resolve hostname \(hostname)")
-            return
-        }
-
-        var addr = sockaddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-        var ipBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &addr.sin_addr, &ipBuffer, socklen_t(INET_ADDRSTRLEN))
-        let ipAddress = String(cString: ipBuffer)
-
-        logger.info("🌊 LocalCast resolved: \(hostname) -> \(ipAddress)")
-
-        // Mark device at this IP as LocalCast host
-        DispatchQueue.main.async { [weak self] in
-            self?.addLocalCastToDevice(ipAddress: ipAddress, name: originalName, authRequired: authRequired)
         }
     }
 
@@ -859,6 +663,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
             device.rememberAddress(ipAddress)
             device.ipAddress = ipAddress
             device.lastSeen = Date()
+            device.localCastInstance = name
             if !device.services.contains(.localCast) {
                 device.services.insert(.localCast)
             }
@@ -874,7 +679,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         } else {
             // Create new device entry for this LocalCast host
             let displayName = name.replacingOccurrences(of: "-", with: " ")
-            let newDevice = DiscoveredDevice(
+            var newDevice = DiscoveredDevice(
                 name: displayName,
                 hostname: "\(name).local",
                 ipAddress: ipAddress,
@@ -882,6 +687,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 lastSeen: Date(),
                 localCastAuthRequired: authRequired
             )
+            newDevice.localCastInstance = name
             deviceCache[cacheKey(for: newDevice)] = newDevice
             logger.info("🌊 ✅ Created new LocalCast device: \(displayName) at \(ipAddress), auth=\(authRequired.map(String.init(describing:)) ?? "unknown")")
         }
@@ -917,6 +723,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         // Ambiguous display names require address resolution before updating a device.
         if matches.count == 1 {
             for (ip, var device) in matches {
+                device.localCastInstance = name
                 if !device.services.contains(.localCast) {
                     device.services.insert(.localCast)
                 }
@@ -940,21 +747,19 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         }
     }
 
-    private func resolveService(name: String, type: String, domain: String, serviceType: String) {
+    private func resolveService(name: String, type: String, domain: String, serviceType: String, interface: NWInterface?) {
         // NWBrowser delivers the same result repeatedly as paths change across
         // interfaces. Without a cooldown, every call queues another resolve on
         // the serial discovery queue and that queue stays pegged forever.
         let key = "\(serviceType)|\(name)"
-        resolveServiceLock.lock()
-        let now = Date()
-        if let last = resolveServiceDebounce[key],
-           now.timeIntervalSince(last) < Self.resolveServiceCooldown {
-            resolveServiceLock.unlock()
-            return
+        guard lookups.allow(key) else { return }
+        let generation = browseGeneration
+        let resolved: (String, Int) -> Void = { [weak self] address, port in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.browseGeneration == generation else { return }
+                self.addOrUpdateDevice(name: name, ipAddress: address, port: port, service: self.mapServiceType(serviceType))
+            }
         }
-        resolveServiceDebounce[key] = now
-        resolveServiceLock.unlock()
-
         // Method 1: Use NWConnection to resolve
         // Use UDP parameters for UDP services, TCP for others
         let isUDPService = type.contains("_udp")
@@ -963,7 +768,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
 
         print("🌊 Discovery: Resolving \(name) type:\(type) (UDP: \(isUDPService))")
 
-        let endpoint = NWEndpoint.service(name: name, type: type, domain: domain, interface: nil)
+        let endpoint = NWEndpoint.service(name: name, type: type, domain: domain, interface: interface)
         let connection = NWConnection(to: endpoint, using: params)
         let connectionId = UUID()
 
@@ -976,14 +781,14 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
             switch state {
             case .ready:
                 if let innerEndpoint = connection.currentPath?.remoteEndpoint {
-                    self?.extractIPAddress(from: innerEndpoint, name: name, serviceType: serviceType)
+                    self?.extractIPAddress(from: innerEndpoint, resolved: resolved)
                 }
                 self?.cleanupConnection(id: connectionId)
             case .failed:
                 // Try fallback resolution via dns-sd. The fork blocks up to
                 // 2.5s, so hop off this callback queue (the browse queue).
                 self?.resolveQueue.async { [weak self] in
-                    self?.resolveServiceViaDNSSD(name: name, type: type, domain: domain, serviceType: serviceType)
+                    self?.resolveServiceViaDNSSD(name: name, type: type, domain: domain, resolved: resolved)
                 }
                 self?.cleanupConnection(id: connectionId)
             case .cancelled:
@@ -1009,7 +814,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 // 2.5s on a DispatchSemaphore. Run it on the resolve queue so
                 // neither the main runloop nor browse handling parks here.
                 self.resolveQueue.async { [weak self] in
-                    self?.resolveServiceViaDNSSD(name: name, type: type, domain: domain, serviceType: serviceType)
+                    self?.resolveServiceViaDNSSD(name: name, type: type, domain: domain, resolved: resolved)
                 }
                 self.cleanupConnection(id: connectionId)
             }
@@ -1026,7 +831,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
     }
 
     /// Fallback resolution using dns-sd command
-    private func resolveServiceViaDNSSD(name: String, type: String, domain: String, serviceType: String) {
+    private func resolveServiceViaDNSSD(name: String, type: String, domain: String, resolved: (String, Int) -> Void) {
         // Service type should only contain alphanumeric, underscore, hyphen, period
         let safeType = type.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }
         let safeDomain = domain.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }
@@ -1042,29 +847,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
             logger: logger
         )
 
-        // Parse output for host info
-        // Example: "hostname.local.:5900"
-        let lines = output.split(separator: "\n")
-        if let advertisedIP = Self.advertisedIPAddress(in: output),
-           NetworkUtils.lanInterfaces().contains(where: { $0.contains(advertisedIP) }) {
-            let service = mapServiceType(serviceType)
-            DispatchQueue.main.async { [weak self] in
-                self?.addOrUpdateDevice(name: name, ipAddress: advertisedIP, port: 5900, service: service)
-            }
-            return
-        }
-
-        for line in lines {
-            let lineStr = String(line)
-            if lineStr.contains("can be reached at") {
-                // Extract hostname
-                if let hostRange = lineStr.range(of: "[a-zA-Z0-9-]+\\.local\\.", options: .regularExpression) {
-                    let hostname = String(lineStr[hostRange])
-                    // Resolve hostname to IP
-                    resolveHostname(hostname, name: name, serviceType: serviceType)
-                }
-            }
-        }
+        if let ip = Self.resolvedLANAddress(in: output, port: 5900) { resolved(ip, 5900) }
     }
 
     static func advertisedIPAddress(in dnsSdOutput: String) -> String? {
@@ -1080,46 +863,24 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
         return NetworkUtils.preferredAddress([value] + addresses.map(\.address))
     }
 
-    /// Resolve a hostname to IP address
-    private func resolveHostname(_ hostname: String, name: String, serviceType: String) {
-        let cleanHostname = hostname.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-
-        let candidates = ConnectionResolver.blockingGetaddrinfo(hostname: cleanHostname, port: 5900)
-        guard let ipAddress = NetworkUtils.preferredAddress(candidates.map(\.address)) else { return }
-
-        let service = mapServiceType(serviceType)
-        DispatchQueue.main.async { [weak self] in
-            self?.addOrUpdateDevice(name: name, ipAddress: ipAddress, port: 5900, service: service)
-        }
-    }
-
-    private func extractIPAddress(from endpoint: NWEndpoint, name: String, serviceType: String) {
+    private func extractIPAddress(from endpoint: NWEndpoint, resolved: @escaping (String, Int) -> Void) {
         guard case .hostPort(let host, let port) = endpoint else { return }
 
         let portNumber = Int(port.rawValue)
-        let service = mapServiceType(serviceType)
-
         switch host {
         case .ipv4(let addr):
-            let ipAddress = cleanIPAddress("\(addr)")
-            DispatchQueue.main.async { [weak self] in
-                self?.addOrUpdateDevice(name: name, ipAddress: ipAddress, port: portNumber, service: service)
-            }
+            resolved(cleanIPAddress("\(addr)"), portNumber)
         case .ipv6(let addr):
             // Only use IPv6 if it's not a link-local address
             let ipAddress = cleanIPAddress("\(addr)")
             if !ipAddress.hasPrefix("fe80") {
-                DispatchQueue.main.async { [weak self] in
-                    self?.addOrUpdateDevice(name: name, ipAddress: ipAddress, port: portNumber, service: service)
-                }
+                resolved(ipAddress, portNumber)
             }
         case .name(let hostname, _):
             // Resolve hostname to IP address
             resolveHostnameToIP(hostname) { [weak self] resolvedIP in
                 if let ip = resolvedIP {
-                    DispatchQueue.main.async {
-                        self?.addOrUpdateDevice(name: name, ipAddress: self?.cleanIPAddress(ip) ?? ip, port: portNumber, service: service)
-                    }
+                    resolved(self?.cleanIPAddress(ip) ?? ip, portNumber)
                 }
             }
         @unknown default:
@@ -1297,20 +1058,25 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
     /// ("Eli") took out every machine that embedded it. Now: exact normalized
     /// name match, remove only the specific service, and drop the device only
     /// when nothing remains and it is not a peer.
-    private func handleDeviceRemoved(_ result: NWBrowser.Result) {
-        guard case .service(let name, let type, _, _) = result.endpoint else { return }
-        guard let removedService = mapServiceType(type) else { return }
-
+    private func removeService(_ removedService: DiscoveredDevice.ServiceType, name: String) {
         let normalizedRemoved = normalizeName(name)
         var changed = false
 
         deviceCacheLock.lock()
         for (key, var device) in deviceCache {
-            let matches = normalizeName(device.name) == normalizedRemoved
-                || normalizeName(device.hostname) == normalizedRemoved
+            let matches: Bool
+            if removedService == .localCast, let instance = device.localCastInstance {
+                matches = instance == name
+            } else {
+                matches = normalizeName(device.name) == normalizedRemoved || normalizeName(device.hostname) == normalizedRemoved
+            }
             guard matches, device.services.contains(removedService) else { continue }
 
             device.services.remove(removedService)
+            if removedService == .localCast {
+                device.localCastInstance = nil
+                device.localCastAuthRequired = nil
+            }
             if device.services.isEmpty && !device.isTidalDriftPeer {
                 deviceCache.removeValue(forKey: key)
             } else {
@@ -1445,6 +1211,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
             base.lastSeen = max(base.lastSeen, other.lastSeen)
             if base.peerId == nil { base.peerId = other.peerId }
             if base.localCastAuthRequired == nil { base.localCastAuthRequired = other.localCastAuthRequired }
+            if base.localCastInstance == nil { base.localCastInstance = other.localCastInstance }
             if base.savedCredentialRef == nil { base.savedCredentialRef = other.savedCredentialRef }
             if base.peerModelName == nil { base.peerModelName = other.peerModelName }
             if base.peerModelIdentifier == nil { base.peerModelIdentifier = other.peerModelIdentifier }
@@ -1855,98 +1622,6 @@ class NetworkDiscoveryService: NSObject, ObservableObject, NetServiceBrowserDele
                 return name.replacingOccurrences(of: ".local", with: "")
             }
         }
-        return nil
-    }
-
-    // MARK: - NetServiceBrowserDelegate (for LocalCast UDP discovery)
-
-    private var discoveredLocalCastServices: [NetService] = []
-
-    func netServiceBrowserWillSearch(_ browser: NetServiceBrowser) {
-        logger.info("🌊 NetServiceBrowser: Started searching for LocalCast services")
-    }
-
-    func netServiceBrowserDidStopSearch(_ browser: NetServiceBrowser) {
-        logger.info("🌊 NetServiceBrowser: Stopped searching")
-    }
-
-    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String : NSNumber]) {
-        logger.error("🌊 NetServiceBrowser: Failed to search - \(errorDict)")
-    }
-
-    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
-        logger.info("🌊 NetServiceBrowser: Found LocalCast service '\(service.name)' type:\(service.type)")
-
-        // Store and resolve the service
-        discoveredLocalCastServices.append(service)
-        service.delegate = self
-        service.resolve(withTimeout: 10.0)
-
-        // Also try to match by name immediately
-        markDeviceAsLocalCastHost(name: service.name, authRequired: nil)
-    }
-
-    func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
-        logger.info("🌊 NetServiceBrowser: LocalCast service removed '\(service.name)'")
-        discoveredLocalCastServices.removeAll { $0.name == service.name }
-
-        // TODO: Could remove LocalCast capability from device, but leave for now
-    }
-
-    // MARK: - NetServiceDelegate (for LocalCast service resolution)
-
-    func netServiceDidResolveAddress(_ sender: NetService) {
-        logger.info("🌊 NetService: Resolved '\(sender.name)' - host: \(sender.hostName ?? "nil"), port: \(sender.port)")
-
-        // Get IP addresses from the resolved addresses
-        if let addresses = sender.addresses {
-            for addressData in addresses {
-                if let ipAddress = extractIPAddress(from: addressData) {
-                    logger.info("🌊 NetService: LocalCast '\(sender.name)' at IP: \(ipAddress)")
-
-                    DispatchQueue.main.async { [weak self] in
-                        self?.addLocalCastToDevice(ipAddress: ipAddress, name: sender.name, authRequired: nil)
-                    }
-                }
-            }
-        }
-
-        // Also try hostname resolution
-        if let hostname = sender.hostName?.replacingOccurrences(of: ".local.", with: "") {
-            resolveHostnameAndMarkLocalCast(hostname, originalName: sender.name, authRequired: nil)
-        }
-    }
-
-    func netService(_ sender: NetService, didNotResolve errorDict: [String : NSNumber]) {
-        logger.error("🌊 NetService: Failed to resolve '\(sender.name)' - \(errorDict)")
-    }
-
-    /// Extract IPv4 address from sockaddr data
-    private func extractIPAddress(from addressData: Data) -> String? {
-        var storage = sockaddr_storage()
-        addressData.withUnsafeBytes { bytes in
-            let sockaddrPointer = bytes.baseAddress?.assumingMemoryBound(to: sockaddr.self)
-            if let sockaddr = sockaddrPointer {
-                memcpy(&storage, sockaddr, min(addressData.count, MemoryLayout<sockaddr_storage>.size))
-            }
-        }
-
-        // Check for IPv4
-        if storage.ss_family == UInt8(AF_INET) {
-            var addr = withUnsafePointer(to: &storage) {
-                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-            }
-            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            inet_ntop(AF_INET, &addr.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN))
-            let ip = String(cString: buffer)
-
-            // Skip localhost
-            if ip.hasPrefix("127.") {
-                return nil
-            }
-            return ip
-        }
-
         return nil
     }
 }

@@ -389,19 +389,16 @@ class TidalDriftPeerService: NSObject, ObservableObject {
     func restartAdvertising() {
         stopAdvertising()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            guard AppState.shared.settings.peerDiscoveryEnabled else { return }
             self.startAdvertising()
         }
     }
     
-    /// Full restart of advertising and discovery, e.g. after a network change.
-    func restartAll() {
-        Self.log("🔄 Full restart: network change or recovery")
-        stopAdvertising()
+    /// The watchdog may already have rebound the beacon. Reuse its snapshot.
+    func refreshForLANChange() {
+        refreshAdvertisements()
         stopDiscovery()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.startAdvertising()
-            self?.startDiscovery()
-        }
+        startDiscovery()
     }
     
     private func createTXTRecord() -> NWTXTRecord {
@@ -506,6 +503,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         process.standardError = FileHandle.nullDevice
         
         browseOutputPipe = pipe
+        let lines = DiscoveryLineBuffer()
         
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -515,8 +513,11 @@ class TidalDriftPeerService: NSObject, ObservableObject {
                 handle.readabilityHandler = nil
                 return
             }
-            guard let output = String(data: data, encoding: .utf8) else { return }
-            self?.parseBrowseOutput(output)
+            for line in lines.append(data) {
+                guard let event = BonjourParsing.BrowseEvent(line, type: "_tidaldrift._tcp."),
+                      event.added, event.onLAN else { continue }
+                self?.resolveServiceViaDnsSd(name: event.name)
+            }
         }
         
         do {
@@ -624,40 +625,6 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         }
     }
     
-    private func parseBrowseOutput(_ output: String) {
-        // Parse dns-sd -B output format:
-        // Timestamp     A/R    Flags  if Domain               Service Type         Instance Name
-        // 21:22:27.364  Add        3   1 local.               _tidaldrift._tcp.    Eli's-MacBook-Pro
-        
-        let lines = output.components(separatedBy: "\n")
-        for line in lines {
-            // Skip header lines and empty lines
-            if line.contains("Browsing for") || line.contains("DATE:") || 
-               line.contains("Timestamp") || line.contains("STARTING") || line.trimmingCharacters(in: .whitespaces).isEmpty {
-                continue
-            }
-            
-            // Check if this is an "Add" line
-            if line.contains("Add") {
-                // Extract the instance name (last column)
-                let components = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if components.count >= 7 {
-                    // Instance name is everything after the service type
-                    let serviceTypeIndex = components.firstIndex { $0.contains("_tidaldrift") }
-                    if let idx = serviceTypeIndex, idx + 1 < components.count {
-                        let instanceName = components[(idx + 1)...].joined(separator: " ")
-                        
-                        let isSelf = instanceName == advertisedName
-                        Self.log("🔎 Discovered via dns-sd: '\(instanceName)'\(isSelf ? " (self)" : "")")
-                        
-                        // Resolve the service to get IP
-                        resolveServiceViaDnsSd(name: instanceName)
-                    }
-                }
-            }
-        }
-    }
-    
     private var resolveProcesses: [String: Process] = [:]
     private var resolvePipes: [String: Pipe] = [:]
     private let resolveLock = NSLock()  // Thread-safe access to resolve dictionaries
@@ -703,16 +670,17 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         do {
             try process.run()
             DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
-                self?.cleanupResolve(name: name)
+                self?.cleanupResolve(name: name, process: process)
             }
         } catch {
             Self.log("❌ Failed to resolve \(name): \(error)")
-            cleanupResolve(name: name)
+            cleanupResolve(name: name, process: process)
         }
     }
     
-    private func cleanupResolve(name: String) {
+    private func cleanupResolve(name: String, process: Process) {
         resolveLock.lock()
+        guard resolveProcesses[name] === process else { resolveLock.unlock(); return }
         
         // Remove handler before terminating
         resolvePipes[name]?.fileHandleForReading.readabilityHandler = nil
@@ -852,7 +820,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
                     self.lookupLock.unlock()
                     
                     // Clean up
-                    self.cleanupLookup(name: name)
+                    self.cleanupLookup(name: name, process: process)
                     
                     // Add the discovered peer
                     self.addDiscoveredPeer(name: name, ip: ip)
@@ -864,16 +832,17 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         do {
             try process.run()
             DispatchQueue.global().asyncAfter(deadline: .now() + 8) { [weak self] in
-                self?.cleanupLookup(name: name)
+                self?.cleanupLookup(name: name, process: process)
             }
         } catch {
             Self.log("❌ Failed to lookup IP for \(hostname): \(error)")
-            cleanupLookup(name: name)
+            cleanupLookup(name: name, process: process)
         }
     }
     
-    private func cleanupLookup(name: String) {
+    private func cleanupLookup(name: String, process: Process) {
         lookupLock.lock()
+        guard lookupProcesses[name] === process else { lookupLock.unlock(); return }
         
         // Remove handler before terminating
         lookupPipes[name]?.fileHandleForReading.readabilityHandler = nil

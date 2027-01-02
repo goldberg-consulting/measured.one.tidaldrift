@@ -32,6 +32,8 @@ struct DiscoveredDevice: Identifiable, Codable, Hashable {
     /// Advertised LocalCast auth requirement from Bonjour TXT (`auth=1/0`).
     /// nil means unknown (older hosts or unresolved TXT).
     var localCastAuthRequired: Bool?
+    /// The service may have a different name from the computer it resolved to.
+    var localCastInstance: String?
     
     // TidalDrift peer info (if running on remote machine)
     var isTidalDriftPeer: Bool

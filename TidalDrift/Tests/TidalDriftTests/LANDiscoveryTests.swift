@@ -7,6 +7,40 @@ final class LANDiscoveryTests: XCTestCase {
     let ethernet = NetworkUtils.Adapter(name: "en3", endpoint: .init(address: "10.1.0.2", kind: .ethernet), mask: "255.255.255.0")
     let vpn = NetworkUtils.Adapter(name: "utun4", endpoint: .init(address: "10.10.0.1", kind: .other), mask: "255.255.0.0")
 
+    func testOnlyLANChangesTriggerReset() {
+        var changes = NetworkDiscoveryService.LANChanges()
+        XCTAssertFalse(changes.update([wifi]))
+        XCTAssertFalse(changes.update([wifi, vpn]))
+        XCTAssertTrue(changes.update([ethernet, wifi, vpn]))
+        XCTAssertFalse(changes.update([ethernet, wifi]))
+        XCTAssertTrue(changes.update([.init(name: "en1", endpoint: wifi.endpoint, mask: wifi.mask)]))
+        XCTAssertTrue(changes.update([vpn]))
+        XCTAssertFalse(changes.update([]))
+        XCTAssertTrue(changes.update([wifi]))
+    }
+
+    func testRemovalWaitsForLastInterfaceAndInvalidatesInflightLookup() throws {
+        func event(_ action: String, _ index: Int) throws -> BonjourParsing.BrowseEvent {
+            try XCTUnwrap(.init("12:34:56.789  \(action)  2   \(index) local. _tidaldrift-cast._udp.   Add Studio",
+                                type: "_tidaldrift-cast._udp."))
+        }
+        var lookups = NetworkDiscoveryService.Lookups()
+        let add = try event("Add", 1)
+        XCTAssertEqual(add.name, "Add Studio")
+        guard case .resolve(let token) = lookups.localCast(add) else { return XCTFail("First add did not resolve") }
+        XCTAssertEqual(try lookups.localCast(event("Add", 2)), .ignore)
+        XCTAssertEqual(try lookups.localCast(event("Rmv", 1)), .ignore)
+        XCTAssertTrue(lookups.current(token, for: add.name))
+        XCTAssertEqual(try lookups.localCast(event("Rmv", 2)), .withdraw)
+        guard case .resolve = lookups.localCast(add) else { return XCTFail("Re-add dropped by cooldown") }
+        XCTAssertFalse(lookups.current(token, for: add.name))
+        XCTAssertTrue(lookups.allow("ssh|Studio"))
+        XCTAssertFalse(lookups.allow("ssh|Studio"))
+        lookups = .init()
+        XCTAssertTrue(lookups.allow("ssh|Studio"))
+        guard case .resolve = lookups.localCast(add) else { return XCTFail("New LAN inherited cooldown") }
+    }
+
     func testPrefersSameSubnetAcrossRealNetmaskAndIgnoresTunnel() {
         let candidates = ["10.10.0.20", "192.168.6.4", "192.168.5.4"]
         XCTAssertEqual(NetworkUtils.preferredAddress(candidates, on: [vpn, wifi]), "192.168.5.4")
