@@ -705,8 +705,8 @@ class LocalCastService: ObservableObject {
         return sanitized.isEmpty ? fallbackName : sanitized
     }
 
-    nonisolated static func advertisementArguments(for spec: AdvertisementSpec) -> [String] {
-        var args = [
+    nonisolated static func advertisementArguments(for spec: AdvertisementSpec, lanInterface: String? = nil) -> [String] {
+        var args = (lanInterface.map { ["-i", $0] } ?? []) + [
             "-R", spec.displayName, spec.serviceType, "local.", "\(spec.port)",
             "version=\(spec.appVersion)",
             "codec=\(spec.codec == .hevc ? "hevc" : "h264")",
@@ -740,7 +740,15 @@ class LocalCastService: ObservableObject {
         stopAdvertisement()
         if resetFailureCount { advertisementFailedAttempts = 0 }
 
-        let ip = MetalTrust.shared.current?.source ?? ""
+        guard let route = MetalTrust.shared.current else { return }
+        let ip = route.source
+        // Preserve the existing opt-in tunnel advert. A stale LAN route
+        // must never fall back to an all-interface registration.
+        if !route.tunnel {
+            guard NetworkUtils.lanInterfaces().contains(where: {
+                $0.name == route.interface && $0.endpoint.address == ip
+            }) else { return }
+        }
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let spec = AdvertisementSpec(
             displayName: displayName, serviceType: serviceType, port: port,
@@ -750,7 +758,7 @@ class LocalCastService: ObservableObject {
         )
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
-        process.arguments = Self.advertisementArguments(for: spec)
+        process.arguments = Self.advertisementArguments(for: spec, lanInterface: route.tunnel ? nil : route.interface)
         let pipe = attachAdvertisementPipe(to: process, displayName: displayName)
 
         advertisementRegistered = false

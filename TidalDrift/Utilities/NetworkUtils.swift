@@ -88,12 +88,37 @@ struct NetworkUtils {
     }
     
     static func getLocalIPAddress() -> String? {
-        localNetworkAddresses().first { $0.kind != .other }?.address
+        lanInterfaces().first?.endpoint.address
     }
 
-    /// Active IPv4 adapters, with their actual SystemConfiguration media type.
-    /// Excludes loopback and inactive interfaces; preserves VPN routes as fallback.
+    struct Adapter: Equatable {
+        let name: String
+        let endpoint: DeviceNetworkAddress
+        let mask: String
+
+        var isLAN: Bool {
+            name.hasPrefix("en") && !name.dropFirst(2).isEmpty &&
+                name.dropFirst(2).allSatisfy(\.isNumber) && endpoint.kind != .other
+        }
+
+        func contains(_ address: String) -> Bool {
+            isLAN && !address.utf8.contains(0) &&
+                LocalLink.Subnet(address: endpoint.address, mask: mask).contains(address)
+        }
+    }
+
+    /// Stable across tunnel churn. Include BSD names so switching adapters at
+    /// the same address rebinds Bonjour to the new interface.
+    static func lanInterfaces() -> [Adapter] {
+        adapters().filter(\.isLAN)
+    }
+
+    /// Keep all local addresses for self-exclusion, including tunnels.
     static func localNetworkAddresses() -> [DeviceNetworkAddress] {
+        adapters().map(\.endpoint)
+    }
+
+    private static func adapters() -> [Adapter] {
         var kinds: [String: DeviceNetworkAddress.Kind] = [:]
         if let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
             for interface in interfaces {
@@ -106,7 +131,7 @@ struct NetworkUtils {
         var first: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&first) == 0 else { return [] }
         defer { freeifaddrs(first) }
-        var result: [DeviceNetworkAddress] = []
+        var result: [Adapter] = []
         var current = first
         while let pointer = current {
             defer { current = pointer.pointee.ifa_next }
@@ -121,13 +146,22 @@ struct NetworkUtils {
                               socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = String(cString: host)
             guard ip != "0.0.0.0" else { continue }
-            let kind = kinds[String(cString: interface.ifa_name)] ?? .other
-            result.append(DeviceNetworkAddress(address: ip, kind: kind))
+            let name = String(cString: interface.ifa_name)
+            let endpoint = DeviceNetworkAddress(address: ip, kind: kinds[name] ?? .other)
+            var mask = ""
+            if let netmask = interface.ifa_netmask {
+                var bits = UnsafeRawPointer(netmask).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                if inet_ntop(AF_INET, &bits, &host, socklen_t(host.count)) != nil {
+                    mask = String(cString: host)
+                }
+            }
+            result.append(Adapter(name: name, endpoint: endpoint, mask: mask))
         }
         let priority: [DeviceNetworkAddress.Kind: Int] = [.ethernet: 0, .wifi: 1, .other: 2]
         return result.sorted {
-            if $0.kind != $1.kind { return priority[$0.kind]! < priority[$1.kind]! }
-            return $0.address < $1.address
+            if $0.endpoint.kind != $1.endpoint.kind { return priority[$0.endpoint.kind]! < priority[$1.endpoint.kind]! }
+            if $0.endpoint.address != $1.endpoint.address { return $0.endpoint.address < $1.endpoint.address }
+            return $0.name < $1.name
         }
     }
 
@@ -163,6 +197,7 @@ struct NetworkUtils {
     }
     
     static func isValidIPAddress(_ string: String) -> Bool {
+        guard !string.utf8.contains(0) else { return false }
         var sin = sockaddr_in()
         var sin6 = sockaddr_in6()
         

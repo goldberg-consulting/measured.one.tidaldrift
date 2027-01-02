@@ -195,26 +195,31 @@ class TidalDriftPeerService: NSObject, ObservableObject {
     //      watchdog and helper stay responsive while the app is in the
     //      background, which is always for a menu-bar accessory.
 
-    private var dnssdProcess: Process?
-    private var advertisePipe: Pipe?
+    private final class Registration {
+        let process = Process()
+        let pipe = Pipe()
+        let launchedAt = Date()
+        var confirmed = false
+
+        func stop() {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            if process.isRunning { process.terminate() }
+        }
+    }
+
+    private var registrations: [String: Registration] = [:]
     private var advertiseMonitorTimer: Timer?
 
-    /// IP currently baked into the advertised TXT record (`ip=`).
-    private var advertisedIP: String?
-    /// True once dns-sd confirms "Name now registered and active" on stdout.
-    private var advertiseRegistered = false
-    /// When the current `dns-sd -R` process launched (registration grace window).
-    private var advertiseLaunchedAt: Date?
     /// Keeps the app out of App Nap while advertising (idle sleep still allowed).
     private var advertiseActivity: NSObjectProtocol?
     private var sleepWakeObserved = false
 
     private static let advertiseWatchdogInterval: TimeInterval = 1
-    private var advertisedAddresses: [DeviceNetworkAddress] = []
+    private var advertisedLAN: [NetworkUtils.Adapter] = []
     private static let advertiseRegistrationGrace: TimeInterval = 3
 
     func startAdvertising() {
-        guard dnssdProcess == nil else {
+        guard advertiseActivity == nil else {
             Self.log("Already advertising, skipping")
             return
         }
@@ -227,15 +232,25 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             )
         }
         observeSleepWake()
-        launchAdvertiseProcess()
+        refreshAdvertisements()
         startAdvertiseMonitor()
     }
 
-    private func launchAdvertiseProcess() {
-        let currentAddresses = NetworkUtils.localNetworkAddresses()
-        let currentIP = currentAddresses.first?.address ?? "Unknown"
+    /// Register once per adapter, not per address alias. Older receivers
+    /// only read `ip=`, so put that interface's address first.
+    static func beaconArguments(for adapters: [NetworkUtils.Adapter]) -> [String: [String]] {
+        let lan = adapters.filter(\.isLAN)
+        var result: [String: [String]] = [:]
+        for link in lan where result[link.name] == nil {
+            let addresses = [link.endpoint] + lan.filter { $0 != link }.map(\.endpoint)
+            result[link.name] = ["ip=\(link.endpoint.address)", "addrs=\(DeviceNetworkAddress.txtValue(addresses))"]
+        }
+        return result
+    }
 
-        let process = Process()
+    private func launchAdvertiseProcess(interface: String, addresses: [String]) {
+        let registration = Registration()
+        let process = registration.process
         process.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
 
         let customName = AppState.shared.settings.tidalDriftDisplayName
@@ -249,23 +264,21 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             "uptime=\(Self.getUptimeHours())",
             "version=\(localInfo.tidalDriftVersion)",
             "screen=\(localInfo.screenSharingEnabled ? "1" : "0")",
-            "file=\(localInfo.fileSharingEnabled ? "1" : "0")",
-            "ip=\(currentIP)",
-            "addrs=\(DeviceNetworkAddress.txtValue(currentAddresses))"
-        ]
+            "file=\(localInfo.fileSharingEnabled ? "1" : "0")"
+        ] + addresses
         if !customName.isEmpty {
             txtParts.append("tdname=\(customName)")
         }
 
         let advName = advertisedName
-        var args = ["-R", advName, serviceType, "local.", "5959"]
+        var args = ["-i", interface, "-R", advName, serviceType, "local.", "5959"]
         args.append(contentsOf: txtParts)
         process.arguments = args
 
-        let pipe = Pipe()
+        let pipe = registration.pipe
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak registration] handle in
             let data = handle.availableData
             // EOF: the helper exited. Remove the handler so it does not spin on
             // empty reads; the watchdog relaunches with a fresh pipe.
@@ -277,24 +290,18 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             // dns-sd -R prints "Name now registered and active" once mDNSResponder
             // accepts the registration. Until then the ad is not actually live.
             if output.contains("registered and active") {
-                DispatchQueue.main.async { [weak self] in
-                    self?.advertiseRegistered = true
+                DispatchQueue.main.async { [weak self, weak registration] in
+                    guard let registration, self?.registrations[interface] === registration else { return }
+                    registration.confirmed = true
                     self?.isAdvertising = true
                 }
             }
         }
 
-        advertiseRegistered = false
-        advertiseLaunchedAt = Date()
-        advertisedIP = currentIP
-        advertisedAddresses = currentAddresses
-
         do {
             try process.run()
-            dnssdProcess = process
-            advertisePipe = pipe
-            Self.log("✅ dns-sd advertising: \(advName) on \(serviceType), ip=\(currentIP), \(txtParts.count) TXT fields")
-            DispatchQueue.main.async { self.isAdvertising = true }
+            registrations[interface] = registration
+            Self.log("dns-sd advertising \(serviceType) on \(interface)")
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
             Self.log("❌ Failed to start dns-sd: \(error)")
@@ -304,48 +311,41 @@ class TidalDriftPeerService: NSObject, ObservableObject {
     private func startAdvertiseMonitor() {
         advertiseMonitorTimer?.invalidate()
         DispatchQueue.main.async { [weak self] in
-            self?.advertiseMonitorTimer = Timer.scheduledTimer(
+            guard let self, self.advertiseActivity != nil else { return }
+            self.advertiseMonitorTimer = Timer.scheduledTimer(
                 withTimeInterval: Self.advertiseWatchdogInterval, repeats: true
             ) { [weak self] _ in
-                self?.checkAdvertiseHealth()
+                self?.refreshAdvertisements()
             }
         }
     }
 
-    /// Watchdog: restart the advertisement if the helper died, never confirmed
-    /// registration, or the local IP changed out from under the `ip=` TXT.
-    private func checkAdvertiseHealth() {
-        guard let proc = dnssdProcess else { return }
-
-        if !proc.isRunning {
-            Self.log("⚠️ Advertise process died (exit \(proc.terminationStatus)), restarting")
-            relaunchAdvertise()
-            return
+    /// Keep watching while offline, without ever spawning an unscoped helper.
+    private func refreshAdvertisements(force: Bool = false) {
+        guard advertiseActivity != nil else { return }
+        let lan = NetworkUtils.lanInterfaces()
+        if force || lan != advertisedLAN {
+            stopRegistrations()
+            advertisedLAN = lan
         }
-
-        if !advertiseRegistered,
-           let launched = advertiseLaunchedAt,
-           Date().timeIntervalSince(launched) > Self.advertiseRegistrationGrace {
-            Self.log("⚠️ Advertise registration unconfirmed after \(Int(Self.advertiseRegistrationGrace))s, restarting")
-            relaunchAdvertise()
-            return
+        for (name, fields) in Self.beaconArguments(for: lan) {
+            if let existing = registrations[name] {
+                if existing.process.isRunning &&
+                    (existing.confirmed || Date().timeIntervalSince(existing.launchedAt) <= Self.advertiseRegistrationGrace) {
+                    continue
+                }
+                registrations.removeValue(forKey: name)?.stop()
+            }
+            launchAdvertiseProcess(interface: name, addresses: fields)
         }
-
-        if NetworkUtils.localNetworkAddresses() != advertisedAddresses {
-            Self.log("Network adapters changed, refreshing advertisement and discovery")
-            relaunchAdvertise()
-            reconfirmKnownPeers()
-        }
+        if isAdvertising && !registrations.values.contains(where: \.confirmed) { isAdvertising = false }
     }
 
-    private func relaunchAdvertise() {
-        advertisePipe?.fileHandleForReading.readabilityHandler = nil
-        advertisePipe = nil
-        if let proc = dnssdProcess, proc.isRunning {
-            proc.terminate()
-        }
-        dnssdProcess = nil
-        launchAdvertiseProcess()
+    private func stopRegistrations() {
+        registrations.values.forEach { $0.stop() }
+        registrations.removeAll()
+        advertisedLAN = []
+        if isAdvertising { isAdvertising = false }
     }
 
     /// Re-register the advertisement on wake; sleep can drop the helper's
@@ -356,9 +356,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self, self.dnssdProcess != nil else { return }
-            Self.log("⏰ Woke from sleep — re-advertising")
-            self.relaunchAdvertise()
+            self?.refreshAdvertisements(force: true)
         }
     }
 
@@ -378,25 +376,13 @@ class TidalDriftPeerService: NSObject, ObservableObject {
         }
         netService = nil
 
-        advertisePipe?.fileHandleForReading.readabilityHandler = nil
-        advertisePipe = nil
-        if let process = dnssdProcess, process.isRunning {
-            process.terminate()
-            Self.log("Terminated dns-sd process")
-        }
-        dnssdProcess = nil
-        advertiseRegistered = false
-        advertisedIP = nil
-        advertiseLaunchedAt = nil
+        stopRegistrations()
 
         if let activity = advertiseActivity {
             ProcessInfo.processInfo.endActivity(activity)
             advertiseActivity = nil
         }
 
-        DispatchQueue.main.async {
-            self.isAdvertising = false
-        }
         Self.log("Stopped advertising")
     }
     
@@ -952,7 +938,7 @@ class TidalDriftPeerService: NSObject, ObservableObject {
             )
         }
         
-        peer.networkAddresses = isSelf ? NetworkUtils.localNetworkAddresses() : DeviceNetworkAddress.fromTXT(txt?["addrs"])
+        peer.networkAddresses = isSelf ? NetworkUtils.lanInterfaces().map(\.endpoint) : DeviceNetworkAddress.fromTXT(txt?["addrs"])
         peer.resolvedHostname = txt?["resolvedHost"]
         let updatedPeer = peer
         DispatchQueue.main.async {
