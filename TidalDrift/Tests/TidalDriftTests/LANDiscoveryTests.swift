@@ -30,11 +30,16 @@ final class LANDiscoveryTests: XCTestCase {
         guard case .resolve(let token) = lookups.localCast(add) else { return XCTFail("First add did not resolve") }
         XCTAssertEqual(try lookups.localCast(event("Add", 2)), .ignore)
         XCTAssertEqual(try lookups.localCast(event("Rmv", 1)), .ignore)
+        XCTAssertEqual(lookups.liveLocalCastNames, ["Add Studio"])
         XCTAssertTrue(lookups.current(token, for: add.name))
         XCTAssertEqual(try lookups.localCast(event("Rmv", 2)), .withdraw)
-        guard case .resolve = lookups.localCast(add) else { return XCTFail("Re-add dropped by cooldown") }
+        XCTAssertTrue(lookups.liveLocalCastNames.isEmpty)
+        guard case .resolve(let fresh) = lookups.localCast(add) else { return XCTFail("Re-add dropped by cooldown") }
         XCTAssertFalse(lookups.current(token, for: add.name))
         XCTAssertTrue(lookups.allow("ssh|Studio"))
+        XCTAssertEqual(lookups.endLocalCastBrowse(), ["Add Studio"])
+        XCTAssertFalse(lookups.current(fresh, for: add.name))
+        guard case .resolve = lookups.localCast(add) else { return XCTFail("Helper restart inherited cooldown") }
         XCTAssertFalse(lookups.allow("ssh|Studio"))
         lookups = .init()
         XCTAssertTrue(lookups.allow("ssh|Studio"))

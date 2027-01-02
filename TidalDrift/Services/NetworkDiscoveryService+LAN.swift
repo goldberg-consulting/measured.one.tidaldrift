@@ -44,6 +44,16 @@ extension NetworkDiscoveryService {
         }
 
         func current(_ token: UUID, for name: String) -> Bool { tokens[name] == token }
+
+        var liveLocalCastNames: Set<String> { Set(interfaces.keys) }
+
+        mutating func endLocalCastBrowse() -> Set<String> {
+            let names = liveLocalCastNames
+            for name in names { forget("_tidaldrift-cast._udp|\(name)") }
+            interfaces.removeAll()
+            tokens.removeAll()
+            return names
+        }
     }
 
     struct LANChanges {

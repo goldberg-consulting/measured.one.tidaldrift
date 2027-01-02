@@ -175,10 +175,12 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
             guard case .service(let name, _, _, _) = result.endpoint else { return nil }
             return name
         })
+        let castNames = lookups.liveLocalCastNames
         let now = Date()
         deviceCacheLock.lock()
         for (key, device) in deviceCache where !device.isTidalDriftPeer {
-            if advertisedNames.contains(where: { Self.localCastNameMatches($0, deviceName: device.name, hostname: device.hostname) }) {
+            if device.localCastInstance.map(castNames.contains) == true ||
+                advertisedNames.contains(where: { Self.localCastNameMatches($0, deviceName: device.name, hostname: device.hostname) }) {
                 deviceCache[key]?.lastSeen = now
             }
         }
@@ -322,6 +324,7 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
     /// the device cache or re-running a subnet scan.
     private func restartBrowsingPreservingCache() {
         guard isBrowsingActive else { return }
+        withdrawLocalCastSnapshot()
         stopServiceBrowsing()
         stopLocalCastBrowsing()
         startBrowsing()
@@ -428,6 +431,10 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
             let generation = self.localCastBrowseGeneration
             self.localCastBrowseLock.unlock()
             self.logger.warning("🌊 LocalCast browse exited (EOF); relaunching in 2s")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.browseGeneration == generation else { return }
+                self.withdrawLocalCastSnapshot()
+            }
             self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self else { return }
                 self.localCastBrowseLock.lock()
@@ -436,6 +443,13 @@ class NetworkDiscoveryService: NSObject, ObservableObject {
                 guard !stopped else { return }
                 self.startNetServiceBrowserForLocalCast(generation: generation)
             }
+        }
+    }
+
+    /// A replacement helper cannot deliver withdrawals from the old LAN.
+    private func withdrawLocalCastSnapshot() {
+        for name in lookups.endLocalCastBrowse() {
+            removeService(.localCast, name: name)
         }
     }
 
