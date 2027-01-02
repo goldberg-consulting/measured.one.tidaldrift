@@ -201,7 +201,14 @@ final class MetalTrust {
     private let lock = NSLock()
     private var route: MetalRoute?
     var current: MetalRoute? { lock.withLock { route } }
-    func update(_ value: MetalRoute?) { lock.withLock { route = value } }
+
+    func update(_ value: MetalRoute?) {
+        // Transport consumers compare entire snapshots. A display label is not
+        // part of routing trust; retain it only in the observable UI model.
+        var snapshot = value
+        snapshot?.network.name = nil
+        lock.withLock { route = snapshot }
+    }
 }
 
 @MainActor

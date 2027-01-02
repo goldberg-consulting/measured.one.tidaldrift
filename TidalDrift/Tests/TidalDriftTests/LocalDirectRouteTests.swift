@@ -56,10 +56,53 @@ final class LocalDirectRouteTests: XCTestCase {
         XCTAssertEqual(try runDaemon(arp: "", lookup: wrongMask, mode: "--remove"), "")
     }
 
+    func testUninstallContinuesIfJobAlreadyUnloadedButStopsIfStillLoaded() {
+        for (bootoutStatus, loadedChecks, exitCode) in [(0, 0, 0), (3, 0, 0), (36, 1, 0), (36, 3, 1)] {
+            let script = """
+            set -eu
+            print_calls=0
+            launchctl() {
+                case "$1" in
+                    bootout) return \(bootoutStatus) ;;
+                    print)
+                        print_calls=$((print_calls + 1))
+                        [ "$print_calls" -le \(loadedChecks) ]
+                        ;;
+                esac
+            }
+            sleep() { :; }
+            \(LocalDirectRouteService.unloadCommand)
+            printf 'continue uninstall'
+            """
+            let result = ShellExecutor.execute(executable: "/bin/bash", arguments: ["-c", script], timeout: 2)
+            XCTAssertEqual(result.exitCode, Int32(exitCode))
+            XCTAssertEqual(result.output, exitCode == 0 ? "continue uninstall" : "")
+        }
+    }
+
+    func testUninstallRechecksWhenMarkedRouteVanishesDuringDelete() throws {
+        let owned = nativeRoute.replacingOccurrences(of: "CLONING", with: "PROTO1,PROTO2")
+        for (afterDelete, exitCode) in [(noExactRoute, 0), (nativeRoute, 0), (owned, 1)] {
+            let result = try executeDaemon(arp: "", lookup: owned, mode: "--remove", lookupAfterFailedDelete: afterDelete)
+            XCTAssertEqual(result.exitCode, Int32(exitCode), result.output)
+            // A replacement or missing normal route belongs to macOS and the VPN.
+            XCTAssertEqual(result.output, "-n delete -net 192.168.4.0/23 -interface en7")
+        }
+    }
+
     private func runDaemon(
         arp: String, lookup: String, address: String = "192.168.5.44",
         mask: String = "0xfffffe00", mode: String = ""
     ) throws -> String {
+        let result = try executeDaemon(arp: arp, lookup: lookup, address: address, mask: mask, mode: mode)
+        XCTAssertEqual(result.exitCode, 0, result.output)
+        return result.output
+    }
+
+    private func executeDaemon(
+        arp: String, lookup: String, address: String = "192.168.5.44", mask: String = "0xfffffe00",
+        mode: String, lookupAfterFailedDelete: String? = nil
+    ) throws -> ShellExecutor.Result {
         let home = try XCTUnwrap(LocalDirectRouteService.HomeNetwork(route: route()))
         // Shell functions shadow every network command. This exercises the
         // generated script, with native awk, without touching the actual routes.
@@ -69,17 +112,22 @@ final class LocalDirectRouteTests: XCTestCase {
               '    inet \(address) netmask \(mask) broadcast 192.168.5.255'
         }
         arp() { printf '%s\\n' '\(arp)'; }
+        did_delete=false
         route() {
             if [ "$2" = get ]; then
-                printf '%s\\n' '\(lookup)'
+                if $did_delete; then
+                    printf '%s\\n' '\(lookupAfterFailedDelete ?? lookup)'
+                else
+                    printf '%s\\n' '\(lookup)'
+                fi
             else
                 printf '%s\\n' "$*"
+                did_delete=true
+                return \(lookupAfterFailedDelete == nil ? 0 : 1)
             fi
         }
         """
         let script = fixture + "\n" + LocalDirectRouteService.makeDaemonScript(home)
-        let result = ShellExecutor.execute(executable: "/bin/bash", arguments: ["-c", script, "--", mode], timeout: 2)
-        XCTAssertEqual(result.exitCode, 0, result.output)
-        return result.output
+        return ShellExecutor.execute(executable: "/bin/bash", arguments: ["-c", script, "--", mode], timeout: 2)
     }
 }

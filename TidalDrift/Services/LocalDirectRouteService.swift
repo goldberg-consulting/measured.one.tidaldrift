@@ -152,9 +152,7 @@ final class LocalDirectRouteService {
         let ok = await runAdmin("""
         set -eu
         export PATH=/usr/sbin:/sbin:/usr/bin:/bin
-        if launchctl print 'system/\(Self.label)' >/dev/null 2>&1; then
-            launchctl bootout 'system/\(Self.label)'
-        fi
+        \(Self.unloadCommand)
         if test -f '\(binPath)' && test ! -L '\(binPath)' &&
             test "$(stat -f '%u:%Sp' '\(binPath)')" = '0:-rwxr-xr-x' &&
             grep -Fxq '\(Self.scriptMarker)' '\(binPath)'; then
@@ -168,6 +166,21 @@ final class LocalDirectRouteService {
             logger.info("Direct routing disabled")
         }
         return ok
+    }
+
+    static var unloadCommand: String {
+        // A nonzero bootout is harmless if the job is already unloaded. Give
+        // a running tick time to exit, but never clean up while still loaded.
+        """
+        for attempt in 1 2 3; do
+            if launchctl bootout 'system/\(label)' 2>/dev/null ||
+                ! launchctl print 'system/\(label)' >/dev/null 2>&1; then
+                break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep 1
+        done
+        """
     }
 
     // MARK: - Daemon templates
@@ -193,9 +206,12 @@ final class LocalDirectRouteService {
 
         case "${1-}" in
           --remove)
-            # A user-requested uninstall may happen away from home. Delete
-            # only our marked route; the normal kernel/VPN route was never removed.
-            if exact_route 1; then route -n delete -net "$CIDR" -interface "$IFACE"; fi
+            # Remove only our override. The system might not have a connected
+            # subnet route underneath it yet; never install a new override on
+            # disable. Reconnecting the LAN lets macOS recreate its own route.
+            if exact_route 1; then
+              route -n delete -net "$CIDR" -interface "$IFACE" || ! exact_route 1
+            fi
             ;;
           "")
             home_subnet_present && gateway_mac_ok || exit 0
