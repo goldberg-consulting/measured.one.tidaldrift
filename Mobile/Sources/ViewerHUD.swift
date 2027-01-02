@@ -343,7 +343,7 @@ struct ViewerHUD: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(stream.hostName)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(stream.mode.title) · \(stream.viaVPN ? "VPN" : "LAN") · \(stream.address)\(stream.port != stream.mode.defaultPort ? ":\(stream.port)" : "")")
+                    Text("\(stream.mode == .metal ? "LocalCast" : stream.mode.title) · \(stream.viaVPN ? "VPN" : "LAN") · \(stream.address)\(stream.port != stream.mode.defaultPort ? ":\(stream.port)" : "")")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                 }
@@ -374,6 +374,15 @@ struct ViewerHUD: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if stream.control {
+                        Button("Show Gesture Guide") {
+                            showStats = false
+                            viewport.showsGestureGuide = true
+                        }
+                        .font(.caption.weight(.medium))
+                        .tint(.mint)
+                        .padding(.top, 4)
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -418,7 +427,7 @@ struct ViewerHUD: View {
         case .trackpad:
             return "Drag to move cursor · Tap to click · Hold & drag to drag · 2-finger tap right-click · 2-finger drag scroll · Pinch zoom · 3-finger drag pan · 2-finger double-tap Fit/2x."
         case .direct:
-            return "Tap to click · Hold or 2-finger tap right-click · Drag to move items · Pinch zoom · 2-finger drag pan (when zoomed) or scroll (at Fit) · 2-finger double-tap Fit/2x."
+            return "Tap to click · Hold or 2-finger tap right-click · Drag to move items · Pinch zoom · 2-finger drag pan (when zoomed) or scroll (at Fit) · 3-finger drag scroll (when zoomed) · 2-finger double-tap Fit/2x."
         }
     }
 
@@ -453,4 +462,82 @@ struct ViewerHUD: View {
             .frame(width: 1, height: 18)
             .padding(.horizontal, 2)
     }
+}
+
+/// Shows the gesture guide the first time remote control is available, and again on request.
+struct GestureGuideOverlay: View {
+    @ObservedObject var stream: RemoteSession
+    @ObservedObject var viewport: ViewportController
+    @Environment(\.scenePhase) private var phase
+    @AccessibilityFocusState private var titleFocused: Bool
+
+    private var ready: Bool { stream.live && stream.control && !stream.isReconnecting && phase == .active }
+
+    var body: some View {
+        ZStack {
+            if viewport.showsGestureGuide && stream.live {
+                Color.black.opacity(0.6)
+                    .ignoresSafeArea()
+                    .onTapGesture(perform: dismiss)
+                    .accessibilityHidden(true)
+                card
+            }
+        }
+        .onChange(of: ready, initial: true) { _, isReady in
+            if isReady, GestureGuide.claimFirstShowing() { viewport.showsGestureGuide = true }
+        }
+    }
+
+    private var card: some View {
+        VStack(spacing: 14) {
+            Text("\(viewport.touchMode.title) gestures")
+                .font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($titleFocused)
+            ViewThatFits(in: .vertical) {
+                rows
+                ScrollView { rows }
+            }
+            Text("Find these again in the connection stats.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button(action: dismiss) {
+                Text("Got It").font(.headline).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+        }
+        .padding(20)
+        .frame(maxWidth: 400)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(16)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape, dismiss)
+        .onAppear { titleFocused = true }
+    }
+
+    private var rows: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(GestureGuide.items(for: viewport.touchMode)) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Image(systemName: item.symbol)
+                        .foregroundStyle(.mint)
+                        .frame(width: 28)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.gesture).font(.subheadline.weight(.semibold))
+                        Text(item.action).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func dismiss() { viewport.showsGestureGuide = false }
 }

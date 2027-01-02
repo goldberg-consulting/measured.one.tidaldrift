@@ -47,3 +47,341 @@ struct MacKey: Equatable {
         return bytes
     }
 }
+
+extension MacKey {
+    /// The key for one character, with no length or modifier handling.
+    static func key(for character: Character) -> MacKey? { keys[character] }
+
+    static let letterCodes: Set<UInt16> = Set("abcdefghijklmnopqrstuvwxyz".compactMap { keys[$0]?.code })
+}
+
+// MARK: - Hardware keyboard
+
+/// Maps USB HID keyboard usages (the raw values of `UIKeyboardHIDUsage`) to Mac keys.
+enum HardwareKeyMap {
+    private static let codes: [Int: UInt16] = {
+        var map: [Int: UInt16] = [:]
+        func run(_ first: Int, _ list: [UInt16]) {
+            for (offset, code) in list.enumerated() { map[first + offset] = code }
+        }
+        // a-z
+        run(0x04, [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6])
+        // 1-9, 0
+        run(0x1E, [18, 19, 20, 21, 23, 22, 26, 28, 25, 29])
+        // Return, Escape, Delete, Tab, Space, - = [ ] \ # ; ' ` , . /
+        run(0x28, [36, 53, 51, 48, 49, 27, 24, 33, 30, 42, 42, 41, 39, 50, 43, 47, 44])
+        // F1-F12
+        run(0x3A, [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111])
+        // Home, Page Up, Forward Delete, End, Page Down, Right, Left, Down, Up
+        run(0x4A, [115, 116, 117, 119, 121, 124, 123, 125, 126])
+        // Keypad Enter, 1-9, 0, .
+        run(0x58, [36, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 47])
+        return map
+    }()
+
+    private static let keypadSymbols: [Int: Character] = [0x54: "/", 0x55: "*", 0x56: "-", 0x57: "+", 0x67: "="]
+
+    static func isModifier(_ usage: Int) -> Bool { (0xE0...0xE7).contains(usage) || usage == 0x39 }
+
+    static func physicalCode(for usage: Int) -> UInt16? { codes[usage] ?? keypadSymbols[usage].flatMap { MacKey.key(for: $0)?.code } }
+
+    /// Resolves a hardware press. `characters` and `base` mirror `UIKey.characters`
+    /// and `UIKey.charactersIgnoringModifiers`; they let other Latin layouts send
+    /// the character printed on the key. Returns nil for keys that are not forwarded.
+    static func key(usage: Int, characters: String = "", base: String = "",
+                    modifiers: UInt64 = 0, capsLock: Bool = false) -> MacKey? {
+        let chord = modifiers & (MacKey.command | MacKey.control | MacKey.option) != 0
+
+        if let symbol = keypadSymbols[usage], let key = MacKey.key(for: symbol) {
+            return MacKey(code: key.code, flags: key.flags | modifiers)
+        }
+        let physical = codes[usage]
+        let isTypingKey = (0x04...0x27).contains(usage) || (0x2D...0x38).contains(usage) || usage == 0x64
+        guard isTypingKey else { return physical.map { MacKey(code: $0, flags: modifiers) } }
+
+        let baseKey = printable(base)
+        if let baseKey, MacKey.letterCodes.contains(baseKey.code) {
+            let shifted = (modifiers & MacKey.shift != 0) != (capsLock && !chord)
+            return MacKey(code: baseKey.code, flags: (modifiers & ~MacKey.shift) | (shifted ? MacKey.shift : 0))
+        }
+        if !chord, let typed = printable(characters), !MacKey.letterCodes.contains(typed.code) {
+            return typed
+        }
+        if chord, let baseKey, modifiers & MacKey.shift == 0 || baseKey.flags == 0 {
+            return MacKey(code: baseKey.code, flags: baseKey.flags | modifiers)
+        }
+        guard let physical else { return nil }
+        let caps = capsLock && !chord && MacKey.letterCodes.contains(physical)
+        return MacKey(code: physical, flags: caps ? modifiers ^ MacKey.shift : modifiers)
+    }
+
+    private static func printable(_ text: String) -> MacKey? {
+        guard text.utf8.count == 1, let byte = text.utf8.first, (0x21...0x7E).contains(byte) else { return nil }
+        return MacKey.key(for: Character(UnicodeScalar(byte)))
+    }
+
+    /// Keys that should not auto-repeat while held.
+    static func repeats(_ key: MacKey) -> Bool {
+        if key.code == 53 { return false }
+        return !(key.flags & MacKey.command != 0 && [8, 9, 12, 13, 48, 49].contains(key.code))
+    }
+}
+
+/// Tracks forwarded hardware presses so each one gets exactly one release.
+struct HardwareKeyState {
+    struct Event: Equatable {
+        let key: MacKey
+        let down: Bool
+    }
+
+    private var held: [(usage: Int, key: MacKey)] = []
+
+    var isEmpty: Bool { held.isEmpty }
+
+    mutating func press(usage: Int, key: MacKey) -> [Event] {
+        var events = release(usage: usage)
+        // Two physical keys can map to one Mac key, such as Return and keypad Enter.
+        if let other = held.first(where: { $0.key.code == key.code }) {
+            events += release(usage: other.usage)
+        }
+        held.append((usage, key))
+        events.append(Event(key: key, down: true))
+        return events
+    }
+
+    mutating func release(usage: Int) -> [Event] {
+        guard let index = held.firstIndex(where: { $0.usage == usage }) else { return [] }
+        return [Event(key: held.remove(at: index).key, down: false)]
+    }
+
+    func repeated(usage: Int) -> Event? {
+        held.first { $0.usage == usage }.map { Event(key: $0.key, down: true) }
+    }
+
+    mutating func releaseAll() -> [Event] {
+        defer { held.removeAll() }
+        return held.reversed().map { Event(key: $0.key, down: false) }
+    }
+}
+
+// MARK: - On-screen keys
+
+/// On-screen modifiers: one tap applies to the next key, a double tap locks.
+struct ModifierLatch {
+    enum State { case off, once, locked }
+
+    static let doubleTapInterval: TimeInterval = 0.4
+
+    private(set) var once: UInt64 = 0
+    private(set) var locked: UInt64 = 0
+    private var lastTap: (flag: UInt64, time: TimeInterval)?
+
+    var active: UInt64 { once | locked }
+
+    func state(of flag: UInt64) -> State {
+        if locked & flag != 0 { return .locked }
+        return once & flag != 0 ? .once : .off
+    }
+
+    mutating func tap(_ flag: UInt64, at time: TimeInterval) {
+        defer { if state(of: flag) != .once { lastTap = nil } }
+        switch state(of: flag) {
+        case .off:
+            once |= flag
+            lastTap = (flag, time)
+        case .once:
+            once &= ~flag
+            if let lastTap, lastTap.flag == flag, (0...Self.doubleTapInterval).contains(time - lastTap.time) {
+                locked |= flag
+            }
+        case .locked:
+            locked &= ~flag
+        }
+    }
+
+    mutating func toggleLock(_ flag: UInt64) {
+        once &= ~flag
+        locked ^= flag
+        lastTap = nil
+    }
+
+    /// Returns the modifiers for one key press and clears the one-shot ones.
+    mutating func consume() -> UInt64 {
+        defer { once = 0; lastTap = nil }
+        return active
+    }
+}
+
+enum KeyRepeat {
+    static let delay: TimeInterval = 0.45
+    static let interval: TimeInterval = 0.06
+    /// Upper bound in case a release is never delivered.
+    static let limit = 400
+}
+
+struct MacShortcut: Identifiable, Equatable {
+    let label: String
+    let name: String
+    let key: MacKey
+    var id: String { label }
+
+    static let all: [MacShortcut] = [
+        MacShortcut(label: "⌘C", name: "Copy", key: MacKey(code: 8, flags: MacKey.command)),
+        MacShortcut(label: "⌘V", name: "Paste on Mac", key: MacKey(code: 9, flags: MacKey.command)),
+        MacShortcut(label: "⌘Tab", name: "Switch apps", key: MacKey(code: 48, flags: MacKey.command)),
+        MacShortcut(label: "⌘Space", name: "Spotlight", key: MacKey(code: 49, flags: MacKey.command))
+    ]
+}
+
+// MARK: - Paste
+
+/// Clipboard text validated in full and split into chunks before any of it is sent.
+struct PastePlan: Equatable {
+    enum Failure: Error, Equatable {
+        case empty, tooLong, unsupported
+
+        /// Fixed text only, so clipboard contents never appear in a message.
+        var message: String {
+            switch self {
+            case .empty: return "There is no text to paste."
+            case .tooLong: return "That text is too long to paste. The limit is \(PastePlan.maxBytes) bytes."
+            case .unsupported: return "Nothing was pasted. The text has characters that can’t be typed."
+            }
+        }
+    }
+
+    static let maxBytes = 1000
+    /// Each character costs two events. Small chunks stay inside the host's
+    /// strictest input limit of 120 events per second.
+    static let chunkBytes = 8
+    /// A single long character, such as a combined emoji, may fill a chunk of its own.
+    static let maxChunkBytes = 32
+    static let chunkInterval: TimeInterval = 0.2
+
+    let chunks: [String]
+
+    static func make(_ text: String, accepts: (String) -> Bool) -> Result<PastePlan, Failure> {
+        guard !text.isEmpty else { return .failure(.empty) }
+        guard text.utf8.prefix(maxBytes + 1).count <= maxBytes else { return .failure(.tooLong) }
+
+        var chunks: [String] = []
+        var current = ""
+        var size = 0
+        for character in text {
+            let bytes = character.utf8.count
+            guard bytes <= maxChunkBytes else { return .failure(.unsupported) }
+            if size + bytes > chunkBytes {
+                chunks.append(current)
+                current = ""
+                size = 0
+            }
+            current.append(character)
+            size += bytes
+        }
+        if !current.isEmpty { chunks.append(current) }
+        guard chunks.allSatisfy(accepts) else { return .failure(.unsupported) }
+        return .success(PastePlan(chunks: chunks))
+    }
+
+    static func acceptsMacKeys(_ chunk: String) -> Bool { MacKey.translate(chunk) != nil }
+}
+
+/// Sends a plan one chunk at a time and stops at the first refusal.
+enum PasteSender {
+    /// Returns true when every chunk was sent.
+    @MainActor
+    static func send(
+        _ plan: PastePlan,
+        wait: () async throws -> Void = { try await Task.sleep(nanoseconds: UInt64(PastePlan.chunkInterval * 1_000_000_000)) },
+        deliver: (String) -> Bool
+    ) async -> Bool {
+        for (index, chunk) in plan.chunks.enumerated() {
+            if index > 0 {
+                do { try await wait() } catch { return false }
+            }
+            guard !Task.isCancelled, deliver(chunk) else { return false }
+        }
+        return true
+    }
+}
+
+// MARK: - Pointer
+
+/// Limits pointer hover traffic while keeping the final position.
+struct PointerThrottle {
+    static let interval: TimeInterval = 1.0 / 60
+    private var last: TimeInterval = -.infinity
+
+    /// Returns 0 when the move may go now, otherwise how long to wait.
+    mutating func delay(at time: TimeInterval) -> TimeInterval {
+        let elapsed = time - last
+        if elapsed >= Self.interval || elapsed < 0 {
+            last = time
+            return 0
+        }
+        return Self.interval - elapsed
+    }
+}
+
+enum PointerScroll {
+    /// Screen Sharing turns every 14 points into one wheel step.
+    static let wheelStep = 14.0
+    static let maxDelta = 2000.0
+
+    static func bounded(_ value: Double) -> Double {
+        value.isFinite ? min(max(value, -maxDelta), maxDelta) : 0
+    }
+
+    /// Rounds a mouse-wheel tick up to whole steps so one notch always scrolls.
+    static func wheel(_ value: Double) -> Double {
+        let value = bounded(value)
+        guard value != 0 else { return 0 }
+        return (value < 0 ? -1 : 1) * max(1, (abs(value) / wheelStep).rounded()) * wheelStep
+    }
+}
+
+// MARK: - Gesture guide
+
+enum GestureGuide {
+    static let seenKey = "viewerGestureGuideSeen.v1"
+
+    struct Item: Identifiable, Equatable {
+        let symbol: String
+        let gesture: String
+        let action: String
+        var id: String { gesture }
+    }
+
+    /// True only the first time it is called for these defaults.
+    static func claimFirstShowing(in defaults: UserDefaults = .standard) -> Bool {
+        guard !defaults.bool(forKey: seenKey) else { return false }
+        defaults.set(true, forKey: seenKey)
+        return true
+    }
+
+    static func items(for mode: TouchInputMode) -> [Item] {
+        let zoom = Item(symbol: "arrow.up.left.and.arrow.down.right", gesture: "Pinch or two-finger double-tap", action: "Zoom")
+        let keyboard = Item(symbol: "keyboard", gesture: "Keyboard button", action: "Type, paste, and use shortcuts")
+        switch mode {
+        case .direct:
+            return [
+                Item(symbol: "hand.tap", gesture: "Tap", action: "Click"),
+                Item(symbol: "cursorarrow.click.2", gesture: "Two-finger tap or hold", action: "Right-click"),
+                Item(symbol: "hand.draw", gesture: "Drag", action: "Move items"),
+                Item(symbol: "arrow.up.and.down", gesture: "Two-finger drag", action: "Scroll, or pan when zoomed in"),
+                Item(symbol: "hand.raised", gesture: "Three-finger drag", action: "Scroll while zoomed in"),
+                zoom, keyboard
+            ]
+        case .trackpad:
+            return [
+                Item(symbol: "hand.draw", gesture: "Drag", action: "Move the cursor"),
+                Item(symbol: "hand.tap", gesture: "Tap", action: "Click"),
+                Item(symbol: "cursorarrow.click.2", gesture: "Two-finger tap", action: "Right-click"),
+                Item(symbol: "hand.point.up.left", gesture: "Hold, then drag", action: "Move items"),
+                Item(symbol: "arrow.up.and.down", gesture: "Two-finger drag", action: "Scroll"),
+                Item(symbol: "hand.raised", gesture: "Three-finger drag", action: "Pan while zoomed in. In Touch mode, three fingers scroll while zoomed in."),
+                zoom, keyboard
+            ]
+        }
+    }
+}

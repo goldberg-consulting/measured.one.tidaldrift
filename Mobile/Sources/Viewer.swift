@@ -136,6 +136,12 @@ struct Viewer: View {
                 },
                 onActivity: { scheduleHUDAutoHide() }
             )
+
+            HardwareKeyboardCapture(stream: stream, enabled: canType && !typing && !viewport.showsGestureGuide)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            GestureGuideOverlay(stream: stream, viewport: viewport)
         }
         .background(.black)
         .preferredColorScheme(.dark)

@@ -146,3 +146,23 @@ enum RFBKeyMap {
         return out.isEmpty ? nil : out
     }
 }
+
+extension RFBKeyMap {
+    /// Pasted text may hold printable Unicode, tabs, and line breaks. Other control
+    /// characters, invisible direction overrides, and unassigned code points are refused.
+    static func acceptsPaste(_ chunk: String) -> Bool {
+        for scalar in chunk.unicodeScalars {
+            switch scalar.value {
+            case 0x09, 0x0A, 0x0D: continue
+            case 0x202A...0x202E, 0x2066...0x2069: return false
+            default: break
+            }
+            switch scalar.properties.generalCategory {
+            case .control, .privateUse, .surrogate, .unassigned, .lineSeparator, .paragraphSeparator:
+                return false
+            default: break
+            }
+        }
+        return events(forText: chunk) != nil
+    }
+}

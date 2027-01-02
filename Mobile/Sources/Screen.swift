@@ -65,6 +65,8 @@ final class ViewportController: ObservableObject {
         }
     }
 
+    @Published var showsGestureGuide = false
+
     fileprivate var onApplyPreset: ((ZoomPreset) -> Void)?
     fileprivate var onRevealCursor: (() -> Void)?
     fileprivate var onTouchModeChanged: ((TouchInputMode) -> Void)?
@@ -144,6 +146,10 @@ struct MacScreen: UIViewRepresentable {
         view.syncControlState()
     }
 
+    static func dismantleUIView(_ view: Display, coordinator: ()) {
+        view.releaseTransientInputs()
+    }
+
     final class Display: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         let stream: RemoteSession
         private let controller: ViewportController
@@ -168,6 +174,14 @@ struct MacScreen: UIViewRepresentable {
         private var lastPinchCentroid: CGPoint = .zero
         private var lastLongPressLocation: CGPoint = .zero
         private var wasControlEnabled = false
+
+        private var pointerTouch: UITouch?
+        private var pointerRightButton = false
+        private var hoverThrottle = PointerThrottle()
+        private var pendingHover: DispatchWorkItem?
+        private var pointerScrollGesture: UIPanGestureRecognizer!
+        private var wheelScrollGesture: UIPanGestureRecognizer!
+        private var pinchFromTrackpad = false
 
         private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
         private let cursorOverlay = CursorOverlayView()
@@ -259,7 +273,10 @@ struct MacScreen: UIViewRepresentable {
             updateCursorVisual()
         }
 
-        private func releaseTransientInputs() {
+        fileprivate func releaseTransientInputs() {
+            pendingHover?.cancel()
+            pendingHover = nil
+            releasePointerButton()
             if activeDirectDrag || activeTrackpadDrag {
                 stream.mouseUp(at: cursorNormalized, right: false)
                 activeDirectDrag = false
@@ -342,9 +359,28 @@ struct MacScreen: UIViewRepresentable {
             ] {
                 addGestureRecognizer(gesture)
             }
+
+            let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+            addGestureRecognizer(hover)
+
+            // These recognizers take scroll events only; touches stay with the gestures above.
+            pointerScrollGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePointerScroll(_:)))
+            pointerScrollGesture.allowedScrollTypesMask = .continuous
+            wheelScrollGesture = UIPanGestureRecognizer(target: self, action: #selector(handleWheelScroll(_:)))
+            wheelScrollGesture.allowedScrollTypesMask = .discrete
+            for gesture in [pointerScrollGesture!, wheelScrollGesture!] {
+                gesture.allowedTouchTypes = []
+                gesture.delegate = self
+                addGestureRecognizer(gesture)
+            }
         }
 
         // MARK: - UIGestureRecognizerDelegate
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // With control, mouse and trackpad clicks go straight to the touch handlers below.
+            !(touch.type == .indirectPointer && stream.control)
+        }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
@@ -401,6 +437,149 @@ struct MacScreen: UIViewRepresentable {
             }
         }
 
+        // MARK: - Mouse and trackpad
+
+        @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+            guard stream.control, pointerTouch == nil, !activeDirectDrag, !activeTrackpadDrag else { return }
+            switch gesture.state {
+            case .began, .changed:
+                guard let point = viewport.viewportToNormalized(gesture.location(in: self)) else { return }
+                movePointer(to: point)
+            default:
+                flushHover()
+            }
+        }
+
+        private func movePointer(to point: CGPoint) {
+            cursorNormalized = point
+            updateCursorVisual()
+            let wait = hoverThrottle.delay(at: CACurrentMediaTime())
+            if wait == 0 {
+                pendingHover?.cancel()
+                pendingHover = nil
+                stream.moveMouse(to: point)
+            } else if pendingHover == nil {
+                let work = DispatchWorkItem { [weak self] in self?.flushHover() }
+                pendingHover = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+            }
+        }
+
+        private func flushHover() {
+            guard let work = pendingHover else { return }
+            work.cancel()
+            pendingHover = nil
+            if stream.control { stream.moveMouse(to: cursorNormalized) }
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard stream.control, let touch = touches.first(where: { $0.type == .indirectPointer }) else {
+                super.touchesBegan(touches, with: event)
+                return
+            }
+            guard pointerTouch == nil, !activeDirectDrag, !activeTrackpadDrag,
+                  let point = viewport.viewportToNormalized(touch.location(in: self)) else { return }
+            cancelMotion()
+            pendingHover?.cancel()
+            pendingHover = nil
+            onUserInteraction()
+            pointerTouch = touch
+            pointerRightButton = event?.buttonMask.contains(.secondary) ?? false
+            cursorNormalized = point
+            updateCursorVisual()
+            if controller.touchMode == .trackpad { cursorOverlay.setMouseDown(true) }
+            stream.mouseDown(at: point, right: pointerRightButton)
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard let touch = pointerTouch, touches.contains(touch) else {
+                super.touchesMoved(touches, with: event)
+                return
+            }
+            if let point = viewport.viewportToNormalized(touch.location(in: self), clampToBounds: true) {
+                movePointer(to: point)
+            }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard let touch = pointerTouch, touches.contains(touch) else {
+                super.touchesEnded(touches, with: event)
+                return
+            }
+            if let point = viewport.viewportToNormalized(touch.location(in: self), clampToBounds: true) {
+                cursorNormalized = point
+                updateCursorVisual()
+            }
+            releasePointerButton()
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard let touch = pointerTouch, touches.contains(touch) else {
+                super.touchesCancelled(touches, with: event)
+                return
+            }
+            releasePointerButton()
+        }
+
+        private func releasePointerButton() {
+            guard pointerTouch != nil else { return }
+            pointerTouch = nil
+            pendingHover?.cancel()
+            pendingHover = nil
+            cursorOverlay.setMouseDown(false)
+            stream.mouseUp(at: cursorNormalized, right: pointerRightButton)
+        }
+
+        private func pointerAnchor(_ gesture: UIGestureRecognizer) -> CGPoint {
+            viewport.viewportToNormalized(gesture.location(in: self), clampToBounds: true) ?? cursorNormalized
+        }
+
+        @objc private func handlePointerScroll(_ gesture: UIPanGestureRecognizer) {
+            guard stream.control else {
+                handleViewportPan(gesture)
+                return
+            }
+            let delta = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            let dx = PointerScroll.bounded(Double(delta.x))
+            let dy = PointerScroll.bounded(Double(delta.y))
+            switch gesture.state {
+            case .began:
+                onUserInteraction()
+                activeScrollAnchor = pointerAnchor(gesture)
+                activeRemoteScroll = true
+                stream.scroll(deltaX: dx, deltaY: dy, at: activeScrollAnchor, precise: true, phase: Pairing.ScrollPhase.began)
+            case .changed:
+                guard activeRemoteScroll, dx != 0 || dy != 0 else { return }
+                stream.scroll(deltaX: dx, deltaY: dy, at: activeScrollAnchor, precise: true, phase: Pairing.ScrollPhase.changed)
+            case .ended, .cancelled, .failed:
+                guard activeRemoteScroll else { return }
+                activeRemoteScroll = false
+                let phase = gesture.state == .ended ? Pairing.ScrollPhase.ended : Pairing.ScrollPhase.cancelled
+                stream.scroll(deltaX: 0, deltaY: 0, at: activeScrollAnchor, precise: true, phase: phase)
+            default:
+                break
+            }
+        }
+
+        @objc private func handleWheelScroll(_ gesture: UIPanGestureRecognizer) {
+            guard gesture.state == .began || gesture.state == .changed else { return }
+            let delta = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            let dx = PointerScroll.wheel(Double(delta.x))
+            let dy = PointerScroll.wheel(Double(delta.y))
+            guard dx != 0 || dy != 0 else { return }
+            if gesture.state == .began { onUserInteraction() }
+            guard stream.control else {
+                guard viewport.isZoomed else { return }
+                cancelMotion()
+                viewport = viewport.panning(by: CGPoint(x: dx, y: dy))
+                markViewportChanged()
+                return
+            }
+            stream.scroll(deltaX: dx, deltaY: dy, at: pointerAnchor(gesture), precise: true, phase: Pairing.ScrollPhase.none)
+        }
+
         // MARK: - Gestures
 
         @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
@@ -410,10 +589,11 @@ struct MacScreen: UIViewRepresentable {
                 releaseTransientInputs()
                 onUserInteraction()
                 lastPinchCentroid = gesture.location(in: self)
+                pinchFromTrackpad = gesture.numberOfTouches == 0
                 gesture.scale = 1.0
             case .changed:
-                guard gesture.numberOfTouches >= 2 else { return }
-                let centroid = gesture.location(in: self)
+                guard pinchFromTrackpad || gesture.numberOfTouches >= 2 else { return }
+                let centroid = pinchFromTrackpad ? lastPinchCentroid : gesture.location(in: self)
                 let panDelta = CGPoint(x: centroid.x - lastPinchCentroid.x, y: centroid.y - lastPinchCentroid.y)
                 let scaleDelta = gesture.scale
                 gesture.scale = 1.0
