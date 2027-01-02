@@ -5,21 +5,13 @@ After=network.target avahi-daemon.service
 [Service]
 Type=forking
 User=%i
-WorkingDirectory=~
-# No PIDFile: tigervncserver names its pid file after the machine's FQDN,
-# which does not reliably match systemd's %H; Type=forking main-PID
-# detection plus ExecStop's clean kill are sufficient.
-# Virtual desktop on display :1, but pinned to port 5900 so macOS Screen
-# Sharing (and TidalDrift's advertised _rfb._tcp port) connect without a
-# display-number port offset. -localhost no exposes it on the LAN; access
-# is gated by the VNC password created by tidaldrift-pi-setup.
-ExecStartPre=/bin/sh -c 'test -s "/home/%i/.config/tigervnc/passwd" || test -s "/home/%i/.vnc/passwd" || { echo "No VNC password set. Run: sudo tidaldrift-pi-setup %i"; exit 1; }'
-# SecurityTypes pinned to VncAuth: TigerVNC's default list (VncAuth,TLSVnc)
-# makes the server advertise VeNCrypt first, and macOS Screen Sharing does
-# not speak VeNCrypt; instead of falling back to VncAuth it aborts with
-# "the software on the remote computer appears to be incompatible".
-ExecStart=/usr/bin/tigervncserver :1 -rfbport 5900 -localhost no -geometry 1920x1080 -depth 24 -SecurityTypes VncAuth
+EnvironmentFile=-/etc/default/tidaldrift-pi
+# Home directory and password paths come from getent in the helper, not /home/%i.
+ExecStartPre=/usr/bin/tidaldrift-pi-vnc-start preflight %i
+ExecStart=/usr/bin/tidaldrift-pi-vnc-start start %i
 ExecStop=/usr/bin/tigervncserver -kill :1
+ExecStartPost=/usr/bin/tidaldrift-pi-avahi publish-vnc
+ExecStopPost=-/usr/bin/tidaldrift-pi-avahi withdraw-vnc
 Restart=on-failure
 RestartSec=5
 

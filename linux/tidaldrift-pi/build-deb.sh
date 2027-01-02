@@ -18,7 +18,9 @@ trap 'rm -rf "$STAGE"' EXIT
 cp -R "$PKG_DIR/" "$STAGE/pkg"
 
 chmod 0755 "$STAGE/pkg/DEBIAN/postinst" "$STAGE/pkg/DEBIAN/prerm" "$STAGE/pkg/DEBIAN/postrm"
-chmod 0755 "$STAGE/pkg/usr/bin/tidaldrift-pi-setup"
+chmod 0755 "$STAGE/pkg/usr/bin/tidaldrift-pi-setup" \
+    "$STAGE/pkg/usr/bin/tidaldrift-pi-avahi" \
+    "$STAGE/pkg/usr/bin/tidaldrift-pi-vnc-start"
 chmod 0644 "$STAGE/pkg/DEBIAN/control" "$STAGE/pkg/DEBIAN/conffiles"
 find "$STAGE/pkg/etc" "$STAGE/pkg/lib" "$STAGE/pkg/usr/share" -type f -exec chmod 0644 {} +
 find "$STAGE/pkg" -name .DS_Store -delete

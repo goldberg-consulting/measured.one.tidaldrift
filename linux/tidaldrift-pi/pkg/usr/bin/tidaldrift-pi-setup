@@ -14,36 +14,143 @@ if [ -z "$USER_NAME" ] || ! id "$USER_NAME" >/dev/null 2>&1; then
     exit 1
 fi
 
-if command -v ss >/dev/null 2>&1; then
-    EXISTING_5900="$(ss -ltnp 'sport = :5900' 2>/dev/null | tail -n +2 || true)"
-    if [ -n "$EXISTING_5900" ]; then
-        echo "Warning: TCP port 5900 is already in use:" >&2
-        echo "$EXISTING_5900" >&2
-        echo "Stop the competing VNC service first (for example: sudo systemctl disable --now wayvnc.service)," >&2
-        echo "otherwise tidaldrift-vnc@${USER_NAME}.service will fail to bind port 5900." >&2
-        echo "" >&2
+UNIT="tidaldrift-vnc@${USER_NAME}.service"
+
+port_5900_holder() {
+    if ! command -v ss >/dev/null 2>&1; then
+        return 1
+    fi
+    ss -ltnp 'sport = :5900' 2>/dev/null | tail -n +2
+}
+
+is_our_vnc_listener() {
+    line=$1
+    case "$line" in
+        *tigervnc*|*Xvnc*|*tidaldrift-vnc@*)
+            return 0
+            ;;
+    esac
+    if systemctl is-active --quiet "$UNIT" 2>/dev/null && echo "$line" | grep -q LISTEN; then
+        return 0
+    fi
+    return 1
+}
+
+check_port_conflict() {
+    EXISTING=$(port_5900_holder || true)
+    [ -z "$EXISTING" ] && return 0
+    FOREIGN=""
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        if is_our_vnc_listener "$line"; then
+            continue
+        fi
+        FOREIGN="${FOREIGN}${line}
+"
+    done <<EOF
+$EXISTING
+EOF
+    [ -z "$FOREIGN" ] && return 0
+
+    echo "Warning: TCP port 5900 is in use by another service:" >&2
+    printf '%s' "$FOREIGN" >&2
+    echo "" >&2
+  if [ -t 0 ]; then
+      printf 'Stop the competing server now so tidaldrift-vnc can bind port 5900? [y/N] ' >&2
+      read -r REPLY
+      case "$REPLY" in
+          y|Y|yes|Yes)
+              while IFS= read -r line; do
+                  [ -z "$line" ] && continue
+                  if is_our_vnc_listener "$line"; then
+                      continue
+                  fi
+                  PID=$(echo "$line" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1)
+                  if [ -n "$PID" ]; then
+                      kill "$PID" 2>/dev/null || true
+                      sleep 1
+                  fi
+              done <<EOF
+$FOREIGN
+EOF
+              ;;
+          *)
+              echo "Stop the competing VNC service manually, then rerun this helper." >&2
+              exit 1
+              ;;
+      esac
+  else
+      echo "Stop the competing VNC service manually, then rerun this helper." >&2
+      exit 1
+  fi
+}
+
+wait_for_vnc_port() {
+    tries=0
+    while [ "$tries" -lt 45 ]; do
+        if port_5900_holder | grep -q LISTEN; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+print_primary_ip() {
+    if command -v hostname >/dev/null 2>&1; then
+        IPS=$(hostname -I 2>/dev/null || true)
+        if [ -n "$IPS" ]; then
+            echo "$IPS" | awk '{print $1}'
+            return
+        fi
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1
+    fi
+}
+
+GEOMETRY=1920x1080
+if [ -r /etc/default/tidaldrift-pi ]; then
+    # shellcheck disable=SC1091
+    . /etc/default/tidaldrift-pi
+    val="${TIDALDRIFT_PI_GEOMETRY:-}"
+    if [ -n "$val" ] && printf '%s' "$val" | grep -Eq '^[0-9]+x[0-9]+$'; then
+        GEOMETRY=$val
     fi
 fi
 
+check_port_conflict
+
 echo "Setting the VNC password for $USER_NAME (used by macOS Screen Sharing)."
 echo "Note: Classic VNC authentication uses at most 8 characters."
-# Prefer the tigervnc-prefixed binary: on systems where RealVNC is also
-# installed, plain vncpasswd resolves to RealVNC's incompatible tool.
 if command -v tigervncpasswd >/dev/null 2>&1; then
     su - "$USER_NAME" -c tigervncpasswd
 else
     su - "$USER_NAME" -c vncpasswd
 fi
 
-systemctl enable --now "tidaldrift-vnc@${USER_NAME}.service"
-systemctl reload-or-restart avahi-daemon
+systemctl enable "$UNIT"
+systemctl restart "$UNIT"
+
+if ! wait_for_vnc_port; then
+    echo "Error: VNC did not start listening on TCP port 5900." >&2
+    echo "" >&2
+    journalctl -u "$UNIT" -n 40 --no-pager >&2 || true
+    exit 1
+fi
 
 HOSTNAME_LOCAL="$(hostname).local"
+PRIMARY_IP=$(print_primary_ip)
 echo ""
-echo "Done. This machine now advertises SSH and Screen Sharing over Bonjour."
-echo "From the Mac: it appears in TidalDrift as '$(hostname)', or connect"
-echo "directly with vnc://${HOSTNAME_LOCAL} and ssh ${USER_NAME}@${HOSTNAME_LOCAL}"
+echo "Done. Screen Sharing (_rfb._tcp) is advertised only while $UNIT is running."
+echo "From the Mac: open the menu bar panel, choose Settings → Network → Rescan Nearby Devices,"
+echo "then hover over this machine under Nearby Devices and select Screen Share (VNC)."
 echo ""
-echo "The VNC session is a virtual desktop (no monitor needed), 1920x1080,"
-echo "TCP 5900, password-protected. Traffic is not encrypted; keep it on"
-echo "the local network."
+echo "Direct connect: vnc://${HOSTNAME_LOCAL}  (password: VNC, not Linux login)"
+if [ -n "$PRIMARY_IP" ]; then
+    echo "IPv4 address: ${PRIMARY_IP}  (for manual connect on iPhone/iPad: ${PRIMARY_IP}:5900)"
+fi
+echo ""
+echo "Virtual desktop geometry: ${GEOMETRY} (change in /etc/default/tidaldrift-pi)."
+echo "Traffic is not encrypted; keep TCP 5900 on a trusted local network."
