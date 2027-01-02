@@ -6,9 +6,40 @@ import CoreVideo
 // This test executable substitutes loopback-only network policy for both apps.
 // It compiles the actual receiver, sender and handshake without opening a window.
 enum MobileLAN {
-    static func source(for ip: String) -> String? { ip == "127.0.0.1" ? ip : nil }
+    struct Route: Equatable {
+        enum Kind: Equatable {
+            case lan
+            case vpn
+        }
+        let source: String
+        let interfaceName: String
+        let kind: Kind
+    }
+
+    static func route(for ip: String) -> Route? {
+        if ip == "127.0.0.1" {
+            return Route(source: ip, interfaceName: "lo0", kind: .lan)
+        }
+        if ip == "10.8.0.5" {
+            return Route(source: "10.8.0.2", interfaceName: "utun3", kind: .vpn)
+        }
+        return nil
+    }
+
+    static func source(for ip: String) -> String? { route(for: ip)?.source }
+
+    static func bind(_ params: NWParameters, to endpoint: NWEndpoint, route: Route) -> Bool {
+        route.kind == .lan && endpoint == .hostPort(host: "127.0.0.1", port: MobileMirror.port)
+    }
+
     static func bind(_ params: NWParameters, to endpoint: NWEndpoint) -> Bool {
         endpoint == .hostPort(host: "127.0.0.1", port: MobileMirror.port)
+    }
+
+    static func routeChangeReason(from previous: Route, to current: Route?) -> String? {
+        guard let current else { return "Local network changed." }
+        guard previous != current else { return nil }
+        return "Local network route changed."
     }
 }
 
@@ -42,6 +73,17 @@ struct MirrorLoopback {
     }
 
     @MainActor static func main() async throws {
+        // Verify MirrorSender rejects VPN-routed targets before attempting a connection.
+        var vpnError: String?
+        let vpnRejected = DispatchSemaphore(value: 0)
+        let vpnSender = MirrorSender(onError: { message in
+            vpnError = message
+            vpnRejected.signal()
+        })
+        vpnSender.start(address: "10.8.0.5", code: "ABCDEFGHJKLM")
+        precondition(vpnRejected.wait(timeout: .now() + 2) == .success, "Expected VPN rejection callback")
+        precondition(vpnError?.contains("VPN") == true, "Expected VPN rejection reason, got: \(vpnError ?? "nil")")
+
         let receiver = MobileReceiver.shared
         receiver.listen()
         defer { receiver.stop() }

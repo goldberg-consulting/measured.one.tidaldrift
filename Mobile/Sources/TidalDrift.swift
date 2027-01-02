@@ -143,7 +143,11 @@ private struct Home: View {
                                 Label("Share My Screen", systemImage: "rectangle.on.rectangle")
                             }.buttonStyle(.borderedProminent)
                             Text("Local computers").font(.largeTitle.bold())
-                            if let vpn = discovery.vpnAddress {
+                            if case .suggestLocalNetworkSetting(let vpn, _) = Discovery.vpnBannerState(
+                                vpnAddress: discovery.vpnAddress,
+                                hasLAN: discovery.hasLAN,
+                                hasLocalMacs: !discovery.hosts.isEmpty
+                            ) {
                                 vpnBanner(address: vpn)
                             }
                             TextField("Search by name, IP or service", text: $query)
@@ -157,7 +161,11 @@ private struct Home: View {
                             if let issue = discovery.issue {
                                 Label(issue, systemImage: "exclamationmark.triangle")
                                     .font(.footnote).foregroundStyle(.orange)
-                            } else if discovery.hosts.isEmpty && discovery.vpnAddress == nil && query.isEmpty {
+                            } else if Discovery.shouldShowSetupCard(
+                                discoveredHostCount: discovery.hosts.count,
+                                hasIssue: discovery.issue != nil,
+                                query: query
+                            ) {
                                 emptyStateSetupCard
                             }
                             VStack(alignment: .leading, spacing: 10) {
@@ -232,7 +240,7 @@ private struct Home: View {
                     } message: { mac in
                         Text("Bonjour found " + mac.services.joined(separator: ", ") + ". Enable Metal Streaming Host in TidalDrift or turn on Screen Sharing in System Settings → General → Sharing.")
                     }
-                    .sheet(isPresented: $sharing) { ShareScreen() }
+                    .sheet(isPresented: $sharing) { ShareScreen(discovery: discovery) }
                     .sheet(isPresented: $showingHelp) { HelpAboutSheet() }
                 }
             }
@@ -327,24 +335,7 @@ private struct Home: View {
     }
 
     private func vpnBanner(address: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "network.badge.shield.half.filled")
-                .font(.title3)
-                .foregroundStyle(.teal)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("VPN active · \(address)")
-                    .font(.subheadline.bold())
-                Text("Bonjour discovery isn’t forwarded over L3 VPNs. Pick a recent Mac or enter its home LAN IP below.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                if let cidr = MobileLAN.suggestedSubnetCIDR(for: address) {
-                    Text("On your Mac, add \(cidr) under Trusted Networks in Settings → Security.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        VPNBanner(address: address)
     }
 
     private var emptyStateSetupCard: some View {
@@ -487,6 +478,25 @@ private struct Home: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            if !mac.services.isEmpty && MobileLAN.hasOverlappingLANRoute(for: mac.address) {
+                if !MobileLAN.prefersLAN(for: mac.address) {
+                    Button {
+                        MobileLAN.setPreferLAN(true, for: mac.address)
+                        discovery.reEvaluateRoutes()
+                        let mode: ConnectionMode = mac.ready ? .metal : (mac.screenSharingReady ? .screenSharing : .metal)
+                        openLogin(for: mac, mode: mode)
+                    } label: {
+                        Label("Connect over Wi-Fi", systemImage: "wifi")
+                    }
+                } else {
+                    Button {
+                        MobileLAN.setPreferLAN(false, for: mac.address)
+                        discovery.reEvaluateRoutes()
+                    } label: {
+                        Label("Use Default VPN Route", systemImage: "network.badge.shield.half.filled")
+                    }
+                }
+            }
             Button {
                 openLogin(for: mac, mode: .metal)
             } label: {

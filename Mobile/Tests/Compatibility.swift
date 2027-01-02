@@ -33,7 +33,7 @@ struct Compatibility {
         precondition(rows.count == 2 && rows[0].ready && rows[0].name == "Studio")
         precondition(!rows[1].ready && rows[1].screenSharingReady && rows[1].isConnectable && rows[1].screenSharingPort == 5900)
         precondition(rows[0].matches("smb") && rows[1].matches("screen") && rows[0].matches(".2"))
-        precondition(!Discovery.computers([smb])[0].ready && !Discovery.computers([smb])[0].isConnectable && !rows[1].matches("metal"))
+        precondition(!Discovery.computers([smb])[0].ready && !Discovery.computers([smb])[0].isConnectable && !rows[1].matches("localcast"))
         precondition(MobileLAN.parseHostPort("192.168.1.16:5901", defaultPort: 5900)?.port == 5901)
         precondition(MobileLAN.parseHostPort("192.168.1.16", defaultPort: 5900)?.port == 5900)
         precondition(MobileLAN.parseHostPort("192.168.1.16:0", defaultPort: 5900) == nil)
@@ -65,7 +65,7 @@ struct Compatibility {
         precondition(coalesced[0].matches("Eli Studio"))
         precondition(coalesced[0].matches("192.168.1.63"))
         precondition(coalesced[0].matches("192.168.1.16"))
-        precondition(coalesced[0].matches("Screen Sharing") && coalesced[0].matches("Metal"))
+        precondition(coalesced[0].matches("Screen Sharing") && coalesced[0].matches("LocalCast"))
 
         // Same hostName coalesces even before peerId/addrs arrive, preferring space-separated name when no tdname
         let splitRfb = Discovery.Record(name: "Eli\u{2019}s MacBook Pro", address: "192.168.1.63", type: "_rfb._tcp", ready: false, hostName: "Elis-MacBook-Pro.local.")

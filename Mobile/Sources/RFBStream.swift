@@ -24,6 +24,7 @@ final class RFBStream: RemoteSession {
     private var password: String
     private let remember: Bool
 
+    private var activeRoute: MobileLAN.Route?
     private var routeKind: MobileLAN.Route.Kind = .lan
     private var timer: DispatchSourceTimer?
     private var connectingSince = 0.0
@@ -86,6 +87,7 @@ final class RFBStream: RemoteSession {
                 return
             }
 
+            activeRoute = route
             routeKind = route.kind
             DispatchQueue.main.async {
                 self.viaVPN = route.kind == .vpn
@@ -141,7 +143,12 @@ final class RFBStream: RemoteSession {
 
     private func tick() {
         guard phase != .ended else { return }
-        guard let current = MobileLAN.route(for: address) else {
+        let current = MobileLAN.route(for: address)
+        if let initial = activeRoute, let reason = MobileLAN.routeChangeReason(from: initial, to: current) {
+            end(reason)
+            return
+        }
+        guard let current else {
             end(routeKind == .vpn ? "VPN connection lost." : "Local network changed.")
             return
         }

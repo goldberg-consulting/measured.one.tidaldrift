@@ -226,6 +226,7 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private var lastStats = 0.0
     private var rttMilliseconds = 0.0
     private var timer: DispatchSourceTimer?
+    private var activeRoute: MobileLAN.Route?
     private var routeKind: MobileLAN.Route.Kind = .lan
     private var vpnSource: String?
 
@@ -243,6 +244,7 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
                 end("Join the same Wi-Fi subnet or connect your VPN to reach your Mac.")
                 return
             }
+            activeRoute = route
             routeKind = route.kind
             vpnSource = route.kind == .vpn ? route.source : nil
             DispatchQueue.main.async {
@@ -270,7 +272,12 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     }
 
     private func tick() {
-        guard let current = MobileLAN.route(for: address) else {
+        let current = MobileLAN.route(for: address)
+        if let initial = activeRoute, let reason = MobileLAN.routeChangeReason(from: initial, to: current) {
+            end(reason)
+            return
+        }
+        guard let current else {
             end(routeKind == .vpn ? "VPN connection lost." : "Local network changed.")
             return
         }

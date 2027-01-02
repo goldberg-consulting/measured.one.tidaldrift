@@ -4,10 +4,10 @@ Native viewer for an encrypted TidalDrift Metal Streaming host. Requires iOS or 
 
 ## Share an iPhone or iPad screen with a Mac
 
-Install builds containing this feature on both devices. Allow Local Network access and connect to the same IPv4 subnet.
+Install builds containing this feature on both devices. Allow Local Network access and connect to the same IPv4 subnet. Screen sharing from iPhone or iPad requires a direct local network connection (VPN routes are rejected).
 
-1. On the Mac, trust your local network in TidalDrift’s Metal Streaming settings. Click the wave menu and choose **Receive iPhone or iPad Screen…**. Keep the receiver window open. The Mac can receive without enabling Metal Streaming Host or granting Screen Recording or Accessibility.
-2. On the phone or tablet, tap **Share My Screen**. Enter the Mac’s displayed IPv4 address and 12-character one-time code within three minutes. Tap **Continue**.
+1. On the Mac, trust your local network in TidalDrift’s LocalCast settings. Click the wave menu and choose **Receive iPhone or iPad Screen…**. Keep the receiver window open. The Mac can receive without enabling LocalCast Hosting or granting Screen Recording or Accessibility.
+2. On the phone or tablet, tap **Share My Screen**. Pick a discovered Mac on your local network or enter its displayed IPv4 address manually, enter the 12-character one-time code within three minutes, and tap **Continue**.
 3. On iOS or iPadOS 27 or later, approve the system sharing picker. On versions 17 through 26, tap the broadcast button within two minutes, then **Start Broadcast**. The system recording indicator stays visible when switching apps. Notifications may appear on the Mac.
 4. Stop from the system sharing or recording controls, or close the Mac receiver window. Generate a fresh code for each new session. If pairing fails, check the address, local network permissions and inbound TCP 5907 on the Mac.
 

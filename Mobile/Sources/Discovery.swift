@@ -35,7 +35,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
     }
 
-    struct Record {
+    struct Record: Equatable {
         let name: String
         let address: String
         let type: String
@@ -56,7 +56,70 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
     }
 
-    private static let labels = ["_tidaldrift-cast._udp": "Metal", "_tidaldrift._tcp": "TidalDrift",
+    struct RawCandidate: Equatable {
+        let name: String
+        let type: String
+        let ready: Bool
+        var hostName: String? = nil
+        var peerId: String? = nil
+        var displayName: String? = nil
+        var candidateAddresses: [String] = []
+        var port: UInt16? = nil
+    }
+
+    struct EvaluationResult: Equatable {
+        let records: [Record]
+        let offSubnetHosts: Set<String>
+    }
+
+    struct Key: Hashable {
+        let name: String
+        let type: String
+        init(name: String, type: String) {
+            self.name = name
+            self.type = type.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        }
+        init(_ service: NetService) {
+            self.init(name: service.name, type: service.type)
+        }
+    }
+
+    struct RetryState {
+        static let backoffDelays: [TimeInterval] = [1.0, 2.0, 4.0]
+        private var attempts: [Key: Int] = [:]
+
+        mutating func nextDelay(for key: Key) -> TimeInterval? {
+            let count = attempts[key, default: 0]
+            guard count < Self.backoffDelays.count else { return nil }
+            attempts[key] = count + 1
+            return Self.backoffDelays[count]
+        }
+
+        func attemptCount(for key: Key) -> Int {
+            attempts[key, default: 0]
+        }
+
+        mutating func reset(for key: Key) {
+            attempts.removeValue(forKey: key)
+        }
+
+        mutating func resetAll() {
+            attempts.removeAll()
+        }
+    }
+
+    enum VPNBannerState: Equatable {
+        case hidden
+        case suggestLocalNetworkSetting(vpnAddress: String, suggestedCIDR: String?)
+    }
+
+    struct ShareTarget: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let address: String
+    }
+
+    private static let labels = ["_tidaldrift-cast._udp": "LocalCast", "_tidaldrift._tcp": "TidalDrift",
                                  "_tidaldrop._tcp": "TidalDrop", "_rfb._tcp": "Screen Sharing",
                                  "_smb._tcp": "SMB", "_afpovertcp._tcp": "AFP", "_ssh._tcp": "SSH"]
     private static let txtBrowseTypes: Set<String> = ["_tidaldrift-cast._udp", "_tidaldrift._tcp"]
@@ -104,7 +167,98 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
     }
 
-    static func computers(_ records: [Record]) -> [Mac] {
+    static func rankAddresses(_ candidates: [String], routeRank: (String) -> Int?) -> [String] {
+        var ranked: [(ip: String, rank: Int, index: Int)] = []
+        var seen: Set<String> = []
+        for (index, ip) in candidates.enumerated() where MobileLAN.isValidIPv4(ip) && seen.insert(ip).inserted {
+            if let rank = routeRank(ip) {
+                ranked.append((ip: ip, rank: rank, index: index))
+            }
+        }
+        ranked.sort { ($0.rank, $0.index) < ($1.rank, $1.index) }
+        return ranked.map(\.ip)
+    }
+
+    static func evaluate(
+        candidates: [RawCandidate],
+        interfaces: [MobileLAN.Interface],
+        routedSource: (UInt32) -> UInt32? = { _ in nil },
+        preferLAN: (String) -> Bool = { _ in false }
+    ) -> EvaluationResult {
+        var routeCache: [UInt32: UInt32?] = [:]
+        func cachedSource(for ip: String) -> UInt32? {
+            guard let target = MobileLAN.parseIPv4(ip) else { return nil }
+            if let cached = routeCache[target] { return cached }
+            let resolved = routedSource(target)
+            routeCache[target] = resolved
+            return resolved
+        }
+
+        var records: [Record] = []
+        var resolvedNames: Set<String> = []
+        var candidateOffSubnetNames: Set<String> = []
+
+        for candidate in candidates {
+            let ranked = rankAddresses(candidate.candidateAddresses) { ip in
+                MobileLAN.routeRank(
+                    for: ip,
+                    interfaces: interfaces,
+                    routedSource: cachedSource(for: ip),
+                    preferLAN: preferLAN(ip)
+                )
+            }
+            if let primary = ranked.first {
+                resolvedNames.insert(candidate.name)
+                records.append(Record(
+                    name: candidate.name,
+                    address: primary,
+                    type: candidate.type,
+                    ready: candidate.ready,
+                    hostName: candidate.hostName,
+                    peerId: candidate.peerId,
+                    displayName: candidate.displayName,
+                    addresses: ranked,
+                    port: candidate.port
+                ))
+            } else if !candidate.candidateAddresses.isEmpty {
+                candidateOffSubnetNames.insert(candidate.name)
+            }
+        }
+
+        return EvaluationResult(
+            records: records,
+            offSubnetHosts: candidateOffSubnetNames.subtracting(resolvedNames)
+        )
+    }
+
+    static func vpnBannerState(vpnAddress: String?, hasLAN: Bool, hasLocalMacs: Bool) -> VPNBannerState {
+        guard let vpnAddress, !vpnAddress.isEmpty else { return .hidden }
+        if hasLAN && hasLocalMacs { return .hidden }
+        guard !hasLocalMacs else { return .hidden }
+        return .suggestLocalNetworkSetting(vpnAddress: vpnAddress, suggestedCIDR: nil)
+    }
+
+    static func shouldShowSetupCard(discoveredHostCount: Int, hasIssue: Bool, query: String) -> Bool {
+        discoveredHostCount == 0 && !hasIssue && query.isEmpty
+    }
+
+    static func lanShareTargets(
+        from hosts: [Mac],
+        routeLookup: (String) -> MobileLAN.Route? = { MobileLAN.route(for: $0) }
+    ) -> [ShareTarget] {
+        var targets: [ShareTarget] = []
+        var seenAddresses: Set<String> = []
+        for mac in hosts {
+            let candidates = [mac.address] + mac.allAddresses
+            if let lanIP = candidates.first(where: { routeLookup($0)?.kind == .lan }),
+               seenAddresses.insert(lanIP).inserted {
+                targets.append(ShareTarget(id: lanIP, name: mac.name, address: lanIP))
+            }
+        }
+        return targets
+    }
+
+    static func computers(_ records: [Record], routeRank: ((String) -> Int)? = nil) -> [Mac] {
         var groups: [[Record]] = []
         for record in records {
             let pid = normalizePeerId(record.peerId)
@@ -145,19 +299,32 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 if r.type == "_tidaldrift._tcp" { return 3 }
                 return 4
             }
-            let ordered = entries.sorted { (priority($0), $0.name, $0.address) < (priority($1), $1.name, $1.address) }
+            let ordered: [Record]
+            if let routeRank {
+                ordered = entries.sorted {
+                    (routeRank($0.address), priority($0), $0.name, $0.address)
+                        < (routeRank($1.address), priority($1), $1.name, $1.address)
+                }
+            } else {
+                ordered = entries.sorted { (priority($0), $0.name, $0.address) < (priority($1), $1.name, $1.address) }
+            }
             guard let best = ordered.first else { return nil }
             let ready = entries.contains(where: \.ready)
             let rfbRecords = entries.filter { $0.type == "_rfb._tcp" }
             let screenSharingReady = !rfbRecords.isEmpty
             let screenSharingPort = rfbRecords.compactMap(\.port).first(where: { $0 > 0 }) ?? 5900
-            let targetAddress = best.address
 
             var allAddresses: [String] = []
             var seenIPs: Set<String> = []
-            for ip in [targetAddress] + ordered.flatMap(\.allIPs) where seenIPs.insert(ip).inserted {
+            for ip in [best.address] + ordered.flatMap(\.allIPs) where seenIPs.insert(ip).inserted {
                 allAddresses.append(ip)
             }
+            if let routeRank {
+                allAddresses = allAddresses.enumerated()
+                    .sorted { (routeRank($0.element), $0.offset) < (routeRank($1.element), $1.offset) }
+                    .map(\.element)
+            }
+            let targetAddress = allAddresses.first ?? best.address
 
             let explicitDisplay = entries.compactMap { entry -> String? in
                 let trimmed = entry.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -206,23 +373,17 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
     @Published var issue: String?
     @Published var vpnAddress: String?
     @Published var vpnInterface: String?
+    @Published var hasLAN = false
     private var browsers: [NetServiceBrowser] = []
     private var nwBrowsers: [NWBrowser] = []
     private var pathMonitor: NWPathMonitor?
-    private struct Key: Hashable {
-        let name: String
-        let type: String
-        init(name: String, type: String) {
-            self.name = name
-            self.type = type.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        }
-        init(_ service: NetService) {
-            self.init(name: service.name, type: service.type)
-        }
-    }
     private var resolving: [Key: NetService] = [:]
     private var txtCache: [Key: [String: String]] = [:]
-    private var records: [Key: Record] = [:]
+    private var rawCandidates: [Key: RawCandidate] = [:]
+    private var retryState = RetryState()
+    private var retryWorkItems: [Key: DispatchWorkItem] = [:]
+    private var lastLANInterfaces: [MobileLAN.Interface] = []
+    private var lastVPNInterfaces: [MobileLAN.Interface] = []
     private var offSubnetHosts: Set<String> = []
     private var permissionDenied = false
 
@@ -231,7 +392,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         hosts.removeAll()
         issue = nil
         permissionDenied = false
-        refreshNetworkState()
+        refreshNetworkState(forceReEvaluate: true)
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.refreshNetworkState() }
@@ -251,20 +412,62 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
     }
 
-    func refreshNetworkState() {
-        let vpn = MobileLAN.activeVPNInterfaces().first
+    func refreshNetworkState(forceReEvaluate: Bool = false) {
+        let interfaces = MobileLAN.currentInterfaces()
+        let lanSnapshot = MobileLAN.activeLANInterfaces(in: interfaces).sorted {
+            ($0.name, $0.address, $0.mask) < ($1.name, $1.address, $1.mask)
+        }
+        let vpnSnapshot = MobileLAN.activeVPNInterfaces(in: interfaces).sorted {
+            ($0.name, $0.address, $0.mask) < ($1.name, $1.address, $1.mask)
+        }
+
+        let nextHasLAN = !lanSnapshot.isEmpty
+        if hasLAN != nextHasLAN { hasLAN = nextHasLAN }
+
+        let vpn = vpnSnapshot.first
         let nextAddress = vpn?.dottedAddress
         let nextInterface = vpn?.name
         if vpnAddress != nextAddress || vpnInterface != nextInterface {
             vpnAddress = nextAddress
             vpnInterface = nextInterface
         }
-        publish()
+
+        let lanChanged = lanSnapshot != lastLANInterfaces
+        let vpnChanged = vpnSnapshot != lastVPNInterfaces
+        lastLANInterfaces = lanSnapshot
+        lastVPNInterfaces = vpnSnapshot
+
+        if lanChanged {
+            cancelAllRetries()
+            retryState.resetAll()
+            retryUnresolvedServices()
+            publish(interfaces: interfaces)
+        } else if vpnChanged || forceReEvaluate {
+            publish(interfaces: interfaces)
+        }
+    }
+
+    func reEvaluateRoutes() {
+        publish(interfaces: MobileLAN.currentInterfaces())
+    }
+
+    private func retryUnresolvedServices() {
+        for (key, service) in resolving where service.addresses?.isEmpty != false {
+            retryWorkItems.removeValue(forKey: key)?.cancel()
+            service.stop()
+            service.resolve(withTimeout: 6)
+        }
+    }
+
+    private func cancelAllRetries() {
+        for work in retryWorkItems.values { work.cancel() }
+        retryWorkItems.removeAll()
     }
 
     private func startNWBrowser(for type: String) {
         let params = NWParameters()
         params.includePeerToPeer = false
+        params.prohibitedInterfaceTypes = [.cellular, .other]
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: type, domain: "local."), using: params)
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             guard let self, let browser, self.nwBrowsers.contains(where: { $0 === browser }) else { return }
@@ -305,7 +508,9 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
                 let key = Key(name: name, type: type)
                 if !liveKeys.contains(key) {
                     txtCache.removeValue(forKey: key)
-                    records.removeValue(forKey: key)
+                    rawCandidates.removeValue(forKey: key)
+                    retryWorkItems.removeValue(forKey: key)?.cancel()
+                    retryState.reset(for: key)
                 }
             }
         }
@@ -317,29 +522,31 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         var candidates: [String] = []
         if let ip = txt["ip"], MobileLAN.isValidIPv4(ip) { candidates.append(ip) }
         candidates.append(contentsOf: Self.parseAddrsTXT(txt["addrs"]))
-        let localIPs = deduplicatedLocalIPs(from: candidates)
-        if let primary = localIPs.first {
-            offSubnetHosts.remove(key.name)
-            let existing = records[key]
-            let ready = cast && txt["auth"] != "0"
-            records[key] = Record(
-                name: key.name,
-                address: primary,
-                type: key.type,
-                ready: ready,
-                hostName: existing?.hostName,
-                peerId: txt["peerId"] ?? existing?.peerId,
-                displayName: txt["tdname"] ?? existing?.displayName,
-                addresses: localIPs
-            )
-        } else if !candidates.isEmpty {
-            offSubnetHosts.insert(key.name)
+        let existing = rawCandidates[key]
+        if let previous = existing?.candidateAddresses {
+            for ip in previous where !candidates.contains(ip) {
+                candidates.append(ip)
+            }
         }
+        guard !candidates.isEmpty else { return }
+        let ready = cast && txt["auth"] != "0"
+        rawCandidates[key] = RawCandidate(
+            name: key.name,
+            type: key.type,
+            ready: ready,
+            hostName: existing?.hostName,
+            peerId: txt["peerId"] ?? existing?.peerId,
+            displayName: txt["tdname"] ?? existing?.displayName,
+            candidateAddresses: candidates,
+            port: existing?.port
+        )
     }
 
     func stop() {
         pathMonitor?.cancel()
         pathMonitor = nil
+        cancelAllRetries()
+        retryState.resetAll()
         for browser in browsers { browser.delegate = nil; browser.stop() }
         browsers.removeAll()
         for browser in nwBrowsers { browser.cancel() }
@@ -351,7 +558,9 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         }
         resolving.removeAll()
         txtCache.removeAll()
-        records.removeAll()
+        rawCandidates.removeAll()
+        lastLANInterfaces.removeAll()
+        lastVPNInterfaces.removeAll()
         offSubnetHosts.removeAll()
     }
 
@@ -362,6 +571,8 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         let key = Key(service)
+        retryWorkItems.removeValue(forKey: key)?.cancel()
+        retryState.reset(for: key)
         if let old = resolving[key] {
             old.stopMonitoring()
             old.delegate = nil
@@ -375,20 +586,23 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
         let key = Key(service)
+        retryWorkItems.removeValue(forKey: key)?.cancel()
+        retryState.reset(for: key)
         if let existing = resolving.removeValue(forKey: key) {
             existing.stopMonitoring()
             existing.delegate = nil
             existing.stop()
         }
         txtCache.removeValue(forKey: key)
-        records.removeValue(forKey: key)
-        offSubnetHosts.remove(service.name)
+        rawCandidates.removeValue(forKey: key)
         publish()
     }
 
     func netServiceDidResolveAddress(_ sender: NetService) {
         let key = Key(sender)
         guard resolving[key] === sender else { return }
+        retryWorkItems.removeValue(forKey: key)?.cancel()
+        retryState.reset(for: key)
         updateRecord(for: sender, txtOverride: nil)
         publish()
     }
@@ -406,6 +620,17 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         if let txt = txtCache[key] {
             synthesizeRecordFromTXT(key: key, txt: txt)
             publish()
+        }
+        if let delay = retryState.nextDelay(for: key) {
+            retryWorkItems.removeValue(forKey: key)?.cancel()
+            let work = DispatchWorkItem { [weak self, weak sender] in
+                guard let self, let sender, self.resolving[key] === sender else { return }
+                self.retryWorkItems.removeValue(forKey: key)
+                sender.stop()
+                sender.resolve(withTimeout: 6)
+            }
+            retryWorkItems[key] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
@@ -443,47 +668,56 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             }
         }
 
-        let localIPs = deduplicatedLocalIPs(from: addresses)
         let resolvedPort: UInt16? = (sender.port > 0 && sender.port <= Int(UInt16.max)) ? UInt16(sender.port) : nil
-        if let primary = localIPs.first {
-            offSubnetHosts.remove(sender.name)
-            records[key] = Record(
+        if !addresses.isEmpty {
+            rawCandidates[key] = RawCandidate(
                 name: sender.name,
-                address: primary,
                 type: key.type,
                 ready: ready,
                 hostName: sender.hostName,
                 peerId: txt["peerId"],
                 displayName: txt["tdname"],
-                addresses: localIPs,
+                candidateAddresses: addresses,
                 port: resolvedPort
             )
         } else {
-            records.removeValue(forKey: key)
-            if !addresses.isEmpty {
-                offSubnetHosts.insert(sender.name)
-            }
+            rawCandidates.removeValue(forKey: key)
         }
     }
 
-    private func deduplicatedLocalIPs(from candidates: [String]) -> [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
-        for ip in candidates where MobileLAN.source(for: ip) != nil && seen.insert(ip).inserted {
-            result.append(ip)
+    private func publish(interfaces: [MobileLAN.Interface]? = nil) {
+        let activeInterfaces = interfaces ?? MobileLAN.currentInterfaces()
+        var kernelRouteCache: [UInt32: UInt32?] = [:]
+        func kernelSource(for target: UInt32) -> UInt32? {
+            if let cached = kernelRouteCache[target] { return cached }
+            let resolved = MobileLAN.kernelRouteSource(for: target)
+            kernelRouteCache[target] = resolved
+            return resolved
         }
-        return result
-    }
 
-    private func publish() {
-        hosts = Self.computers(Array(records.values))
+        let evaluation = Self.evaluate(
+            candidates: Array(rawCandidates.values),
+            interfaces: activeInterfaces,
+            routedSource: kernelSource,
+            preferLAN: { MobileLAN.prefersLAN(for: $0) }
+        )
+        offSubnetHosts = evaluation.offSubnetHosts
+        hosts = Self.computers(evaluation.records) { ip in
+            let source = MobileLAN.parseIPv4(ip).flatMap(kernelSource)
+            return MobileLAN.routeRank(
+                for: ip,
+                interfaces: activeInterfaces,
+                routedSource: source,
+                preferLAN: MobileLAN.prefersLAN(for: ip)
+            ) ?? Int.max
+        }
         if permissionDenied {
             issue = "Check Local Network access in Settings, then refresh."
         } else if !offSubnetHosts.isEmpty {
             let count = offSubnetHosts.count
             issue = count == 1
-                ? "Found a computer on another subnet. Join the same Wi-Fi subnet or connect your VPN to stream over Metal."
-                : "Found \(count) computers on another subnet. Join the same Wi-Fi subnet or connect your VPN to stream over Metal."
+                ? "Found a computer on another subnet. Join the same Wi-Fi subnet or connect your VPN to stream over LocalCast."
+                : "Found \(count) computers on another subnet. Join the same Wi-Fi subnet or connect your VPN to stream over LocalCast."
         } else {
             issue = nil
         }

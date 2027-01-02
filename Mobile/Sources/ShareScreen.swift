@@ -5,6 +5,7 @@ import ScreenCaptureKit
 #endif
 
 struct ShareScreen: View {
+    @ObservedObject var discovery: Discovery
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var code = ""
@@ -21,12 +22,34 @@ struct ShareScreen: View {
         code.uppercased().filter { !$0.isWhitespace && $0 != "-" }
     }
 
+    private var lanTargets: [Discovery.ShareTarget] {
+        Discovery.lanShareTargets(from: discovery.hosts)
+    }
+
+    private var currentRoute: MobileLAN.Route? {
+        MobileLAN.route(for: trimmedAddress)
+    }
+
+    private var blockingReason: String? {
+        MobileLAN.shareBlockingReason(
+            address: trimmedAddress,
+            code: password,
+            route: currentRoute,
+            alphabet: MobileMirror.alphabet
+        )
+    }
+
+    private var addressHasProblem: Bool {
+        guard !trimmedAddress.isEmpty else { return false }
+        return currentRoute?.kind != .lan
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     Label("On your Mac, open TidalDrift’s wave menu and choose Receive iPhone or iPad Screen.", systemImage: "macbook")
-                    Text("The Mac can see your entire screen, including notifications. Audio and remote control are off.")
+                    Text("The Mac can see your entire screen, including notifications. Audio and remote control are off. Sharing works only on the same local network, not over VPN.")
                         .foregroundStyle(.secondary)
                 }
                 if prepared {
@@ -51,22 +74,45 @@ struct ShareScreen: View {
                     }
                     #endif
                 } else {
+                    if !lanTargets.isEmpty {
+                        Section("Macs on your local network") {
+                            ForEach(lanTargets) { target in
+                                Button {
+                                    address = target.address
+                                    error = nil
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(target.name)
+                                                .foregroundStyle(.primary)
+                                            Text(target.address)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if trimmedAddress == target.address {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(.teal)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Section("Enter the details shown on the Mac") {
-                        TextField("Mac’s IPv4 address", text: $address)
+                        TextField("Mac’s local IPv4 address", text: $address)
                             .keyboardType(.numbersAndPunctuation)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                         SecureField("One-time code", text: $code).textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
-                        if !trimmedAddress.isEmpty && MobileLAN.route(for: trimmedAddress) == nil {
-                            Text(MobileLAN.isValidIPv4(trimmedAddress) && !MobileLAN.isPrivateRoutable(trimmedAddress)
-                                 ? "Only private LAN or VPN IPv4 addresses are allowed."
-                                 : "Enter an address on the same local network or reachable over VPN.")
+                        if let blockingReason {
+                            Text(blockingReason)
                                 .font(.footnote)
+                                .foregroundStyle(addressHasProblem ? .orange : .secondary)
                         }
                         Button("Continue", action: prepare)
-                            .disabled(MobileLAN.route(for: trimmedAddress) == nil || password.count != 12 ||
-                                      !password.allSatisfy { MobileMirror.alphabet.contains($0) })
+                            .disabled(blockingReason != nil)
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
@@ -82,6 +128,15 @@ struct ShareScreen: View {
 
     private func prepare() {
         error = nil
+        if let reason = MobileLAN.shareBlockingReason(
+            address: trimmedAddress,
+            code: password,
+            route: MobileLAN.route(for: trimmedAddress),
+            alphabet: MobileMirror.alphabet
+        ) {
+            error = reason
+            return
+        }
         #if canImport(ScreenCaptureKit)
         if #available(iOS 27, *) {
             status = "Connecting…"
