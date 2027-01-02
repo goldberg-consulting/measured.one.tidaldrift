@@ -1,0 +1,40 @@
+#!/bin/sh
+# TigerVNC launcher for tidaldrift-vnc@.units: validate config, resolve the
+# user's home directory, and start the virtual desktop on port 5900.
+set -eu
+
+# shellcheck disable=SC1091
+. /usr/lib/tidaldrift-pi/common.sh
+
+user_home() {
+    USER_NAME=$1
+    validate_service_user "$USER_NAME" || exit 1
+    HOME_DIR=$(getent passwd "$USER_NAME" | cut -d: -f6)
+    if [ -z "$HOME_DIR" ] || [ ! -d "$HOME_DIR" ]; then
+        echo "No home directory for $USER_NAME (getent passwd)" >&2
+        exit 1
+    fi
+}
+
+case "${1:-}" in
+    preflight)
+        USER_NAME=${2:?username}
+        user_home "$USER_NAME"
+        if [ ! -s "$HOME_DIR/.config/tigervnc/passwd" ] && [ ! -s "$HOME_DIR/.vnc/passwd" ]; then
+            echo "No VNC password set. Run: sudo tidaldrift-pi-setup $USER_NAME" >&2
+            exit 1
+        fi
+        ;;
+    start)
+        USER_NAME=${2:?username}
+        user_home "$USER_NAME"
+        tidaldrift_pi_load_geometry
+        cd "$HOME_DIR" || exit 1
+        exec /usr/bin/tigervncserver :1 -rfbport 5900 -localhost no \
+            -geometry "$TIDALDRIFT_PI_GEOMETRY_EFFECTIVE" -depth 24 -SecurityTypes VncAuth
+        ;;
+    *)
+        echo "Usage: tidaldrift-pi-vnc-start preflight|start <username>" >&2
+        exit 1
+        ;;
+esac

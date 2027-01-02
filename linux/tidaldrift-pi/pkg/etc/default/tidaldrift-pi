@@ -1,0 +1,3 @@
+# TidalDrift Pi virtual desktop geometry (WIDTHxHEIGHT).
+# Applied when tidaldrift-vnc@ starts; invalid values fall back to 1920x1080.
+TIDALDRIFT_PI_GEOMETRY=1920x1080

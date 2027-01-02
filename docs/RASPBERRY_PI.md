@@ -9,11 +9,11 @@ LocalCast and app-window streaming require a Mac host. The Linux package does no
 You need:
 
 - A Raspberry Pi or Debian-family Linux machine with `apt` and `systemd`, reachable from the Mac.
-- An existing non-root account with a home directory at `/home/<username>`. The packaged VNC service checks for its password file there.
+- An existing non-root account with a home directory (the package resolves it with `getent passwd`, not only `/home/<username>`). The packaged VNC service checks for its password file there.
 - A desktop environment that TigerVNC can start. The package installs the VNC server, but does not install or configure a desktop environment. A minimal or Lite OS image needs that additional setup.
 - Access to a terminal on the Linux machine, either locally or over SSH.
 
-The package creates an independent **virtual desktop**, 1920 × 1080, on display `:1` and TCP port **5900**. It can work without a monitor once a desktop session is configured. It does not mirror the physical display.
+The package creates an independent **virtual desktop** on display `:1` and TCP port **5900**. Default size is **1920 × 1080**; set `TIDALDRIFT_PI_GEOMETRY` in `/etc/default/tidaldrift-pi` to change it. It can work without a monitor once a desktop session is configured. It does not mirror the physical display.
 
 Only one `tidaldrift-vnc@<username>` instance can run at a time: every instance uses the same display and port. Another VNC server must not occupy port 5900.
 
@@ -63,7 +63,7 @@ This VNC configuration uses password authentication without transport encryption
 3. Choose the display icon, **Screen Share (VNC)**. Enter the VNC password in macOS Screen Sharing.
 4. For a terminal session, choose **SSH**.
 
-The menu bar's SSH shortcut uses your current **Mac account name**. If the Linux username differs, run an explicit command in Terminal:
+The menu bar's SSH shortcut uses your current **Mac account name**. If the Linux username differs, open **Details** for the device and set **Username** under credentials; that saved name is used for Screen Share, File Share, and SSH from the menu bar and Details. You can also run an explicit command in Terminal:
 
 ```bash
 ssh youruser@raspberrypi.local
@@ -77,7 +77,7 @@ You can also open Screen Sharing directly:
 open 'vnc://raspberrypi.local:5900'
 ```
 
-A device can appear before its VNC desktop or SSH server is ready: the Avahi service records are static. The connection actions are not service health checks.
+SSH is advertised while the package is installed. **Screen Sharing (VNC)** is advertised only while `tidaldrift-vnc@<username>` is running; stopping that service withdraws `_rfb._tcp` and the peer beacon's `screen=1` record. The setup helper waits for port 5900 and prints recent logs if the desktop fails to start.
 
 ## Keep the desktop running
 
@@ -96,7 +96,9 @@ To stop hosting, disable the selected instance:
 sudo systemctl disable --now tidaldrift-vnc@youruser.service
 ```
 
-The static VNC advertisement remains while the package is installed. If you switch to a different VNC server, keep its port and `/etc/avahi/services/tidaldrift-rfb.service` in agreement, and confirm that it supports macOS Screen Sharing authentication. Sharing a physical Wayland desktop with `wayvnc` is a separate configuration; this package does not configure it.
+Stopping the VNC service also withdraws the Bonjour Screen Sharing advertisement. If you switch to a different VNC server, free port 5900 and confirm that it supports macOS Screen Sharing authentication (`VncAuth`). Sharing a physical Wayland desktop with `wayvnc` is a separate configuration; this package does not configure it.
+
+If the Pi uses a VPN and you want Bonjour limited to Wi‑Fi or Ethernet, set `allow-interfaces=` in `/etc/avahi/avahi-daemon.conf` to those interface names (comma-separated), then `sudo systemctl restart avahi-daemon`.
 
 ## Troubleshooting
 
@@ -156,7 +158,8 @@ The package does not select or install a desktop session. Check the service log 
 The package installs:
 
 - `/etc/avahi/services/tidaldrift-ssh.service`: advertises SSH on TCP 22.
-- `/etc/avahi/services/tidaldrift-rfb.service`: advertises VNC on TCP 5900.
+- `/etc/avahi/services/tidaldrift-rfb.service`: created when the VNC service is running; advertises VNC on TCP 5900.
+- `/etc/default/tidaldrift-pi`: virtual desktop geometry (`TIDALDRIFT_PI_GEOMETRY`, default `1920x1080`).
 - `/etc/avahi/services/tidaldrift-peer.service`: generated during installation, advertises `_tidaldrift._tcp` with the machine's model, OS, package version, and stable `peerId`.
 - `/lib/systemd/system/tidaldrift-vnc@.service`: the TigerVNC service template.
 - `/usr/bin/tidaldrift-pi-setup`: the password and service setup helper.
