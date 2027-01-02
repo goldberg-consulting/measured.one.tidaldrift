@@ -809,7 +809,12 @@ struct DirectRoutingToggle: View {
                 }
             }
 
-            if status.installed {
+            if status.needsReenable {
+                Text("Legacy helper. Turn this off and on to update. If an old route remains after disabling, reconnect Wi-Fi or Ethernet.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if status.installed {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(status.isActive ? Color.green : Color.orange)
@@ -838,41 +843,36 @@ struct DirectRoutingToggle: View {
         .onAppear { status = LocalDirectRouteService.shared.currentStatus() }
     }
 
+    @MainActor
     private func setEnabled(_ enable: Bool) {
         message = nil
         isError = false
+        isToggling = true
 
-        if enable {
-            guard let home = LocalDirectRouteService.shared.detectHomeNetwork() else {
-                message = "Couldn't detect a home network. Connect to your home Wi-Fi/Ethernet (a private LAN) first, then try again."
-                isError = true
-                return
-            }
-            isToggling = true
-            Task {
-                let ok = await LocalDirectRouteService.shared.enable(home)
-                await MainActor.run {
-                    isToggling = false
-                    status = LocalDirectRouteService.shared.currentStatus()
-                    if ok {
-                        message = "Pinned \(home.subnetCIDR) direct via \(home.interface)."
-                    } else {
-                        message = "Could not enable (authentication cancelled or failed)."
-                        isError = true
-                    }
+        Task { @MainActor in
+            defer { isToggling = false }
+            if enable {
+                guard let home = await LocalDirectRouteService.shared.detectHomeNetwork() else {
+                    message = "Couldn't verify the gateway on your home LAN. Connect to your home Wi-Fi or Ethernet and try again."
+                    isError = true
+                    return
                 }
-            }
-        } else {
-            isToggling = true
-            Task {
+                let ok = await LocalDirectRouteService.shared.enable(home)
+                status = LocalDirectRouteService.shared.currentStatus()
+                if ok {
+                    message = "Installed for \(home.subnetCIDR) on \(home.interface)."
+                } else {
+                    message = "Could not enable Local Direct Routing."
+                    isError = true
+                }
+            } else {
                 let ok = await LocalDirectRouteService.shared.disable()
-                await MainActor.run {
-                    isToggling = false
-                    status = LocalDirectRouteService.shared.currentStatus()
-                    if !ok {
-                        message = "Could not disable (authentication cancelled or failed)."
-                        isError = true
-                    }
+                status = LocalDirectRouteService.shared.currentStatus()
+                if ok {
+                    message = "Direct routing is off. If local devices are unreachable, reconnect Wi-Fi or Ethernet to restore the normal LAN route."
+                } else {
+                    message = "Could not disable Local Direct Routing. Try again."
+                    isError = true
                 }
             }
         }
