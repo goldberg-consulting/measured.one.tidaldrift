@@ -318,6 +318,10 @@ struct GeneralSettingsView: View {
                 Toggle("Show notifications", isOn: $appState.settings.showNotifications)
             }
 
+            Section("Menu Bar Shortcut") {
+                GlobalHotKeySettingsSection()
+            }
+
             Section("Keep Awake") {
                 Toggle("Keep this Mac awake", isOn: Binding(
                     get: { keepAwake.isEnabled },
@@ -415,17 +419,7 @@ struct GeneralSettingsView: View {
                     Label("Run Setup Wizard Again", systemImage: "arrow.counterclockwise")
                 }
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("TidalDrift \(Bundle.main.fullVersion)")
-                            .font(.subheadline.weight(.medium))
-                        Text("Developed by Goldberg Consulting, LLC")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 2)
+                UpdateCheckSectionView()
             }
         }
         .formStyle(.grouped)
@@ -1008,5 +1002,265 @@ struct SettingsView_Previews: PreviewProvider {
     static var previews: some View {
         SettingsView()
             .environmentObject(AppState.shared)
+    }
+}
+
+private struct GlobalHotKeySettingsSection: View {
+    @EnvironmentObject var appState: AppState
+    @ObservedObject private var hotKeyService = GlobalHotKeyService.shared
+    @State private var isRecording = false
+    @State private var validationHint: String?
+    @State private var keyMonitor: Any?
+
+    private var currentShortcut: GlobalHotKeyShortcut {
+        appState.settings.globalShortcut ?? .defaultShortcut
+    }
+
+    private var enabledBinding: Binding<Bool> {
+        Binding(
+            get: { appState.settings.globalShortcutEnabled },
+            set: { enabled in
+                if enabled && appState.settings.globalShortcut == nil {
+                    appState.settings.globalShortcut = .defaultShortcut
+                }
+                appState.settings.globalShortcutEnabled = enabled
+                if !enabled {
+                    stopRecording()
+                }
+                GlobalHotKeyService.shared.apply(settings: appState.settings)
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Open menu with keyboard shortcut", isOn: enabledBinding)
+
+            if appState.settings.globalShortcutEnabled {
+                HStack(spacing: 8) {
+                    Text("Shortcut")
+                    Spacer()
+                    Text(isRecording ? "Press shortcut…" : currentShortcut.displayString)
+                        .font(.system(.callout, design: .monospaced).weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isRecording ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(isRecording ? Color.accentColor : Color.clear, lineWidth: 1)
+                        )
+
+                    if isRecording {
+                        Button("Cancel") {
+                            stopRecording()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("Record…") {
+                            startRecording()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if currentShortcut != .defaultShortcut {
+                            Button("Reset") {
+                                appState.settings.globalShortcut = .defaultShortcut
+                                validationHint = nil
+                                GlobalHotKeyService.shared.apply(settings: appState.settings)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if let validationHint {
+                    Text(validationHint)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+
+                if let error = hotKeyService.registrationError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+            }
+
+            Text("Uses a macOS system hot key. No Accessibility or Input Monitoring permission is required.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        validationHint = nil
+        isRecording = true
+        GlobalHotKeyService.shared.setRecordingPaused(true)
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            if event.keyCode == 53 {
+                stopRecording()
+                return nil
+            }
+            if let shortcut = GlobalHotKeyShortcut.from(
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags
+            ) {
+                appState.settings.globalShortcut = shortcut
+                validationHint = nil
+                stopRecording()
+                GlobalHotKeyService.shared.apply(settings: appState.settings)
+                return nil
+            }
+            validationHint = "Include ⌘, ⌥, or ⌃ together with a key (Esc to cancel)."
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        if isRecording {
+            isRecording = false
+            GlobalHotKeyService.shared.setRecordingPaused(false)
+        }
+    }
+}
+
+private struct UpdateCheckSectionView: View {
+    @ObservedObject private var updateCheck = UpdateCheckService.shared
+    @State private var copiedHomebrewCommand = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("TidalDrift \(Bundle.main.fullVersion)")
+                        .font(.subheadline.weight(.medium))
+                    Text("Developed by Goldberg Consulting, LLC")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                if updateCheck.isChecking {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Checking…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                } else {
+                    Button("Check for Updates") {
+                        copiedHomebrewCommand = false
+                        Task {
+                            await updateCheck.checkForUpdates()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(.vertical, 2)
+
+            if let result = updateCheck.lastResult {
+                resultView(for: result)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func resultView(for result: UpdateCheckResult) -> some View {
+        switch result {
+        case let .upToDate(_, latestVersion, releaseURL):
+            HStack(spacing: 8) {
+                Label("You’re up to date (v\(latestVersion)).", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(.green)
+                Spacer()
+                Button("View Releases") {
+                    NSWorkspace.shared.open(releaseURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+
+        case let .updateAvailable(currentVersion, latestVersion, releaseURL):
+            updateAvailableView(
+                currentVersion: currentVersion,
+                latestVersion: latestVersion,
+                releaseURL: releaseURL
+            )
+
+        case let .failed(message, releasesURL):
+            HStack(alignment: .top, spacing: 8) {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Open Releases") {
+                    NSWorkspace.shared.open(releasesURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        }
+    }
+
+    private func updateAvailableView(
+        currentVersion: String,
+        latestVersion: String,
+        releaseURL: URL
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label(
+                    "TidalDrift v\(latestVersion) is available (current: v\(currentVersion)).",
+                    systemImage: "arrow.down.circle.fill"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundColor(.accentColor)
+                Spacer()
+                Button("Open Release Page") {
+                    NSWorkspace.shared.open(releaseURL)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 6) {
+                Text(UpdateCheckService.homebrewUpgradeCommand)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(copiedHomebrewCommand ? "Copied" : "Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(
+                        UpdateCheckService.homebrewUpgradeCommand,
+                        forType: .string
+                    )
+                    copiedHomebrewCommand = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.secondary.opacity(0.08))
+            )
+        }
     }
 }

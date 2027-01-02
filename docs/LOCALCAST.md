@@ -28,6 +28,14 @@ On the **viewer Mac**:
 
 Both Macs need a reachable network path and compatible TidalDrift builds. A host serves one active viewer at a time.
 
+### Receive an iPhone or iPad screen
+
+To mirror an iPhone or iPad screen onto your Mac:
+
+1. Trust your local Wi-Fi or Ethernet network in **Settings → LocalCast** (or from the menu bar dropdown).
+2. Choose **Receive iPhone or iPad Screen…** from the TidalDrift menu panel or the menu bar icon’s right-click menu.
+3. On your iPhone or iPad, open TidalDrift, choose **Share My Screen**, and enter the address and one-time code shown on your Mac.
+
 ### Close and reconnect
 
 Close the viewer window to end capture. Minimizing the window keeps the session connected. The host changes from **LIVE** to **Ready for a viewer**, releases its streaming power assertions and stays available for the next **Start Cast**. If the viewer quits abruptly or loses the network, the host checks once per second and ends the session after six seconds without a valid viewer packet.
