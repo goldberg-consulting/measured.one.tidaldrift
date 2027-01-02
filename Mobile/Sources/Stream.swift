@@ -130,8 +130,12 @@ class RemoteSession: ObservableObject {
     let port: UInt16
     let hostName: String
     let mode: ConnectionMode
+    /// Kept after the session ends so retries from its failure screen use the same route.
+    let routeChoice: MobileLAN.RouteChoice
 
-    init(address: String, port: UInt16, hostName: String, mode: ConnectionMode) {
+    init(address: String, port: UInt16, hostName: String, mode: ConnectionMode,
+         routeChoice: MobileLAN.RouteChoice = .automatic) {
+        self.routeChoice = routeChoice
         self.address = address
         self.port = port
         self.hostName = hostName
@@ -226,18 +230,16 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     private var lastStats = 0.0
     private var rttMilliseconds = 0.0
     private var timer: DispatchSourceTimer?
-    private let preferLAN: Bool
     private var lanOverrideToken: MobileLAN.LANOverrideToken?
     private var routeMonitor: MobileLAN.RouteMonitor?
     private var routeKind: MobileLAN.Route.Kind = .lan
     private var vpnSource: String?
 
-    init(address: String, hostName: String = "Mac", password: String, remember: Bool, preferLAN: Bool = false) {
+    init(address: String, hostName: String = "Mac", password: String, remember: Bool, routeChoice: MobileLAN.RouteChoice) {
         self.password = password
         self.remember = remember
-        self.preferLAN = preferLAN
         self.endpoint = .hostPort(host: .init(address), port: 5904)
-        super.init(address: address, port: 5904, hostName: hostName, mode: .metal)
+        super.init(address: address, port: 5904, hostName: hostName, mode: .metal, routeChoice: routeChoice)
     }
 
     deinit {
@@ -249,15 +251,13 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     override func start() {
         worker.async { [self] in
             guard phase == .idle else { return }
-            if preferLAN {
-                lanOverrideToken = MobileLAN.beginLANOverride(for: address)
-                if lanOverrideToken == nil {
-                    end("Local Wi-Fi route to \(address) is no longer available.")
-                    return
-                }
-            }
-            guard let route = MobileLAN.route(for: address, preferLAN: preferLAN) else {
-                end("Join the same Wi-Fi subnet or connect your VPN to reach your Mac.")
+            let route: MobileLAN.Route
+            switch routeChoice.startSession(for: address) {
+            case .ready(let selected, let token):
+                route = selected
+                lanOverrideToken = token
+            case .unavailable(let reason):
+                end(reason)
                 return
             }
             routeMonitor = MobileLAN.RouteMonitor(initialRoute: route)
@@ -288,7 +288,7 @@ final class Stream: RemoteSession, UDPTransportDelegate, VideoDecoderDelegate {
     }
 
     private func tick() {
-        if let reason = routeMonitor?.check(for: address, preferLAN: preferLAN) {
+        if let reason = routeMonitor?.check(for: address, preferLAN: routeChoice.prefersLAN) {
             end(reason)
             return
         }

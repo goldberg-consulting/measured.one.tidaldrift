@@ -389,6 +389,70 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         discoveredHostCount == 0 && !hasIssue && query.isEmpty
     }
 
+    /// Where a retry from a failed session goes. It always carries that session's route choice.
+    struct SessionRetry {
+        let target: Mac
+        /// True when the retry uses Screen Sharing, false for LocalCast.
+        let usesScreenSharing: Bool
+        let port: UInt16
+        let replacingPassword: Bool
+        let routeChoice: MobileLAN.RouteChoice
+    }
+
+    private static func host(at address: String, in hosts: [Mac]) -> Mac? {
+        hosts.first { $0.address == address || $0.allAddresses.contains(address) }
+    }
+
+    static func screenSharingFallback(
+        address: String,
+        hostName: String,
+        routeChoice: MobileLAN.RouteChoice,
+        hosts: [Mac],
+        savedPort: UInt16?
+    ) -> SessionRetry {
+        let matched = host(at: address, in: hosts)
+        let port = matched?.screenSharingPort ?? savedPort ?? 5900
+        let target: Mac
+        if let matched, routeChoice.retryAddress(suggested: matched.address) == matched.address {
+            target = matched
+        } else {
+            target = Mac(
+                name: matched?.name ?? hostName,
+                address: routeChoice.retryAddress(suggested: address),
+                ready: matched?.ready ?? false,
+                screenSharingReady: matched?.screenSharingReady ?? true,
+                screenSharingPort: port,
+                services: matched?.services ?? [],
+                allAddresses: matched?.allAddresses ?? [],
+                hostName: matched?.hostName,
+                aliases: matched?.aliases ?? [],
+                peerId: matched?.peerId
+            )
+        }
+        return SessionRetry(target: target, usesScreenSharing: true, port: port,
+                            replacingPassword: false, routeChoice: routeChoice)
+    }
+
+    static func changePassword(
+        address: String,
+        hostName: String,
+        usesScreenSharing: Bool,
+        port: UInt16,
+        routeChoice: MobileLAN.RouteChoice,
+        hosts: [Mac]
+    ) -> SessionRetry {
+        let match = host(at: address, in: hosts)
+        let target = Mac(
+            name: hostName,
+            address: routeChoice.retryAddress(suggested: address),
+            ready: !usesScreenSharing,
+            screenSharingReady: usesScreenSharing || match?.screenSharingReady == true,
+            screenSharingPort: usesScreenSharing ? port : (match?.screenSharingPort ?? 5900)
+        )
+        return SessionRetry(target: target, usesScreenSharing: usesScreenSharing, port: target.screenSharingPort,
+                            replacingPassword: true, routeChoice: routeChoice)
+    }
+
     static func lanShareTargets(
         from hosts: [Mac],
         routeLookup: (String) -> MobileLAN.Route? = { MobileLAN.sharingRoute(for: $0) }

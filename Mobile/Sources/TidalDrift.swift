@@ -13,7 +13,7 @@ private struct LoginRequest: Identifiable {
     let initialMode: ConnectionMode
     let initialPort: UInt16
     var replacingPassword = false
-    var preferLAN = false
+    let routeChoice: MobileLAN.RouteChoice
 }
 
 @main
@@ -82,7 +82,7 @@ private struct Home: View {
         mode: ConnectionMode,
         port: UInt16? = nil,
         replacingPassword: Bool = false,
-        preferLAN: Bool = false
+        routeChoice: MobileLAN.RouteChoice = .automatic
     ) {
         let resolvedPort = port ?? mac.screenSharingPort
         loginRequest = LoginRequest(
@@ -90,40 +90,43 @@ private struct Home: View {
             initialMode: mode,
             initialPort: resolvedPort,
             replacingPassword: replacingPassword,
-            preferLAN: preferLAN
+            routeChoice: routeChoice
         )
+    }
+
+    private func openLogin(retrying retry: Discovery.SessionRetry) {
+        openLogin(for: retry.target, mode: retry.usesScreenSharing ? .screenSharing : .metal, port: retry.port,
+                  replacingPassword: retry.replacingPassword, routeChoice: retry.routeChoice)
     }
 
     private func fallbackToScreenSharing(from failedSession: RemoteSession) {
         let address = failedSession.address
         let hostName = failedSession.hostName
-        let matched = discovery.hosts.first { $0.address == address || $0.allAddresses.contains(address) }
-        let saved = recentHosts.first { $0.address == address }
-        let rfbPort = matched?.screenSharingPort ?? saved?.port ?? 5900
+        let retry = Discovery.screenSharingFallback(
+            address: address,
+            hostName: hostName,
+            routeChoice: failedSession.routeChoice,
+            hosts: discovery.hosts,
+            savedPort: recentHosts.first { $0.address == address }?.port
+        )
 
         failedSession.stop()
         stream = nil
         reloadRecentHosts()
 
-        if let stored = ScreenShareCredentials.read(address: address, port: rfbPort) {
+        if let stored = ScreenShareCredentials.read(address: address, port: retry.port) {
             stream = RFBStream(
                 address: address,
-                port: rfbPort,
+                port: retry.port,
                 hostName: hostName,
                 username: stored.username,
                 password: stored.password,
-                remember: true
+                remember: true,
+                routeChoice: retry.routeChoice
             )
         } else {
-            let targetMac = matched ?? Discovery.Mac(
-                name: hostName,
-                address: address,
-                ready: false,
-                screenSharingReady: true,
-                screenSharingPort: rfbPort
-            )
             DispatchQueue.main.async {
-                openLogin(for: targetMac, mode: .screenSharing, port: rfbPort)
+                openLogin(retrying: retry)
             }
         }
     }
@@ -257,7 +260,7 @@ private struct Home: View {
         .sheet(item: $loginRequest) { req in
             Login(
                 mac: req.mac,
-                route: MobileLAN.route(for: req.mac.address, preferLAN: req.preferLAN),
+                route: req.routeChoice.route(for: req.mac.address),
                 initialMode: req.initialMode,
                 initialPort: req.initialPort,
                 replacingPassword: req.replacingPassword,
@@ -268,7 +271,7 @@ private struct Home: View {
                         hostName: req.mac.name,
                         password: password,
                         remember: save,
-                        preferLAN: req.preferLAN
+                        routeChoice: req.routeChoice
                     )
                 },
                 connectScreenSharing: { port, username, password, save in
@@ -280,7 +283,7 @@ private struct Home: View {
                         username: username,
                         password: password,
                         remember: save,
-                        preferLAN: req.preferLAN
+                        routeChoice: req.routeChoice
                     )
                 }
             )
@@ -296,18 +299,18 @@ private struct Home: View {
     }
 
     private func reopenLogin(after session: RemoteSession) {
-        let match = discovery.hosts.first { $0.address == session.address || $0.allAddresses.contains(session.address) }
-        let target = Discovery.Mac(
-            name: session.hostName,
+        let retry = Discovery.changePassword(
             address: session.address,
-            ready: session.mode == .metal,
-            screenSharingReady: session.mode == .screenSharing || match?.screenSharingReady == true,
-            screenSharingPort: session.mode == .screenSharing ? session.port : (match?.screenSharingPort ?? 5900)
+            hostName: session.hostName,
+            usesScreenSharing: session.mode == .screenSharing,
+            port: session.port,
+            routeChoice: session.routeChoice,
+            hosts: discovery.hosts
         )
         session.stop()
         stream = nil
         reloadRecentHosts()
-        openLogin(for: target, mode: session.mode, replacingPassword: true)
+        openLogin(retrying: retry)
     }
 
     @ViewBuilder
@@ -492,7 +495,7 @@ private struct Home: View {
             if !mac.services.isEmpty && MobileLAN.hasOverlappingLANRoute(for: mac.address) {
                 Button {
                     let mode: ConnectionMode = mac.ready ? .metal : (mac.screenSharingReady ? .screenSharing : .metal)
-                    openLogin(for: mac, mode: mode, preferLAN: true)
+                    openLogin(for: mac, mode: mode, routeChoice: .overWiFi(for: mac.address))
                 } label: {
                     Label("Connect over Wi-Fi", systemImage: "wifi")
                 }

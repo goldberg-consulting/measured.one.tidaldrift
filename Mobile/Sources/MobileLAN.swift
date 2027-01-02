@@ -131,6 +131,10 @@ enum MobileLAN {
         guard isValidIPv4(normalized),
               let lan = lanRoute(for: normalized, interfaces: interfaces, routedSource: routedSource)
         else { return nil }
+        return registerLANOverride(for: normalized, pinnedTo: lan)
+    }
+
+    private static func registerLANOverride(for normalized: String, pinnedTo lan: Route) -> LANOverrideToken {
         let token = LANOverrideToken()
         let entry = ScopedLANOverride(
             token: token,
@@ -142,14 +146,6 @@ enum MobileLAN {
         activeLANOverrides[token] = entry
         overrideLock.unlock()
         return token
-    }
-
-    @discardableResult
-    static func beginLANOverride(for ip: String) -> LANOverrideToken? {
-        guard let peer = parseIPv4(ip) else { return nil }
-        let interfaces = currentInterfaces()
-        guard !interfaces.isEmpty else { return nil }
-        return beginLANOverride(for: ip, interfaces: interfaces, routedSource: kernelRouteSource(for: peer))
     }
 
     static func endLANOverride(_ token: LANOverrideToken) {
@@ -165,16 +161,105 @@ enum MobileLAN {
     }
 
     static func hasActiveLANOverride(for ip: String, interfaces: [Interface]) -> Bool {
+        heldLANOverrides(for: ip).contains { isPinnedLANPresent($0, for: ip, interfaces: interfaces) }
+    }
+
+    private static func heldLANOverrides(for ip: String) -> [Route] {
         let normalized = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         overrideLock.lock()
-        let matching = activeLANOverrides.values.filter { $0.address == normalized }
-        overrideLock.unlock()
-        guard !matching.isEmpty else { return false }
-        return matching.contains { entry in
-            interfaces.contains {
-                $0.isLAN && $0.name == entry.expectedLANInterface && $0.dottedAddress == entry.expectedLANSource
-            }
+        defer { overrideLock.unlock() }
+        return activeLANOverrides.values.filter { $0.address == normalized }.map {
+            Route(kind: .lan, interface: $0.expectedLANInterface, source: $0.expectedLANSource)
         }
+    }
+
+    private static func isPinnedLANPresent(_ lan: Route, for ip: String, interfaces: [Interface]) -> Bool {
+        guard let peer = parseIPv4(ip), !interfaces.contains(where: { $0.address == peer }) else { return false }
+        return interfaces.contains {
+            $0.isLAN && $0.name == lan.interface && $0.dottedAddress == lan.source &&
+            accepts(peer, local: $0.address, mask: $0.mask)
+        }
+    }
+
+    /// The user's route choice for one connection attempt and the retries that continue it.
+    /// A Connect over Wi-Fi choice is pinned to the address and local interface it was made on.
+    /// Once that interface or its source IP is gone, the choice yields no route, so a retry
+    /// fails and never moves to the VPN or to another network that reuses the same subnet.
+    struct RouteChoice: Equatable {
+        private struct WiFiPin: Equatable {
+            let address: String
+            let route: Route?
+        }
+
+        private let pin: WiFiPin?
+
+        /// Follow the system's route. Every fresh manual, recent, or tapped connection uses this.
+        static let automatic = RouteChoice(pin: nil)
+
+        static func overWiFi(for ip: String, interfaces: [Interface], routedSource: UInt32? = nil) -> RouteChoice {
+            let normalized = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            return RouteChoice(pin: WiFiPin(
+                address: normalized,
+                route: MobileLAN.lanRoute(for: normalized, interfaces: interfaces, routedSource: routedSource)
+            ))
+        }
+
+        static func overWiFi(for ip: String) -> RouteChoice {
+            let (interfaces, routed) = MobileLAN.networkSnapshot(for: ip)
+            return overWiFi(for: ip, interfaces: interfaces, routedSource: routed)
+        }
+
+        var prefersLAN: Bool { pin != nil }
+
+        /// Address a retry must use. A Wi-Fi choice only applies to the address it was made for.
+        func retryAddress(suggested: String) -> String {
+            pin?.address ?? suggested
+        }
+
+        func route(for ip: String, interfaces: [Interface], routedSource: UInt32? = nil) -> Route? {
+            guard let pin else {
+                return MobileLAN.route(for: ip, interfaces: interfaces, routedSource: routedSource, preferLAN: false)
+            }
+            guard ip.trimmingCharacters(in: .whitespacesAndNewlines) == pin.address,
+                  let route = pin.route,
+                  MobileLAN.isPinnedLANPresent(route, for: pin.address, interfaces: interfaces)
+            else { return nil }
+            return route
+        }
+
+        func route(for ip: String) -> Route? {
+            let (interfaces, routed) = MobileLAN.networkSnapshot(for: ip)
+            return route(for: ip, interfaces: interfaces, routedSource: routed)
+        }
+
+        /// Resolves the route for a starting session. A Wi-Fi choice also takes a scoped
+        /// override so `MobileLAN.bind(_:to:)` honors it until `endLANOverride` is called.
+        func startSession(for ip: String, interfaces: [Interface], routedSource: UInt32? = nil) -> SessionRoute {
+            guard let route = route(for: ip, interfaces: interfaces, routedSource: routedSource) else {
+                return .unavailable(prefersLAN
+                    ? "Local Wi-Fi route to \(ip) is no longer available."
+                    : "Join the same Wi-Fi subnet or connect your VPN to reach your Mac.")
+            }
+            guard let pin else { return .ready(route, token: nil) }
+            return .ready(route, token: MobileLAN.registerLANOverride(for: pin.address, pinnedTo: route))
+        }
+
+        func startSession(for ip: String) -> SessionRoute {
+            let (interfaces, routed) = MobileLAN.networkSnapshot(for: ip)
+            return startSession(for: ip, interfaces: interfaces, routedSource: routed)
+        }
+    }
+
+    enum SessionRoute: Equatable {
+        case ready(Route, token: LANOverrideToken?)
+        case unavailable(String)
+    }
+
+    private static func networkSnapshot(for ip: String) -> ([Interface], UInt32?) {
+        guard let peer = parseIPv4(ip) else { return ([], nil) }
+        let interfaces = currentInterfaces()
+        guard !interfaces.isEmpty else { return ([], nil) }
+        return (interfaces, kernelRouteSource(for: peer))
     }
 
     static func activeLANInterfaces(in interfaces: [Interface]) -> [Interface] {
@@ -395,17 +480,13 @@ enum MobileLAN {
         return Route(kind: .vpn, interface: fallback.name, source: fallback.dottedAddress)
     }
 
-    static func route(for ip: String, preferLAN: Bool) -> Route? {
+    static func route(for ip: String) -> Route? {
         guard let peer = parseIPv4(ip) else { return nil }
         let interfaces = currentInterfaces()
         guard !interfaces.isEmpty else { return nil }
         let routed = kernelRouteSource(for: peer)
-        let useLAN = preferLAN || hasActiveLANOverride(for: ip, interfaces: interfaces)
+        let useLAN = hasActiveLANOverride(for: ip, interfaces: interfaces)
         return route(for: ip, interfaces: interfaces, routedSource: routed, preferLAN: useLAN)
-    }
-
-    static func route(for ip: String) -> Route? {
-        route(for: ip, preferLAN: false)
     }
 
     /// Preference-independent route lookup for Share My Screen (main app sheet,
@@ -640,12 +721,13 @@ enum MobileLAN {
         guard case .hostPort(.ipv4(let address), _) = endpoint else { return false }
         let bare = address.debugDescription.split(separator: "%", maxSplits: 1).first.map(String.init)
             ?? address.debugDescription
-        guard let selected = route(
-            for: bare,
-            interfaces: interfaces,
-            routedSource: routedSource,
-            preferLAN: hasActiveLANOverride(for: bare, interfaces: interfaces)
-        ) else { return false }
+        // While a session holds an override, a socket reopened after a UDP failure stays on
+        // the pinned LAN or is refused. It never falls back to the system route.
+        let held = heldLANOverrides(for: bare)
+        let selected = held.isEmpty
+            ? route(for: bare, interfaces: interfaces, routedSource: routedSource)
+            : held.first { isPinnedLANPresent($0, for: bare, interfaces: interfaces) }
+        guard let selected else { return false }
         return bind(params, to: endpoint, route: selected)
     }
 
@@ -653,7 +735,8 @@ enum MobileLAN {
         guard case .hostPort(.ipv4(let address), _) = endpoint else { return false }
         let bare = address.debugDescription.split(separator: "%", maxSplits: 1).first.map(String.init)
             ?? address.debugDescription
-        guard let selected = route(for: bare) else { return false }
-        return bind(params, to: endpoint, route: selected)
+        let (interfaces, routed) = networkSnapshot(for: bare)
+        guard !interfaces.isEmpty else { return false }
+        return bind(params, to: endpoint, interfaces: interfaces, routedSource: routed)
     }
 }
