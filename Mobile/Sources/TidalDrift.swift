@@ -7,12 +7,27 @@ private enum TidalDriftLinks {
     static let support = URL(string: "https://github.com/goldberg-consulting/measured.one.tidaldrift/issues")
 }
 
-private struct LoginRequest: Identifiable {
-    let id = UUID()
-    let mac: Discovery.Mac
-    let initialMode: ConnectionMode
-    let initialPort: UInt16
-    var replacingPassword = false
+/// Keep the original endpoint and peer hint through fallback and password changes.
+private struct ActiveConnection {
+    let target: ConnectionTarget
+    let stream: RemoteSession
+    let savingLogin: Bool
+    let loginPeers: LoginPeers.Update
+    let confirmedMoveFrom: String?
+
+    func didConnect() {
+        // A manual connection alone never transfers the previous login's
+        // peer association. Only update the exact endpoint the stream saved.
+        let saved = savingLogin && stream.warning == nil
+            && LoginDetails.exists(address: stream.address, mode: stream.mode, port: stream.port)
+        loginPeers.apply(saved: saved)
+        // The stream saves only after authentication. Keep the old item on any
+        // failure, including a failed Keychain write or a concurrently changed login.
+        guard let source = confirmedMoveFrom,
+              let old = LoginDetails.read(address: source, mode: stream.mode, port: stream.port),
+              old == LoginDetails.read(address: stream.address, mode: stream.mode, port: stream.port) else { return }
+        LoginDetails.forget(address: source, mode: stream.mode, port: stream.port)
+    }
 }
 
 @main
@@ -26,14 +41,19 @@ private struct Home: View {
     @Environment(\.scenePhase) var phase
     @StateObject private var discovery = Discovery()
     @State private var loginRequest: LoginRequest?
-    @State private var stream: RemoteSession?
+    @State private var connection: ActiveConnection?
     @State private var manual = ""
     @State private var manualMode: ConnectionMode = .metal
+    @State private var manualSubmitted = false
     @State private var query = ""
+    @State private var refreshSnapshot: [Discovery.Mac] = []
+    @State private var refreshTask: Task<Void, Never>?
     @State private var sharing = false
     @State private var showingHelp = false
     @State private var setup: Discovery.Mac?
     @State private var recentHosts: [SavedHost] = []
+    @State private var renaming: ConnectionTarget?
+    @State private var nickname = ""
 
     private var trimmedManual: String {
         manual.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,22 +73,9 @@ private struct Home: View {
     }
 
     private var computers: [Discovery.Mac] {
-        var entries = discovery.hosts
-        for saved in recentHosts {
-            let alreadyListed = entries.contains { $0.address == saved.address || $0.allAddresses.contains(saved.address) }
-            if !alreadyListed && MobileLAN.route(for: saved.address) != nil {
-                entries.append(
-                    Discovery.Mac(
-                        name: saved.name,
-                        address: saved.address,
-                        ready: saved.mode != .screenSharing,
-                        screenSharingReady: saved.mode == .screenSharing,
-                        screenSharingPort: saved.port ?? 5900
-                    )
-                )
-            }
+        SavedHosts.cards(discovered: discovery.hosts + refreshSnapshot, recents: recentHosts) {
+            MobileLAN.route(for: $0) != nil
         }
-        return entries.filter { $0.matches(query) }
     }
     @AppStorage("lastMetalAddress") private var last = ""
 
@@ -76,89 +83,127 @@ private struct Home: View {
         recentHosts = SavedHosts.load(legacyLast: last)
     }
 
-    private func openLogin(
-        for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil, replacingPassword: Bool = false
-    ) {
-        let resolvedPort = port ?? mac.screenSharingPort
+    // Discovery.search clears its results synchronously. Let new results replace
+    // matching cards immediately and expire unmatched cards after a short scan.
+    @discardableResult
+    private func refresh() -> Task<Void, Never> {
+        if let refreshTask { return refreshTask }
+        reloadRecentHosts()
+        refreshSnapshot = discovery.hosts
+        discovery.search()
+        let task = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            refreshSnapshot = []
+            refreshTask = nil
+        }
+        refreshTask = task
+        return task
+    }
+
+    private func submitAddress() {
+        manualSubmitted = true
+        guard let parsed = parsedManual, manualRoute != nil else { return }
+        let mac = discovery.hosts.first { $0.address == parsed.host } ?? Discovery.Mac(
+            name: "Mac", address: parsed.host, ready: manualMode == .metal,
+            screenSharingReady: manualMode == .screenSharing
+        )
+        openLogin(for: mac, mode: manualMode, port: manualMode == .screenSharing ? parsed.port : nil)
+    }
+
+    private func openLogin(for mac: Discovery.Mac, mode: ConnectionMode, port: UInt16? = nil) {
+        let target = ConnectionTarget(mac, recents: recentHosts)
         loginRequest = LoginRequest(
-            mac: mac, initialMode: mode, initialPort: resolvedPort, replacingPassword: replacingPassword
+            target: target, initialMode: mode, initialPort: port ?? target.screenSharingPort
         )
     }
 
-    private func fallbackToScreenSharing(from failedSession: RemoteSession) {
-        let address = failedSession.address
-        let hostName = failedSession.hostName
-        let matched = discovery.hosts.first { $0.address == address || $0.allAddresses.contains(address) }
-        let saved = recentHosts.first { $0.address == address }
-        let rfbPort = matched?.screenSharingPort ?? saved?.port ?? 5900
-
-        failedSession.stop()
-        stream = nil
-        reloadRecentHosts()
-
-        if let stored = ScreenShareCredentials.read(address: address, port: rfbPort) {
+    private func connect(_ target: ConnectionTarget, login: LoginDetails, remember: Bool, moveFrom: String? = nil) {
+        let mac = target.mac
+        let stream: RemoteSession
+        switch login.mode {
+        case .metal:
+            stream = Stream(address: mac.address, hostName: mac.name, password: login.password, remember: remember)
+        case .screenSharing:
             stream = RFBStream(
-                address: address,
-                port: rfbPort,
-                hostName: hostName,
-                username: stored.username,
-                password: stored.password,
-                remember: true
+                address: mac.address, port: login.port, hostName: mac.name,
+                username: login.username, password: login.password, remember: remember
             )
-        } else {
-            let targetMac = matched ?? Discovery.Mac(
-                name: hostName,
-                address: address,
-                ready: false,
-                screenSharingReady: true,
-                screenSharingPort: rfbPort
-            )
-            DispatchQueue.main.async {
-                openLogin(for: targetMac, mode: .screenSharing, port: rfbPort)
-            }
         }
+        loginRequest = nil
+        connection = ActiveConnection(
+            target: target, stream: stream,
+            savingLogin: remember && (!login.username.isEmpty || !login.password.isEmpty),
+            loginPeers: LoginPeers.update(
+                for: target, mode: login.mode, port: login.port,
+                recents: SavedHosts.load(), inventory: LoginDetails.inventory
+            ),
+            confirmedMoveFrom: moveFrom
+        )
+    }
+
+    private func start(_ target: ConnectionTarget, mode: ConnectionMode? = nil) {
+        let mac = target.mac
+        let login = target.directLogin(mode: mode) {
+            LoginDetails.read(address: mac.address, mode: $0, port: target.screenSharingPort)
+        }
+        if let login {
+            connect(target, login: login, remember: false)
+        } else if mode == nil && !mac.isConnectable && !mac.services.isEmpty && target.saved == nil {
+            setup = mac
+        } else {
+            loginRequest = LoginRequest(
+                target: target, initialMode: mode ?? target.preferredMode, initialPort: target.screenSharingPort
+            )
+        }
+    }
+
+    private func close(_ session: RemoteSession) {
+        session.stop()
+        connection = nil
+        reloadRecentHosts()
     }
 
     var body: some View {
         Group {
-            if let stream {
+            if let connection {
+                let stream = connection.stream
                 Viewer(
                     stream: stream,
                     onFallbackToScreenSharing: stream.mode == .metal ? {
-                        fallbackToScreenSharing(from: stream)
+                        close(stream)
+                        start(connection.target, mode: .screenSharing)
                     } : nil,
-                    onChangePassword: { reopenLogin(after: stream) }
+                    onChangePassword: {
+                        close(stream)
+                        loginRequest = LoginRequest(
+                            target: connection.target, initialMode: stream.mode,
+                            initialPort: stream.mode == .screenSharing ? stream.port : connection.target.screenSharingPort,
+                            replacingPassword: true
+                        )
+                    },
+                    peerId: connection.target.mac.peerId
                 ) {
-                    stream.stop()
-                    self.stream = nil
-                    reloadRecentHosts()
+                    close(stream)
                 }
+                .onReceive(stream.$live.first(where: { $0 })) { _ in connection.didConnect() }
+                .id(ObjectIdentifier(stream))
             } else {
                 NavigationStack {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 24) {
-                            Label("METAL & SCREEN SHARING", systemImage: "water.waves")
+                            Label("LOCALCAST & SCREEN SHARING", systemImage: "water.waves")
                                 .font(.caption.bold()).tracking(1.5).foregroundStyle(.teal)
-                            Button { sharing = true } label: {
-                                Label("Share My Screen", systemImage: "rectangle.on.rectangle")
-                            }.buttonStyle(.borderedProminent)
                             Text("Local computers").font(.largeTitle.bold())
                             if let vpn = discovery.vpnAddress {
                                 vpnBanner(address: vpn)
                             }
-                            TextField("Search by name, IP or service", text: $query)
-                                .textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never)
-                            if !query.isEmpty && computers.isEmpty { Text("No matches").foregroundStyle(.secondary) }
-                            if !computers.isEmpty {
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 14)], spacing: 14) {
-                                    ForEach(computers) { mac in card(mac) }
-                                }
-                            }
+                            computerGrid
                             if let issue = discovery.issue {
-                                Label(issue, systemImage: "exclamationmark.triangle")
+                                Label(issue.replacingOccurrences(of: "Metal", with: "LocalCast"), systemImage: "exclamationmark.triangle")
                                     .font(.footnote).foregroundStyle(.orange)
                             } else if discovery.hosts.isEmpty && discovery.vpnAddress == nil && query.isEmpty {
-                                emptyStateSetupCard
+                                if refreshSnapshot.isEmpty { emptyStateSetupCard }
                             }
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("Connect by address").font(.headline)
@@ -177,24 +222,17 @@ private struct Home: View {
                                     .autocorrectionDisabled()
                                     .textInputAutocapitalization(.never)
                                     .textFieldStyle(.roundedBorder)
-                                    Button("Next") {
-                                        guard let parsed = parsedManual else { return }
-                                        let target = Discovery.Mac(
-                                            name: "Mac",
-                                            address: parsed.host,
-                                            ready: manualMode == .metal,
-                                            screenSharingReady: manualMode == .screenSharing,
-                                            screenSharingPort: manualMode == .screenSharing ? parsed.port : 5900
-                                        )
-                                        openLogin(for: target, mode: manualMode, port: parsed.port)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .disabled(manualRoute == nil)
+                                    .submitLabel(.next).onSubmit(submitAddress)
+                                    .onChange(of: manual) { manualSubmitted = false }
+                                    .onChange(of: manualMode) { manualSubmitted = false }
+                                    Button("Next", action: submitAddress)
+                                        .buttonStyle(.borderedProminent)
                                 }
                                 manualAddressFootnote
                             }
                         }.padding(24).frame(maxWidth: 860)
                     }
+                    .refreshable { await refresh().value }
                     .background(Color(uiColor: .systemGroupedBackground))
                     .navigationTitle("TidalDrift").navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -203,18 +241,36 @@ private struct Home: View {
                                 showingHelp = true
                             }
                         }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Refresh", systemImage: "arrow.clockwise") {
-                                reloadRecentHosts()
-                                discovery.search()
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button("Share My Screen", systemImage: "rectangle.on.rectangle") {
+                                sharing = true
                             }
+                            Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
                         }
                     }
                     .onAppear {
                         reloadRecentHosts()
                         discovery.search()
                     }
-                    .onDisappear { discovery.stop() }
+                    .onDisappear {
+                        refreshTask?.cancel()
+                        refreshTask = nil
+                        refreshSnapshot = []
+                        discovery.stop()
+                    }
+                    .alert(
+                        "Rename computer",
+                        isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+                        presenting: renaming
+                    ) { target in
+                        TextField("Name", text: $nickname)
+                        Button("Save") {
+                            let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                            SavedHosts.edit(target) { $0.nickname = trimmed.isEmpty ? nil : trimmed }
+                            reloadRecentHosts()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: { _ in Text("Leave blank to use the computer’s name.") }
                     .alert(
                         setup?.name ?? "Mac",
                         isPresented: Binding(get: { setup != nil }, set: { if !$0 { setup = nil } }),
@@ -224,13 +280,13 @@ private struct Home: View {
                             setup = nil
                             DispatchQueue.main.async { openLogin(for: mac, mode: .screenSharing) }
                         }
-                        Button("Try Metal Anyway") {
+                        Button("Try LocalCast Anyway") {
                             setup = nil
                             DispatchQueue.main.async { openLogin(for: mac, mode: .metal) }
                         }
                         Button("Cancel", role: .cancel) { setup = nil }
                     } message: { mac in
-                        Text("Bonjour found " + mac.services.joined(separator: ", ") + ". Enable Metal Streaming Host in TidalDrift or turn on Screen Sharing in System Settings → General → Sharing.")
+                        Text("Bonjour found " + mac.services.joined(separator: ", ") + ". Enable LocalCast Host in TidalDrift or turn on Screen Sharing in System Settings → General → Sharing.")
                     }
                     .sheet(isPresented: $sharing) { ShareScreen() }
                     .sheet(isPresented: $showingHelp) { HelpAboutSheet() }
@@ -238,37 +294,17 @@ private struct Home: View {
             }
         }
         .sheet(item: $loginRequest) { req in
-            Login(
-                mac: req.mac,
-                route: MobileLAN.route(for: req.mac.address),
-                initialMode: req.initialMode,
-                initialPort: req.initialPort,
-                replacingPassword: req.replacingPassword,
-                connectMetal: { password, save in
-                    loginRequest = nil
-                    stream = Stream(
-                        address: req.mac.address,
-                        hostName: req.mac.name,
-                        password: password,
-                        remember: save
-                    )
-                },
-                connectScreenSharing: { port, username, password, save in
-                    loginRequest = nil
-                    stream = RFBStream(
-                        address: req.mac.address,
-                        port: port,
-                        hostName: req.mac.name,
-                        username: username,
-                        password: password,
-                        remember: save
-                    )
-                }
-            )
+            LoginView(request: req) { login, remember, source in
+                connect(req.target, login: login, remember: remember, moveFrom: source)
+            }
+        }
+        // Owned here because a replaced viewer's onDisappear runs after its successor appears.
+        .onChange(of: connection != nil) { _, active in
+            UIApplication.shared.isIdleTimerDisabled = active
         }
         .onChange(of: phase) { _, next in
-            if next == .background { stream?.stop(); stream = nil; loginRequest = nil; discovery.stop() }
-            if next == .active && stream == nil {
+            if next == .background { connection?.stream.stop(); connection = nil; loginRequest = nil; discovery.stop() }
+            if next == .active && connection == nil {
                 reloadRecentHosts()
                 discovery.search()
             }
@@ -276,24 +312,27 @@ private struct Home: View {
         .privacySensitive()
     }
 
-    private func reopenLogin(after session: RemoteSession) {
-        let match = discovery.hosts.first { $0.address == session.address || $0.allAddresses.contains(session.address) }
-        let target = Discovery.Mac(
-            name: session.hostName,
-            address: session.address,
-            ready: session.mode == .metal,
-            screenSharingReady: session.mode == .screenSharing || match?.screenSharingReady == true,
-            screenSharingPort: session.mode == .screenSharing ? session.port : (match?.screenSharingPort ?? 5900)
-        )
-        session.stop()
-        stream = nil
-        reloadRecentHosts()
-        openLogin(for: target, mode: session.mode, replacingPassword: true)
+    @ViewBuilder
+    private var computerGrid: some View {
+        let all = computers
+        let searchable = all.count > 5
+        let matches = searchable ? all.filter { $0.matches(query) } : all
+        if searchable {
+            TextField("Search by name, IP or service", text: $query)
+                .textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .onDisappear { query = "" }
+            if matches.isEmpty { Text("No matches").foregroundStyle(.secondary) }
+        }
+        if !matches.isEmpty {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 14)], spacing: 14) {
+                ForEach(matches) { mac in card(mac) }
+            }
+        }
     }
 
     @ViewBuilder
     private var manualAddressFootnote: some View {
-        if !trimmedManual.isEmpty {
+        if manualSubmitted {
             if let route = manualRoute, let parsed = parsedManual {
                 let portNote = manualMode == .screenSharing ? " (TCP \(parsed.port))" : ""
                 if route.kind == .vpn {
@@ -373,8 +412,8 @@ private struct Home: View {
                 )
                 setupStepRow(
                     icon: "water.waves",
-                    title: "TidalDrift for Mac (Metal Streaming)",
-                    detail: "Install TidalDrift on your Mac, set a host password, and turn on Metal Streaming Host for low-latency streaming and Receive Screen."
+                    title: "TidalDrift for Mac (LocalCast)",
+                    detail: "Install TidalDrift on your Mac, set a host password, and turn on LocalCast Host for low-latency streaming. To mirror this device instead, choose Receive iPhone or iPad Screen on the Mac."
                 )
                 setupStepRow(
                     icon: "network",
@@ -412,6 +451,10 @@ private struct Home: View {
                 Label("Get Mac App", systemImage: "arrow.down.circle")
                     .font(.subheadline.weight(.medium))
             }
+            ShareLink(item: releasesURL) {
+                Label("Share Mac App Link", systemImage: "square.and.arrow.up")
+                    .font(.subheadline.weight(.medium))
+            }
         }
     }
 
@@ -441,38 +484,35 @@ private struct Home: View {
             return (viaVPN ? "Connect via VPN" : "Recent Mac", true)
         }
         if mac.ready && mac.screenSharingReady {
-            return ("Metal & Screen Sharing\(suffix)", true)
+            return ("LocalCast & Screen Sharing\(suffix)", true)
         }
         if mac.ready {
-            return ("Metal available\(suffix)", true)
+            return ("LocalCast available\(suffix)", true)
         }
         if mac.screenSharingReady {
             return ("Screen Sharing available\(suffix)", true)
         }
-        return ("Metal & Screen Sharing not advertised", false)
+        return ("LocalCast & Screen Sharing not advertised", false)
     }
 
     func card(_ mac: Discovery.Mac) -> some View {
+        let target = ConnectionTarget(mac, recents: recentHosts)
+        let pinned = target.saved?.pinned == true
         let viaVPN = MobileLAN.route(for: mac.address)?.kind == .vpn
         let badge = cardStatus(mac, viaVPN: viaVPN)
-        let connectable = mac.isConnectable || mac.services.isEmpty
+        let connectable = mac.isConnectable || mac.services.isEmpty || target.saved != nil
         return Button {
-            if mac.ready {
-                openLogin(for: mac, mode: .metal)
-            } else if mac.screenSharingReady {
-                openLogin(for: mac, mode: .screenSharing)
-            } else if mac.services.isEmpty {
-                openLogin(for: mac, mode: .metal)
-            } else {
-                setup = mac
-            }
+            start(target)
         } label: {
             HStack(spacing: 14) {
                 Image(systemName: mac.ready ? "desktopcomputer" : (mac.screenSharingReady ? "display" : "desktopcomputer"))
                     .font(.title)
                     .foregroundStyle(connectable ? .teal : .secondary)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(mac.name).font(.headline).lineLimit(1)
+                    HStack {
+                        if pinned { Image(systemName: "pin.fill").accessibilityLabel("Pinned") }
+                        Text(target.name).font(.headline).lineLimit(1)
+                    }
                     Text(mac.address).font(.caption.monospaced()).foregroundStyle(.secondary)
                     if !mac.services.isEmpty {
                         Text(mac.services.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
@@ -487,10 +527,24 @@ private struct Home: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button("Connection options", systemImage: "slider.horizontal.3") {
+                openLogin(for: mac, mode: target.preferredMode)
+            }
+            if target.access != .manualOnly {
+                Button("Rename", systemImage: "pencil") {
+                    nickname = target.name
+                    renaming = target
+                }
+                Button(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin") {
+                    SavedHosts.edit(target) { $0.pinned = !pinned }
+                    reloadRecentHosts()
+                }
+            }
+            Divider()
             Button {
                 openLogin(for: mac, mode: .metal)
             } label: {
-                Label("Connect via Metal", systemImage: ConnectionMode.metal.systemImage)
+                Label("Connect via LocalCast", systemImage: ConnectionMode.metal.systemImage)
             }
             Button {
                 openLogin(for: mac, mode: .screenSharing)
@@ -521,13 +575,13 @@ private struct HelpAboutSheet: View {
                     )
                     setupItem(
                         icon: "water.waves",
-                        title: "TidalDrift for Mac (Metal Streaming)",
-                        detail: "Open TidalDrift on your Mac, choose Set Host Password from the menu bar, and enable Metal Streaming Host. Choose Receive iPhone or iPad Screen to mirror this device to your Mac."
+                        title: "TidalDrift for Mac (LocalCast)",
+                        detail: "Open TidalDrift on your Mac, choose Set Host Password from the menu bar, and enable LocalCast Host. Choose Receive iPhone or iPad Screen to mirror this device to your Mac."
                     )
                     setupItem(
                         icon: "network",
                         title: "Connect by IPv4 Address",
-                        detail: "If your Mac doesn’t appear automatically (such as over a private LAN VPN), pick Metal or Screen Sharing under Connect by address and enter your Mac’s private IPv4 address."
+                        detail: "If your Mac doesn’t appear automatically (such as over a private LAN VPN), pick LocalCast or Screen Sharing under Connect by address and enter your Mac’s private IPv4 address."
                     )
                 }
 
@@ -558,6 +612,9 @@ private struct HelpAboutSheet: View {
                     if let releasesURL = TidalDriftLinks.macReleases {
                         Link(destination: releasesURL) {
                             Label("Download TidalDrift for Mac", systemImage: "arrow.down.circle")
+                        }
+                        ShareLink(item: releasesURL) {
+                            Label("Share Mac App Link", systemImage: "square.and.arrow.up")
                         }
                     }
                     if let supportURL = TidalDriftLinks.support {
@@ -599,164 +656,5 @@ private struct HelpAboutSheet: View {
             }
         }
         .padding(.vertical, 2)
-    }
-}
-
-private struct Login: View {
-    @Environment(\.dismiss) var dismiss
-    let mac: Discovery.Mac
-    let route: MobileLAN.Route?
-    let initialMode: ConnectionMode
-    let initialPort: UInt16
-    let replacingPassword: Bool
-    let connectMetal: (String, Bool) -> Void
-    let connectScreenSharing: (UInt16, String, String, Bool) -> Void
-
-    @State private var mode: ConnectionMode
-    @State private var metalPassword = ""
-    @State private var metalSave = false
-    @State private var metalStored = false
-
-    @State private var vncPortText: String
-    @State private var vncUsername = ""
-    @State private var vncPassword = ""
-    @State private var vncSave = false
-    @State private var vncStored = false
-
-    init(
-        mac: Discovery.Mac,
-        route: MobileLAN.Route?,
-        initialMode: ConnectionMode,
-        initialPort: UInt16,
-        replacingPassword: Bool = false,
-        connectMetal: @escaping (String, Bool) -> Void,
-        connectScreenSharing: @escaping (UInt16, String, String, Bool) -> Void
-    ) {
-        self.mac = mac
-        self.route = route
-        self.initialMode = initialMode
-        self.initialPort = initialPort
-        self.replacingPassword = replacingPassword
-        self.connectMetal = connectMetal
-        self.connectScreenSharing = connectScreenSharing
-        _mode = State(initialValue: initialMode)
-        _vncPortText = State(initialValue: String(initialPort))
-    }
-
-    private var resolvedVNCPort: UInt16? {
-        let trimmed = vncPortText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return 5900 }
-        guard let value = UInt16(trimmed), value >= 1 else { return nil }
-        return value
-    }
-
-    private func loadMetalCredentials() {
-        if let item = Credentials.read(mac.address) {
-            metalPassword = replacingPassword && initialMode == .metal ? "" : item
-            metalStored = true
-            metalSave = true
-        } else {
-            metalStored = false
-        }
-    }
-
-    private func loadScreenShareCredentials(port: UInt16) {
-        if let item = ScreenShareCredentials.read(address: mac.address, port: port) {
-            vncUsername = item.username
-            vncPassword = replacingPassword && initialMode == .screenSharing && port == initialPort ? "" : item.password
-            vncStored = true
-            vncSave = true
-        } else {
-            vncStored = false
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Connection", selection: $mode) {
-                        ForEach(ConnectionMode.allCases) { item in
-                            Text(item.title).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Label(mac.name, systemImage: mode == .metal ? "lock.shield" : "display")
-                    Text(mac.address).monospacedDigit()
-                    if let route, route.kind == .vpn {
-                        Label("Routing via VPN (\(route.source))", systemImage: "network.badge.shield.half.filled")
-                            .font(.footnote).foregroundStyle(.teal)
-                    }
-                }
-
-                if mode == .metal {
-                    Section {
-                        SecureField("Metal Streaming password", text: $metalPassword)
-                            .textContentType(.password)
-                        Toggle("Remember in Keychain", isOn: $metalSave)
-                        if metalStored {
-                            Button("Forget saved password", role: .destructive) {
-                                Credentials.forget(mac.address)
-                                metalStored = false
-                                metalPassword = ""
-                                metalSave = false
-                            }
-                        }
-                    } footer: {
-                        Text("Verify the address on your Mac. On your Mac, open the TidalDrift menu → Set Host Password. If hosting is on, choose Change Host Password.")
-                    }
-                    Button("Connect via Metal") {
-                        connectMetal(metalPassword, metalSave)
-                    }
-                    .disabled(metalPassword.isEmpty)
-                } else {
-                    Section {
-                        HStack {
-                            Text("Port")
-                            Spacer()
-                            TextField("5900", text: $vncPortText)
-                                .keyboardType(.numberPad)
-                                .multilineTextAlignment(.trailing)
-                                .monospacedDigit()
-                                .frame(maxWidth: 100)
-                        }
-                        TextField("macOS Username (blank for VNC password)", text: $vncUsername)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .textContentType(.username)
-                        SecureField("Password", text: $vncPassword)
-                            .textContentType(.password)
-                        Toggle("Remember in Keychain", isOn: $vncSave)
-                        if vncStored, let port = resolvedVNCPort {
-                            Button("Forget saved Screen Sharing login", role: .destructive) {
-                                ScreenShareCredentials.forget(address: mac.address, port: port)
-                                vncStored = false
-                                vncUsername = ""
-                                vncPassword = ""
-                                vncSave = false
-                            }
-                        }
-                    } footer: {
-                        Text("For macOS Screen Sharing, enter your Mac’s account username and password. For password-only VNC servers (such as Raspberry Pi or Linux), leave Username blank.")
-                    }
-                    Button("Connect via Screen Sharing") {
-                        guard let port = resolvedVNCPort else { return }
-                        connectScreenSharing(port, vncUsername, vncPassword, vncSave)
-                    }
-                    .disabled(resolvedVNCPort == nil)
-                }
-            }
-            .navigationTitle("Connect to Mac").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-            .onAppear {
-                loadMetalCredentials()
-                loadScreenShareCredentials(port: resolvedVNCPort ?? initialPort)
-            }
-            .onChange(of: vncPortText) { _, _ in
-                if let port = resolvedVNCPort {
-                    loadScreenShareCredentials(port: port)
-                }
-            }
-        }
     }
 }
